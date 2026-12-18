@@ -133,7 +133,30 @@ final class EditorCanvasHost: NSView {
             }
             return caret
         }
+        view.onComposingChanged = { [weak self] composing in
+            self?.session.setComposing(composing)
+        }
+        view.onIndentBlock = { [weak self] blockID in
+            self?.performBlockAction { $0.indentBlock(at: blockID) } ?? false
+        }
+        view.onOutdentBlock = { [weak self] blockID in
+            self?.performBlockAction { $0.outdentBlock(at: blockID) } ?? false
+        }
+        view.onToggleTaskItem = { [weak self] blockID in
+            self?.performBlockAction { $0.toggleTaskItem(at: blockID) } ?? false
+        }
         return view
+    }
+
+    private func performBlockAction(_ action: (EditorSession) -> Bool) -> Bool {
+        let hadBlocks = session.blocks
+        let caret = session.selection?.focus
+        let handled = action(session)
+        if session.blocks != hadBlocks {
+            reloadFromSession(caretPosition: caret)
+            onUserEdit?()
+        }
+        return handled
     }
 
     private func updateDocumentContainerLayout() {

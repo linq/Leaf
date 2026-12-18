@@ -96,7 +96,7 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertTrue(document.session.hasDirtyBlocks)
         XCTAssertEqual(
             flowView.string,
-            "Welcome\nInitial body. Edited\nSecond paragraph.\n- item *kept*"
+            "Welcome\nInitial body. Edited\nSecond paragraph.\nitem kept"
         )
 
         // Save back to disk and verify Dirty-Block byte-for-byte preservation.
@@ -216,5 +216,186 @@ final class LeafIntegrationTests: XCTestCase {
             originalContentsURL: fileURL
         )
         XCTAssertEqual(document.session.documentURL, saveAsURL)
+    }
+
+    func testBlockInputRulesNestingAndBackspaceWorkEndToEndInFlowCanvas() throws {
+        let fileURL = tempDirectory.appendingPathComponent("block-rules.md")
+        try "".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController else {
+            return XCTFail("Expected LeafWindowController")
+        }
+
+        let flowView = wc.canvasHost.flowTextViews[0]
+        let noRange = NSRange(location: NSNotFound, length: 0)
+
+        // Type `## ` -> H2 with hidden markers
+        for ch in "## Title" {
+            flowView.insertText(String(ch), replacementRange: noRange)
+        }
+        XCTAssertEqual(document.session.blocks[0].kind, .heading(level: 2))
+        XCTAssertEqual(flowView.string, "Title")
+
+        // Moving caret back into rendered heading keeps markers hidden
+        flowView.setSelectedRange(NSRange(location: 2, length: 0))
+        XCTAssertEqual(flowView.string, "Title")
+
+        // Move to end, Enter -> paragraph, then type `* Parent`, Enter, Tab, `[ ] Subtask`
+        flowView.setSelectedRange(NSRange(location: 5, length: 0))
+        flowView.insertNewline(nil)
+        for ch in "* Parent" {
+            flowView.insertText(String(ch), replacementRange: noRange)
+        }
+        flowView.insertNewline(nil)
+        flowView.insertTab(nil)
+        for ch in "[ ] Subtask" {
+            flowView.insertText(String(ch), replacementRange: noRange)
+        }
+
+        XCTAssertEqual(document.session.blocks.count, 3)
+        XCTAssertEqual(document.session.blocks[1].kind, .listItem(kind: .unordered, depth: 0))
+        XCTAssertEqual(document.session.blocks[2].kind, .listItem(kind: .task(checked: false), depth: 1))
+        XCTAssertEqual(flowView.string, "Title\nParent\nSubtask")
+        XCTAssertEqual(document.session.serializeMarkdown(), "## Title\n\n* Parent\n  * [ ] Subtask")
+
+        // Shift+Tab outdents depth 1 -> depth 0
+        flowView.insertBacktab(nil)
+        XCTAssertEqual(document.session.blocks[2].kind, .listItem(kind: .task(checked: false), depth: 0))
+
+        // Backspace at offset 0 of depth-0 task exits to plain paragraph
+        let subtaskStart = ("Title\nParent\n" as NSString).length
+        flowView.setSelectedRange(NSRange(location: subtaskStart, length: 0))
+        flowView.deleteBackward(nil)
+        XCTAssertEqual(document.session.blocks[2].kind, .paragraph)
+        XCTAssertEqual(document.session.blocks[2].plainText, "Subtask")
+    }
+
+    func testLayoutFragmentDecorationGeometryAndTaskCheckboxHitTestingNeverOverlapFirstGlyph() throws {
+        let original = """
+        > This is a deliberately long blockquote paragraph designed to wrap cleanly across multiple visual lines inside the TextKit 2 layout container so the left vertical bar hugs the entire wrapped height.
+        >
+        > > Nested second-level quote
+
+        * Top bullet
+          * Nested bullet
+
+        12. Multi-digit ordered item
+
+        * [ ] Toggleable task item
+        * [x] Completed task item
+        """ + "\n"
+
+        let fileURL = tempDirectory.appendingPathComponent("geometry.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController else {
+            return XCTFail("Expected LeafWindowController")
+        }
+
+        let host = wc.canvasHost
+        host.frame = NSRect(x: 0, y: 0, width: 520, height: 800)
+        host.layoutSubtreeIfNeeded()
+
+        let flowView = host.flowTextViews[0]
+        let geometries = flowView.blockDecorationGeometries()
+        XCTAssertEqual(geometries.count, document.session.blocks.count)
+
+        // 1. Multi-line wrapped blockquote: vertical bar spans multiple lines, left of first glyph, inside expanded surface bounds
+        let wrappedQuote = geometries[0]
+        XCTAssertEqual(wrappedQuote.kind, .blockquote(depth: 1))
+        XCTAssertLessThan(wrappedQuote.renderingSurfaceBounds.minX, 0)
+        XCTAssertEqual(wrappedQuote.decorationRects.count, 1)
+        let quoteBar = wrappedQuote.decorationRects[0]
+        XCTAssertGreaterThan(wrappedQuote.lastLineBounds.maxY, wrappedQuote.firstLineBounds.maxY + 8)
+        XCTAssertGreaterThan(quoteBar.height, wrappedQuote.firstLineBounds.height * 1.4)
+        XCTAssertLessThan(quoteBar.maxX, wrappedQuote.firstLineTextMinX)
+
+        // 2. Depth-2 nested blockquote: two distinct bars, both strictly left of text
+        let nestedQuote = geometries[1]
+        XCTAssertEqual(nestedQuote.kind, .blockquote(depth: 2))
+        XCTAssertEqual(nestedQuote.decorationRects.count, 2)
+        XCTAssertGreaterThan(nestedQuote.firstLineTextMinX, wrappedQuote.firstLineTextMinX)
+        for bar in nestedQuote.decorationRects {
+            XCTAssertLessThan(bar.maxX, nestedQuote.firstLineTextMinX)
+        }
+
+        // 3. Nested unordered list: depth-1 indented further than depth-0, bullet strictly left of text
+        let topBullet = geometries[2]
+        let nestedBullet = geometries[3]
+        XCTAssertGreaterThan(nestedBullet.firstLineTextMinX, topBullet.firstLineTextMinX)
+        XCTAssertEqual(topBullet.decorationRects.count, 1)
+        XCTAssertEqual(nestedBullet.decorationRects.count, 1)
+        XCTAssertLessThan(topBullet.decorationRects[0].maxX, topBullet.firstLineTextMinX)
+        XCTAssertLessThan(nestedBullet.decorationRects[0].maxX, nestedBullet.firstLineTextMinX)
+
+        // 4. Multi-digit ordered item (`12.`): number box strictly left of first glyph
+        let orderedItem = geometries[4]
+        XCTAssertEqual(orderedItem.kind, .listItem(kind: .ordered(number: 12), depth: 0))
+        XCTAssertEqual(orderedItem.decorationRects.count, 1)
+        XCTAssertLessThan(orderedItem.decorationRects[0].maxX, orderedItem.firstLineTextMinX)
+
+        // 5. Task checkbox: hit rect strictly left of first glyph; clicking hit rect toggles, clicking first glyph does NOT toggle
+        let taskGeom = geometries[5]
+        XCTAssertEqual(taskGeom.kind, .listItem(kind: .task(checked: false), depth: 0))
+        guard let hitRect = taskGeom.taskCheckboxHitRect else {
+            return XCTFail("Expected task checkbox hit rect")
+        }
+        XCTAssertLessThan(hitRect.maxX, taskGeom.firstLineTextMinX)
+
+        // Clicking on the first character must NOT toggle the task item
+        let firstCharPoint = NSPoint(x: taskGeom.firstLineTextMinX + 4, y: taskGeom.firstLineBounds.midY)
+        XCTAssertFalse(flowView.handleTaskCheckboxClick(atViewPoint: firstCharPoint))
+        XCTAssertEqual(document.session.blocks[5].kind, .listItem(kind: .task(checked: false), depth: 0))
+
+        // Clicking inside the left checkbox hit rect toggles the task item and preserves `*` marker on save
+        let checkboxCenter = NSPoint(x: hitRect.midX, y: hitRect.midY)
+        XCTAssertTrue(flowView.handleTaskCheckboxClick(atViewPoint: checkboxCenter))
+        XCTAssertEqual(document.session.blocks[5].kind, .listItem(kind: .task(checked: true), depth: 0))
+        XCTAssertTrue(document.session.blocks[5].isDirty)
+        XCTAssertFalse(document.session.blocks[6].isDirty)
+        XCTAssertTrue(document.session.serializeMarkdown().contains("* [x] Toggleable task item"))
+
+        // Exercise full TextKit 2 draw(at:in:) path into an offscreen bitmap
+        guard let rep = flowView.bitmapImageRepForCachingDisplay(in: flowView.bounds) else {
+            return XCTFail("Expected bitmap representation for FlowTextView")
+        }
+        flowView.cacheDisplay(in: flowView.bounds, to: rep)
+
+        // Verify empty trailing task item right after typing `- [ ] ` stays inside positive X bounds and is clickable
+        let emptyDocURL = tempDirectory.appendingPathComponent("empty-trailing.md")
+        try "".write(to: emptyDocURL, atomically: true, encoding: .utf8)
+        let emptyDoc = try LeafDocument(contentsOf: emptyDocURL, ofType: "net.daringfireball.markdown")
+        emptyDoc.makeWindowControllers()
+        guard let emptyWC = emptyDoc.windowControllers.first as? LeafWindowController else {
+            return XCTFail("Expected LeafWindowController")
+        }
+        let emptyFlow = emptyWC.canvasHost.flowTextViews[0]
+        emptyFlow.insertText("Intro", replacementRange: NSRange(location: NSNotFound, length: 0))
+        emptyFlow.insertNewline(nil)
+        for ch in "- [ ] " {
+            emptyFlow.insertText(String(ch), replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+        emptyWC.canvasHost.layoutSubtreeIfNeeded()
+
+        let emptyGeoms = emptyFlow.blockDecorationGeometries()
+        XCTAssertEqual(emptyGeoms.count, 2)
+        XCTAssertEqual(emptyGeoms[1].kind, .listItem(kind: .task(checked: false), depth: 0))
+        XCTAssertEqual(emptyGeoms[1].decorationRects.count, 1)
+        XCTAssertGreaterThanOrEqual(emptyGeoms[1].decorationRects[0].minX, 0)
+        XCTAssertLessThan(emptyGeoms[1].decorationRects[0].maxX, emptyGeoms[1].firstLineTextMinX)
+
+        guard let emptyHitRect = emptyGeoms[1].taskCheckboxHitRect else {
+            return XCTFail("Expected hit rect for empty trailing task item")
+        }
+        XCTAssertGreaterThanOrEqual(emptyHitRect.minX, 0)
+        XCTAssertLessThan(emptyHitRect.maxX, emptyGeoms[1].firstLineTextMinX)
+        XCTAssertTrue(emptyFlow.handleTaskCheckboxClick(atViewPoint: NSPoint(x: emptyHitRect.midX, y: emptyHitRect.midY)))
+        XCTAssertEqual(emptyDoc.session.blocks[1].kind, .listItem(kind: .task(checked: true), depth: 0))
     }
 }

@@ -18,6 +18,10 @@ struct EditorSessionTests {
 
         - untouched list item
         * second untouched item
+
+        ```swift
+        let kept = 1
+        ```
         """ + "\n"
 
         session.load(markdown: original)
@@ -31,7 +35,7 @@ struct EditorSessionTests {
             return
         }
 
-        #expect(segment.blocks.count == 5)
+        #expect(segment.blocks.count == 6)
         #expect(segment.blocks[0].kind == .heading(level: 1))
         #expect(segment.blocks[0].plainText == "Heading One")
         #expect(segment.blocks[0].isDirty == false)
@@ -44,10 +48,16 @@ struct EditorSessionTests {
         #expect(segment.blocks[2].plainText == "Second Heading")
         #expect(segment.blocks[2].isDirty == false)
 
-        #expect(segment.blocks[3].kind == .rawMarkdown)
+        #expect(segment.blocks[3].kind == .listItem(kind: .unordered, depth: 0))
+        #expect(segment.blocks[3].plainText == "untouched list item")
         #expect(segment.blocks[3].isDirty == false)
-        #expect(segment.blocks[4].kind == .rawMarkdown)
+
+        #expect(segment.blocks[4].kind == .listItem(kind: .unordered, depth: 0))
+        #expect(segment.blocks[4].plainText == "second untouched item")
         #expect(segment.blocks[4].isDirty == false)
+
+        #expect(segment.blocks[5].kind == .rawMarkdown)
+        #expect(segment.blocks[5].isDirty == false)
 
         #expect(session.serializeMarkdown() == original)
     }

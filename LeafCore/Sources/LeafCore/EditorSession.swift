@@ -2,7 +2,7 @@ import Foundation
 
 /// Primary deep-module seam for Leaf's editing engine.
 /// Encapsulates Markdown parsing, Block AST mutations, Flow Segment projection,
-/// Document Selection, and Dirty-Block serialization behind a narrow public interface.
+/// Document Selection, IME composing gating, and Dirty-Block serialization behind a narrow public interface.
 public final class EditorSession {
     private struct NormalizedBlockRange {
         let startIndex: Int
@@ -15,6 +15,7 @@ public final class EditorSession {
     public private(set) var documentURL: URL?
     public private(set) var mode: EditorMode = .rendered
     public private(set) var selection: DocumentSelection?
+    public private(set) var isComposing: Bool = false
 
     private let parser: any MarkdownParsing
     private let serializer = DirtyBlockSerializer()
@@ -72,6 +73,7 @@ public final class EditorSession {
         self.trailingTrivia = parsed.trailingTrivia
         self.lineEnding = parsed.lineEnding
         self.hasStructuralChanges = false
+        self.isComposing = false
         if let firstBlock = storedBlocks.first?.block {
             self.selection = .collapsed(at: DocumentPosition(blockID: firstBlock.id, utf16Offset: 0))
         } else {
@@ -91,23 +93,30 @@ public final class EditorSession {
         if let documentURL {
             self.documentURL = documentURL
         }
-        let canonicalSeparator = lineEnding + lineEnding
         for index in storedBlocks.indices {
             if index > 0, storedBlocks[index].separatorBefore == nil {
-                storedBlocks[index].separatorBefore = canonicalSeparator
+                storedBlocks[index].separatorBefore = serializer.canonicalSeparator(
+                    between: storedBlocks[index - 1].block.kind,
+                    and: storedBlocks[index].block.kind,
+                    lineEnding: lineEnding
+                )
             }
             if storedBlocks[index].block.isDirty {
-                storedBlocks[index].rawMarkdown = serializer.serializeDirtyBlock(storedBlocks[index].block)
+                storedBlocks[index].rawMarkdown = serializer.serializeDirtyBlock(at: index, in: storedBlocks)
                 storedBlocks[index].block.isDirty = false
             }
         }
         hasStructuralChanges = false
     }
 
-    // MARK: - Selection & Editing
+    // MARK: - Selection, IME State & Editing
 
     public func setSelection(_ selection: DocumentSelection?) {
         self.selection = selection
+    }
+
+    public func setComposing(_ composing: Bool) {
+        self.isComposing = composing
     }
 
     @discardableResult
@@ -137,7 +146,15 @@ public final class EditorSession {
                 hasStructuralChanges = true
             }
 
-            let newOffset = range.startOffset + (lines[0] as NSString).length
+            var newOffset = range.startOffset + (lines[0] as NSString).length
+            if !lines[0].isEmpty {
+                applyBlockInputRules(
+                    at: range.startIndex,
+                    editStartOffset: range.startOffset,
+                    caretOffset: &newOffset
+                )
+            }
+
             let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: newOffset)
             self.selection = .collapsed(at: caret)
             return caret
@@ -176,10 +193,30 @@ public final class EditorSession {
 
             storedBlocks.insert(contentsOf: inserted, at: range.startIndex + 1)
             hasStructuralChanges = true
-            let lastInserted = inserted[inserted.count - 1]
+
+            var ignoredOffset = range.startOffset + (lines[0] as NSString).length
+            if !lines[0].isEmpty {
+                applyBlockInputRules(
+                    at: range.startIndex,
+                    editStartOffset: range.startOffset,
+                    caretOffset: &ignoredOffset
+                )
+            }
+
+            let lastInsertedIndex = range.startIndex + inserted.count
+            var lastCaretOffset = (lines[lines.count - 1] as NSString).length
+            for idx in (range.startIndex + 1)...lastInsertedIndex {
+                if idx == lastInsertedIndex {
+                    applyBlockInputRules(at: idx, editStartOffset: 0, caretOffset: &lastCaretOffset)
+                } else {
+                    var tempOffset = storedBlocks[idx].block.runs.utf16Length
+                    applyBlockInputRules(at: idx, editStartOffset: 0, caretOffset: &tempOffset)
+                }
+            }
+
             let caret = DocumentPosition(
-                blockID: lastInserted.block.id,
-                utf16Offset: (lines[lines.count - 1] as NSString).length
+                blockID: storedBlocks[lastInsertedIndex].block.id,
+                utf16Offset: lastCaretOffset
             )
             self.selection = .collapsed(at: caret)
             return caret
@@ -192,16 +229,41 @@ public final class EditorSession {
             return position
         }
 
-        let blockLen = storedBlocks[index].block.runs.utf16Length
+        let currentStored = storedBlocks[index]
+        let currentKind = currentStored.block.kind
+        let blockLen = currentStored.block.runs.utf16Length
         let clampedOffset = max(0, min(position.utf16Offset, blockLen))
+
+        // Pressing Enter on an empty blockquote or list item exits back to a plain paragraph.
+        if blockLen == 0 {
+            switch currentKind {
+            case .blockquote, .listItem:
+                storedBlocks[index].markDirty(kind: .paragraph)
+                resetBoundarySeparatorsIfNeeded(at: index, oldKind: currentKind, newKind: .paragraph)
+                if case .listItem(.ordered, let oldDepth) = currentKind {
+                    renumberOrderedRun(atDepth: oldDepth, startingAfter: index)
+                }
+                hasStructuralChanges = true
+                let caret = DocumentPosition(blockID: storedBlocks[index].block.id, utf16Offset: 0)
+                self.selection = .collapsed(at: caret)
+                return caret
+            case .paragraph, .heading, .rawMarkdown:
+                break
+            }
+        }
+
+        let continuationKind = continuationKindAfter(currentKind)
+        let inheritedFormatting = currentStored.listFormatting
 
         if clampedOffset == blockLen {
             let newBlock = StoredBlock(
-                block: Block(kind: .paragraph, runs: [InlineRun(text: "")], isDirty: true),
+                block: Block(kind: continuationKind, runs: [InlineRun(text: "")], isDirty: true),
                 rawMarkdown: nil,
-                separatorBefore: nil
+                separatorBefore: nil,
+                listFormatting: inheritedFormatting
             )
             storedBlocks.insert(newBlock, at: index + 1)
+            renumberFollowingOrderedSiblings(after: index + 1)
             hasStructuralChanges = true
             let caret = DocumentPosition(blockID: newBlock.block.id, utf16Offset: 0)
             self.selection = .collapsed(at: caret)
@@ -210,15 +272,16 @@ public final class EditorSession {
 
         if clampedOffset == 0 {
             let originalSeparator = storedBlocks[index].separatorBefore
+            let insertedKind = leadingInsertedKind(before: currentKind)
             let newBlock = StoredBlock(
-                block: Block(kind: .paragraph, runs: [InlineRun(text: "")], isDirty: true),
+                block: Block(kind: insertedKind, runs: [InlineRun(text: "")], isDirty: true),
                 rawMarkdown: nil,
-                separatorBefore: index == 0 ? originalSeparator : nil
+                separatorBefore: originalSeparator,
+                listFormatting: inheritedFormatting
             )
-            if index == 0 {
-                storedBlocks[index].separatorBefore = nil
-            }
+            storedBlocks[index].separatorBefore = nil
             storedBlocks.insert(newBlock, at: index)
+            renumberFollowingOrderedSiblings(after: index)
             hasStructuralChanges = true
             let caret = DocumentPosition(blockID: storedBlocks[index + 1].block.id, utf16Offset: 0)
             self.selection = .collapsed(at: caret)
@@ -232,14 +295,16 @@ public final class EditorSession {
 
         let newBlock = StoredBlock(
             block: Block(
-                kind: .paragraph,
+                kind: continuationKind,
                 runs: suffixRuns.isEmpty ? [InlineRun(text: "")] : suffixRuns,
                 isDirty: true
             ),
             rawMarkdown: nil,
-            separatorBefore: nil
+            separatorBefore: nil,
+            listFormatting: inheritedFormatting
         )
         storedBlocks.insert(newBlock, at: index + 1)
+        renumberFollowingOrderedSiblings(after: index + 1)
         hasStructuralChanges = true
 
         let caret = DocumentPosition(blockID: newBlock.block.id, utf16Offset: 0)
@@ -263,6 +328,38 @@ public final class EditorSession {
                 focus: DocumentPosition(blockID: position.blockID, utf16Offset: clampedOffset)
             )
             return replaceText(in: deleteSelection, with: "")
+        }
+
+        // At offset 0, downgrade or exit structured blocks before merging across blocks.
+        let currentKind = storedBlocks[index].block.kind
+        let downgradedKind: BlockKind?
+        switch currentKind {
+        case .heading:
+            downgradedKind = .paragraph
+        case .blockquote(let depth):
+            downgradedKind = depth > 1 ? .blockquote(depth: depth - 1) : .paragraph
+        case .listItem(_, let depth):
+            if depth > 0 {
+                adjustListDepth(at: index, to: depth - 1)
+                let caret = DocumentPosition(blockID: position.blockID, utf16Offset: 0)
+                self.selection = .collapsed(at: caret)
+                return caret
+            }
+            downgradedKind = .paragraph
+        case .paragraph, .rawMarkdown:
+            downgradedKind = nil
+        }
+
+        if let nextKind = downgradedKind {
+            storedBlocks[index].markDirty(kind: nextKind)
+            resetBoundarySeparatorsIfNeeded(at: index, oldKind: currentKind, newKind: nextKind)
+            if case .listItem(.ordered, let oldDepth) = currentKind {
+                renumberOrderedRun(atDepth: oldDepth, startingAfter: index)
+            }
+            hasStructuralChanges = true
+            let caret = DocumentPosition(blockID: position.blockID, utf16Offset: 0)
+            self.selection = .collapsed(at: caret)
+            return caret
         }
 
         guard index > 0 else {
@@ -294,7 +391,249 @@ public final class EditorSession {
         return caret
     }
 
+    @discardableResult
+    public func indentBlock(at blockID: BlockID) -> Bool {
+        guard let index = blockIndex(for: blockID),
+              case .listItem(_, let depth) = storedBlocks[index].block.kind else {
+            return false
+        }
+        let maxDepth = 6
+        let maxAllowedDepth = min(maxDepth, maxIndentDepth(forListItemAt: index))
+        guard depth < maxAllowedDepth else { return true }
+        adjustListDepth(at: index, to: depth + 1)
+        return true
+    }
+
+    @discardableResult
+    public func outdentBlock(at blockID: BlockID) -> Bool {
+        guard let index = blockIndex(for: blockID),
+              case .listItem(_, let depth) = storedBlocks[index].block.kind else {
+            return false
+        }
+        guard depth > 0 else { return true }
+        adjustListDepth(at: index, to: depth - 1)
+        return true
+    }
+
+    @discardableResult
+    public func toggleTaskItem(at blockID: BlockID) -> Bool {
+        guard let index = blockIndex(for: blockID),
+              case .listItem(let kind, let depth) = storedBlocks[index].block.kind,
+              case .task(let checked) = kind else {
+            return false
+        }
+        storedBlocks[index].markDirty(kind: .listItem(kind: .task(checked: !checked), depth: depth))
+        return true
+    }
+
     // MARK: - Helpers
+
+    private func maxIndentDepth(forListItemAt index: Int) -> Int {
+        guard index > 0, case .listItem(_, let previousDepth) = storedBlocks[index - 1].block.kind else {
+            return 0
+        }
+        return previousDepth + 1
+    }
+
+    private func adjustListDepth(at index: Int, to targetDepth: Int) {
+        guard case .listItem(let oldListKind, let oldDepth) = storedBlocks[index].block.kind else {
+            return
+        }
+        let adjustedKind: ListItemKind
+        if case .ordered = oldListKind {
+            adjustedKind = .ordered(number: nextOrderedNumber(forDepth: targetDepth, beforeIndex: index))
+        } else {
+            adjustedKind = oldListKind
+        }
+        storedBlocks[index].markDirty(kind: .listItem(kind: adjustedKind, depth: targetDepth))
+        hasStructuralChanges = true
+
+        if case .ordered = oldListKind {
+            renumberOrderedRun(atDepth: oldDepth, startingAfter: index)
+            renumberFollowingOrderedSiblings(after: index)
+        }
+    }
+
+    private func applyBlockInputRules(
+        at blockIndex: Int,
+        editStartOffset: Int,
+        caretOffset: inout Int
+    ) {
+        guard mode == .rendered && !isComposing else { return }
+        var effectiveEditStart = editStartOffset
+
+        while true {
+            let current = storedBlocks[blockIndex]
+            let text = current.block.plainText
+            guard let match = BlockInputRuleMatcher.match(
+                text: text,
+                currentKind: current.block.kind,
+                currentFormatting: current.listFormatting
+            ), effectiveEditStart < match.prefixUTF16Length else {
+                break
+            }
+
+            let oldKind = current.block.kind
+            let totalLen = current.block.runs.utf16Length
+            let remainingRuns = current.block.runs.sliced(
+                utf16Start: match.prefixUTF16Length,
+                utf16End: totalLen
+            )
+            storedBlocks[blockIndex].markDirty(kind: match.newKind, runs: remainingRuns)
+            if let formatting = match.listFormatting {
+                storedBlocks[blockIndex].listFormatting = formatting
+            }
+            resetBoundarySeparatorsIfNeeded(at: blockIndex, oldKind: oldKind, newKind: match.newKind)
+
+            caretOffset = max(0, caretOffset - match.prefixUTF16Length)
+            effectiveEditStart = max(0, effectiveEditStart - match.prefixUTF16Length)
+            hasStructuralChanges = true
+        }
+    }
+
+    private func resetBoundarySeparatorsIfNeeded(at index: Int, oldKind: BlockKind, newKind: BlockKind) {
+        let familyChanged = blockFamily(oldKind) != blockFamily(newKind)
+        let blockquoteDepthChanged: Bool
+        if case .blockquote(let d1) = oldKind, case .blockquote(let d2) = newKind, d1 != d2 {
+            blockquoteDepthChanged = true
+        } else {
+            blockquoteDepthChanged = false
+        }
+
+        guard familyChanged || blockquoteDepthChanged else { return }
+        if index > 0 {
+            storedBlocks[index].separatorBefore = nil
+        }
+        if index + 1 < storedBlocks.count {
+            let nextKind = storedBlocks[index + 1].block.kind
+            if blockquoteDepthChanged && blockFamily(nextKind) == .blockquote {
+                storedBlocks[index + 1].separatorBefore = nil
+            } else if familyChanged && (blockFamily(nextKind) == blockFamily(oldKind) || blockFamily(nextKind) == blockFamily(newKind)) {
+                storedBlocks[index + 1].separatorBefore = nil
+            }
+        }
+    }
+
+    private enum BlockFamily: Equatable {
+        case standard
+        case blockquote
+        case listItem
+    }
+
+    private func blockFamily(_ kind: BlockKind) -> BlockFamily {
+        switch kind {
+        case .blockquote:
+            return .blockquote
+        case .listItem:
+            return .listItem
+        case .paragraph, .heading, .rawMarkdown:
+            return .standard
+        }
+    }
+
+    private func leadingInsertedKind(before kind: BlockKind) -> BlockKind {
+        switch kind {
+        case .blockquote:
+            return kind
+        case .listItem(let listKind, let depth):
+            if case .task = listKind {
+                return .listItem(kind: .task(checked: false), depth: depth)
+            }
+            return kind
+        case .paragraph, .heading, .rawMarkdown:
+            return .paragraph
+        }
+    }
+
+    private func continuationKindAfter(_ kind: BlockKind) -> BlockKind {
+        switch kind {
+        case .blockquote(let depth):
+            return .blockquote(depth: depth)
+        case .listItem(let listKind, let depth):
+            switch listKind {
+            case .unordered:
+                return .listItem(kind: .unordered, depth: depth)
+            case .ordered(let number):
+                return .listItem(kind: .ordered(number: number + 1), depth: depth)
+            case .task:
+                return .listItem(kind: .task(checked: false), depth: depth)
+            }
+        case .paragraph, .heading, .rawMarkdown:
+            return .paragraph
+        }
+    }
+
+    private func nextOrderedNumber(forDepth targetDepth: Int, beforeIndex index: Int) -> Int {
+        var cursor = index - 1
+        while cursor >= 0 {
+            guard case .listItem(let kind, let depth) = storedBlocks[cursor].block.kind else {
+                break
+            }
+            if depth < targetDepth {
+                break
+            }
+            if depth == targetDepth {
+                if case .ordered(let number) = kind {
+                    return number + 1
+                }
+                break
+            }
+            cursor -= 1
+        }
+        return 1
+    }
+
+    /// Renumbers contiguous ordered siblings at `targetDepth` starting after `pivotIndex`,
+    /// based on the preceding ordered sibling at `targetDepth` before `pivotIndex`.
+    private func renumberOrderedRun(atDepth targetDepth: Int, startingAfter pivotIndex: Int) {
+        var expectedNumber = nextOrderedNumber(forDepth: targetDepth, beforeIndex: pivotIndex)
+        var cursor = pivotIndex + 1
+        while cursor < storedBlocks.count {
+            guard case .listItem(let nextKind, let nextDepth) = storedBlocks[cursor].block.kind else {
+                break
+            }
+            if nextDepth < targetDepth {
+                break
+            }
+            if nextDepth == targetDepth {
+                guard case .ordered(let existingNumber) = nextKind else { break }
+                if existingNumber != expectedNumber {
+                    storedBlocks[cursor].markDirty(
+                        kind: .listItem(kind: .ordered(number: expectedNumber), depth: targetDepth)
+                    )
+                }
+                expectedNumber += 1
+            }
+            cursor += 1
+        }
+    }
+
+    private func renumberFollowingOrderedSiblings(after index: Int) {
+        guard index < storedBlocks.count,
+              case .listItem(let insertedKind, let targetDepth) = storedBlocks[index].block.kind,
+              case .ordered(var runningNumber) = insertedKind else {
+            return
+        }
+        var cursor = index + 1
+        while cursor < storedBlocks.count {
+            guard case .listItem(let nextKind, let nextDepth) = storedBlocks[cursor].block.kind else {
+                break
+            }
+            if nextDepth < targetDepth {
+                break
+            }
+            if nextDepth == targetDepth {
+                guard case .ordered(let existingNumber) = nextKind else { break }
+                runningNumber += 1
+                if existingNumber != runningNumber {
+                    storedBlocks[cursor].markDirty(
+                        kind: .listItem(kind: .ordered(number: runningNumber), depth: targetDepth)
+                    )
+                }
+            }
+            cursor += 1
+        }
+    }
 
     private func blockIndex(for blockID: BlockID) -> Int? {
         storedBlocks.firstIndex { $0.block.id == blockID }

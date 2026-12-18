@@ -38,9 +38,17 @@ public struct InlineRun: Equatable, Sendable {
     }
 }
 
+public enum ListItemKind: Equatable, Hashable, Sendable {
+    case unordered
+    case ordered(number: Int)
+    case task(checked: Bool)
+}
+
 public enum BlockKind: Equatable, Sendable {
     case paragraph
     case heading(level: Int)
+    case blockquote(depth: Int)
+    case listItem(kind: ListItemKind, depth: Int)
     /// Top-level Markdown block not yet natively editable as a structured Block in this slice,
     /// preserved verbatim unless explicitly modified.
     case rawMarkdown

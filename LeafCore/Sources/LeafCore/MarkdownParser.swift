@@ -1,15 +1,54 @@
 import Foundation
 import Markdown
 
+internal enum UnorderedListMarker: String, Equatable, Hashable, Sendable {
+    case hyphen = "-"
+    case asterisk = "*"
+    case plus = "+"
+}
+
+internal enum OrderedListDelimiter: String, Equatable, Hashable, Sendable {
+    case period = "."
+    case parenthesis = ")"
+}
+
+internal struct ListFormatting: Equatable, Hashable, Sendable {
+    var unorderedMarker: UnorderedListMarker = .hyphen
+    var orderedDelimiter: OrderedListDelimiter = .period
+    var indentWidth: Int = 2
+    /// Exact original leading space count parsed from disk for this item's original depth, if known.
+    var originalLeadingSpaces: Int? = nil
+    var originalDepth: Int? = nil
+
+    func leadingSpacesForDepth(_ depth: Int) -> Int {
+        guard depth > 0 else { return 0 }
+        if let originalLeadingSpaces, let originalDepth, originalDepth == depth {
+            return originalLeadingSpaces
+        }
+        return depth * max(2, indentWidth)
+    }
+}
+
 internal struct StoredBlock: Equatable, Sendable {
     var block: Block
-    /// Exact original Markdown slice for this top-level block when clean.
+    /// Exact original Markdown slice for this block when clean.
     var rawMarkdown: String?
     /// Exact inter-block separator (or leading trivia for index 0) preceding this block in the original Document.
     var separatorBefore: String?
+    /// Original list marker/delimiter/indent metadata so dirty list items preserve original style.
+    var listFormatting: ListFormatting = ListFormatting()
 
     mutating func markDirty(runs: [InlineRun]) {
         block.runs = runs.isEmpty ? [InlineRun(text: "")] : runs
+        block.isDirty = true
+        rawMarkdown = nil
+    }
+
+    mutating func markDirty(kind: BlockKind, runs: [InlineRun]? = nil) {
+        block.kind = kind
+        if let runs {
+            block.runs = runs.isEmpty ? [InlineRun(text: "")] : runs
+        }
         block.isDirty = true
         rawMarkdown = nil
     }
@@ -27,6 +66,73 @@ internal protocol MarkdownParsing: Sendable {
 }
 
 internal struct SwiftMarkdownParser: MarkdownParsing {
+    private struct ParseContext {
+        let source: String
+        let lineIndex: UTF8LineIndex
+        var cursor: String.UTF8View.Index
+        var storedBlocks: [StoredBlock] = []
+
+        init(source: String) {
+            self.source = source
+            self.lineIndex = UTF8LineIndex(source: source)
+            self.cursor = source.utf8.startIndex
+        }
+
+        mutating func sliceRange(
+            lowerBound: String.UTF8View.Index,
+            upperBound: String.UTF8View.Index
+        ) -> (separator: String, rawSlice: String) {
+            let start = max(cursor, lowerBound)
+            var end = max(start, min(upperBound, source.utf8.endIndex))
+            end = trimmingSingleTrailingLineBreak(start: start, end: end)
+            end = extendingToEndOfLine(from: end)
+
+            let separator = String(source.utf8[cursor..<start]) ?? ""
+            let rawSlice = String(source.utf8[start..<end]) ?? ""
+            cursor = end
+            return (separator, rawSlice)
+        }
+
+        mutating func sliceSingleLine(from lineStart: String.UTF8View.Index) -> (separator: String, rawSlice: String) {
+            let start = max(cursor, lineStart)
+            let end = extendingToEndOfLine(from: start)
+            let separator = String(source.utf8[cursor..<start]) ?? ""
+            let rawSlice = String(source.utf8[start..<end]) ?? ""
+            cursor = end
+            return (separator, rawSlice)
+        }
+
+        private func trimmingSingleTrailingLineBreak(
+            start: String.UTF8View.Index,
+            end: String.UTF8View.Index
+        ) -> String.UTF8View.Index {
+            guard end > start else { return end }
+            let prev = source.utf8.index(before: end)
+            if source.utf8[prev] == UInt8(ascii: "\n") {
+                if prev > start {
+                    let beforePrev = source.utf8.index(before: prev)
+                    if source.utf8[beforePrev] == UInt8(ascii: "\r") {
+                        return beforePrev
+                    }
+                }
+                return prev
+            }
+            return end
+        }
+
+        private func extendingToEndOfLine(from index: String.UTF8View.Index) -> String.UTF8View.Index {
+            var pos = index
+            while pos < source.utf8.endIndex {
+                let byte = source.utf8[pos]
+                if byte == UInt8(ascii: "\n") || byte == UInt8(ascii: "\r") {
+                    break
+                }
+                pos = source.utf8.index(after: pos)
+            }
+            return pos
+        }
+    }
+
     func parse(_ source: String) -> ParsedDocument {
         let lineEnding = source.contains("\r\n") ? "\r\n" : "\n"
         guard !source.isEmpty else {
@@ -44,25 +150,30 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
         }
 
         let document = Markdown.Document(parsing: source)
-        let lineIndex = UTF8LineIndex(source: source)
-        var storedBlocks: [StoredBlock] = []
-        var cursor = source.utf8.startIndex
+        var ctx = ParseContext(source: source)
 
         for child in document.blockChildren {
             guard let range = child.range else { continue }
-            guard let rawRange = lineIndex.utf8Range(for: range) else { continue }
 
-            let start = max(cursor, rawRange.lowerBound)
-            var end = max(start, min(rawRange.upperBound, source.utf8.endIndex))
-            end = trimmingSingleTrailingLineBreak(in: source, start: start, end: end)
-            end = extendingToEndOfLine(in: source, from: end)
+            if let quote = child as? BlockQuote, isFlattenableBlockQuote(quote) {
+                flattenBlockQuote(quote, depth: 1, context: &ctx)
+                continue
+            }
 
-            let separator = String(source.utf8[cursor..<start]) ?? ""
-            let rawSlice = String(source.utf8[start..<end]) ?? ""
-            cursor = end
+            if let unorderedList = child as? UnorderedList, isFlattenableList(unorderedList) {
+                flattenList(unorderedList, isOrdered: false, startIndex: 1, depth: 0, context: &ctx)
+                continue
+            }
 
+            if let orderedList = child as? OrderedList, isFlattenableList(orderedList) {
+                flattenList(orderedList, isOrdered: true, startIndex: Int(orderedList.startIndex), depth: 0, context: &ctx)
+                continue
+            }
+
+            guard let rawRange = ctx.lineIndex.utf8Range(for: range) else { continue }
+            let (separator, rawSlice) = ctx.sliceRange(lowerBound: rawRange.lowerBound, upperBound: rawRange.upperBound)
             let block = convertBlock(child, rawSlice: rawSlice)
-            storedBlocks.append(
+            ctx.storedBlocks.append(
                 StoredBlock(
                     block: block,
                     rawMarkdown: rawSlice,
@@ -71,7 +182,7 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
             )
         }
 
-        if storedBlocks.isEmpty {
+        if ctx.storedBlocks.isEmpty {
             // Whitespace-only Document: keep a single editable paragraph while preserving original bytes until edited.
             return ParsedDocument(
                 blocks: [
@@ -86,46 +197,192 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
             )
         }
 
-        let trailingTrivia = String(source.utf8[cursor..<source.utf8.endIndex]) ?? ""
+        let trailingTrivia = String(source.utf8[ctx.cursor..<source.utf8.endIndex]) ?? ""
         return ParsedDocument(
-            blocks: storedBlocks,
+            blocks: ctx.storedBlocks,
             trailingTrivia: trailingTrivia,
             lineEnding: lineEnding
         )
     }
 
-    private func trimmingSingleTrailingLineBreak(
-        in source: String,
-        start: String.UTF8View.Index,
-        end: String.UTF8View.Index
-    ) -> String.UTF8View.Index {
-        guard end > start else { return end }
-        let prev = source.utf8.index(before: end)
-        if source.utf8[prev] == UInt8(ascii: "\n") {
-            if prev > start {
-                let beforePrev = source.utf8.index(before: prev)
-                if source.utf8[beforePrev] == UInt8(ascii: "\r") {
-                    return beforePrev
-                }
+    private func isFlattenableBlockQuote(_ quote: BlockQuote) -> Bool {
+        for child in quote.blockChildren {
+            if child is Paragraph {
+                continue
             }
-            return prev
+            if let nested = child as? BlockQuote {
+                if !isFlattenableBlockQuote(nested) { return false }
+                continue
+            }
+            return false
         }
-        return end
+        return true
     }
 
-    private func extendingToEndOfLine(
-        in source: String,
-        from index: String.UTF8View.Index
-    ) -> String.UTF8View.Index {
-        var cursor = index
-        while cursor < source.utf8.endIndex {
-            let byte = source.utf8[cursor]
-            if byte == UInt8(ascii: "\n") || byte == UInt8(ascii: "\r") {
+    private func flattenBlockQuote(
+        _ quote: BlockQuote,
+        depth: Int,
+        context ctx: inout ParseContext
+    ) {
+        let children = Array(quote.blockChildren)
+        if children.isEmpty {
+            guard let range = quote.range,
+                  let lineStart = ctx.lineIndex.lineStart(forLine: range.lowerBound.line),
+                  let rawRange = ctx.lineIndex.utf8Range(for: range) else {
+                return
+            }
+            let (separator, rawSlice) = ctx.sliceRange(lowerBound: lineStart, upperBound: rawRange.upperBound)
+            ctx.storedBlocks.append(
+                StoredBlock(
+                    block: Block(kind: .blockquote(depth: depth), runs: [InlineRun(text: "")], isDirty: false),
+                    rawMarkdown: rawSlice,
+                    separatorBefore: separator
+                )
+            )
+            return
+        }
+
+        for child in children {
+            if let nested = child as? BlockQuote {
+                flattenBlockQuote(nested, depth: depth + 1, context: &ctx)
+            } else if let paragraph = child as? Paragraph,
+                      let range = paragraph.range,
+                      let lineStart = ctx.lineIndex.lineStart(forLine: range.lowerBound.line),
+                      let rawRange = ctx.lineIndex.utf8Range(for: range) {
+                let (separator, rawSlice) = ctx.sliceRange(lowerBound: lineStart, upperBound: rawRange.upperBound)
+                let runs = extractInlineRuns(from: paragraph.inlineChildren)
+                ctx.storedBlocks.append(
+                    StoredBlock(
+                        block: Block(kind: .blockquote(depth: depth), runs: runs, isDirty: false),
+                        rawMarkdown: rawSlice,
+                        separatorBefore: separator
+                    )
+                )
+            }
+        }
+    }
+
+    private func isFlattenableList(_ list: any ListItemContainer) -> Bool {
+        for item in list.listItems {
+            var sawParagraph = false
+            var sawSublist = false
+            for child in item.blockChildren {
+                if child is Paragraph {
+                    if sawParagraph || sawSublist { return false }
+                    sawParagraph = true
+                } else if let subUnordered = child as? UnorderedList {
+                    sawSublist = true
+                    if !isFlattenableList(subUnordered) { return false }
+                } else if let subOrdered = child as? OrderedList {
+                    sawSublist = true
+                    if !isFlattenableList(subOrdered) { return false }
+                } else {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private func flattenList(
+        _ list: any ListItemContainer,
+        isOrdered: Bool,
+        startIndex: Int,
+        depth: Int,
+        context ctx: inout ParseContext
+    ) {
+        for (offset, item) in list.listItems.enumerated() {
+            guard let itemRange = item.range,
+                  let lineStart = ctx.lineIndex.lineStart(forLine: itemRange.lowerBound.line) else {
+                continue
+            }
+
+            let children = Array(item.blockChildren)
+            let leadingParagraph = children.first as? Paragraph
+
+            let separator: String
+            let rawSlice: String
+            if let paraRange = leadingParagraph?.range,
+               let paraUTF8 = ctx.lineIndex.utf8Range(for: paraRange) {
+                (separator, rawSlice) = ctx.sliceRange(lowerBound: lineStart, upperBound: paraUTF8.upperBound)
+            } else {
+                (separator, rawSlice) = ctx.sliceSingleLine(from: lineStart)
+            }
+
+            let formatting = detectListFormatting(from: rawSlice, depth: depth, isOrdered: isOrdered)
+            let itemKind: ListItemKind
+            switch item.checkbox {
+            case .checked:
+                itemKind = .task(checked: true)
+            case .unchecked:
+                itemKind = .task(checked: false)
+            case nil:
+                itemKind = isOrdered ? .ordered(number: startIndex + offset) : .unordered
+            }
+
+            let runs: [InlineRun]
+            if let leadingParagraph {
+                runs = extractInlineRuns(from: leadingParagraph.inlineChildren)
+            } else {
+                runs = [InlineRun(text: "")]
+            }
+
+            ctx.storedBlocks.append(
+                StoredBlock(
+                    block: Block(
+                        kind: .listItem(kind: itemKind, depth: depth),
+                        runs: runs,
+                        isDirty: false
+                    ),
+                    rawMarkdown: rawSlice,
+                    separatorBefore: separator,
+                    listFormatting: formatting
+                )
+            )
+
+            for child in children {
+                if let subUnordered = child as? UnorderedList {
+                    flattenList(subUnordered, isOrdered: false, startIndex: 1, depth: depth + 1, context: &ctx)
+                } else if let subOrdered = child as? OrderedList {
+                    flattenList(subOrdered, isOrdered: true, startIndex: Int(subOrdered.startIndex), depth: depth + 1, context: &ctx)
+                }
+            }
+        }
+    }
+
+    private func detectListFormatting(from rawSlice: String, depth: Int, isOrdered: Bool) -> ListFormatting {
+        var formatting = ListFormatting()
+        var leadingSpaces = 0
+        var index = rawSlice.startIndex
+        while index < rawSlice.endIndex {
+            let ch = rawSlice[index]
+            if ch == " " {
+                leadingSpaces += 1
+            } else if ch == "\t" {
+                leadingSpaces += 2
+            } else {
                 break
             }
-            cursor = source.utf8.index(after: cursor)
+            index = rawSlice.index(after: index)
         }
-        return cursor
+        if depth > 0 {
+            formatting.originalLeadingSpaces = leadingSpaces
+            formatting.originalDepth = depth
+            if leadingSpaces >= depth * 2 {
+                formatting.indentWidth = leadingSpaces / depth
+            }
+        }
+
+        if isOrdered {
+            while index < rawSlice.endIndex, rawSlice[index].isASCII, rawSlice[index].isNumber {
+                index = rawSlice.index(after: index)
+            }
+            formatting.orderedDelimiter = (index < rawSlice.endIndex && rawSlice[index] == ")") ? .parenthesis : .period
+        } else if index < rawSlice.endIndex,
+                  let marker = UnorderedListMarker(rawValue: String(rawSlice[index])) {
+            formatting.unorderedMarker = marker
+        }
+        return formatting
     }
 
     private func convertBlock(_ markup: any BlockMarkup, rawSlice: String) -> Block {
@@ -152,7 +409,7 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
             case let text as Text:
                 runs.appendMerged(InlineRun(text: text.string, style: inheritedStyle, linkDestination: inheritedLink))
             case is SoftBreak, is LineBreak:
-                runs.appendMerged(InlineRun(text: "\n", style: inheritedStyle, linkDestination: inheritedLink))
+                runs.appendMerged(InlineRun(text: " ", style: inheritedStyle, linkDestination: inheritedLink))
             case let inlineCode as InlineCode:
                 runs.appendMerged(InlineRun(text: inlineCode.code, style: inheritedStyle.union(.code), linkDestination: inheritedLink))
             case let emphasis as Emphasis:
@@ -204,6 +461,11 @@ private struct UTF8LineIndex {
             index = next
         }
         self.lineStarts = starts
+    }
+
+    func lineStart(forLine line: Int) -> String.UTF8View.Index? {
+        guard line >= 1, line <= lineStarts.count else { return nil }
+        return lineStarts[line - 1]
     }
 
     func utf8Range(for range: SourceRange) -> Range<String.UTF8View.Index>? {
