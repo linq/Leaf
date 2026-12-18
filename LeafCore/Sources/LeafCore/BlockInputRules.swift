@@ -34,7 +34,7 @@ internal enum BlockInputRuleMatcher {
                 newKind: .listItem(kind: .task(checked: checked), depth: depth),
                 listFormatting: currentFormatting
             )
-        case .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
+        case .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
             return nil
         }
     }
@@ -177,7 +177,93 @@ internal enum BlockInputRuleMatcher {
             return .table(table)
         }
 
+        // Standalone image syntax: `![alt](source)` or `![alt](source "title")`
+        if content.hasPrefix("!["), let imageData = matchStandaloneImage(in: content) {
+            return .image(imageData)
+        }
+
         return nil
+    }
+
+    private static func matchStandaloneImage(in content: Substring) -> ImageData? {
+        let trimmed = content.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("!["), trimmed.hasSuffix(")") else { return nil }
+
+        // Find the unescaped closing `]` for alt text.
+        var idx = trimmed.index(trimmed.startIndex, offsetBy: 2)
+        var alt = ""
+        var foundCloseBracket = false
+        while idx < trimmed.endIndex {
+            let ch = trimmed[idx]
+            if ch == "\\" {
+                let next = trimmed.index(after: idx)
+                if next < trimmed.endIndex {
+                    alt.append(trimmed[next])
+                    idx = trimmed.index(after: next)
+                    continue
+                }
+                alt.append(ch)
+                idx = next
+                continue
+            }
+            if ch == "]" {
+                foundCloseBracket = true
+                idx = trimmed.index(after: idx)
+                break
+            }
+            alt.append(ch)
+            idx = trimmed.index(after: idx)
+        }
+        guard foundCloseBracket, idx < trimmed.endIndex, trimmed[idx] == "(" else { return nil }
+
+        let innerStart = trimmed.index(after: idx)
+        let innerEnd = trimmed.index(before: trimmed.endIndex)
+        let inner = trimmed[innerStart..<innerEnd].trimmingCharacters(in: .whitespaces)
+        guard !inner.isEmpty else {
+            return ImageData(source: "", altText: alt, title: nil, scale: 1.0)
+        }
+
+        let source: String
+        let remainder: Substring
+        if inner.hasPrefix("<") {
+            guard let closeAngle = inner.firstIndex(of: ">") else { return nil }
+            source = String(inner[inner.index(after: inner.startIndex)..<closeAngle])
+            remainder = inner[inner.index(after: closeAngle)...].trimmingCharacters(in: .whitespaces)[...]
+        } else {
+            var destEnd = inner.startIndex
+            var parenDepth = 0
+            while destEnd < inner.endIndex {
+                let ch = inner[destEnd]
+                if ch.isWhitespace && parenDepth == 0 {
+                    break
+                }
+                if ch == "(" {
+                    parenDepth += 1
+                } else if ch == ")" {
+                    guard parenDepth > 0 else { return nil }
+                    parenDepth -= 1
+                }
+                destEnd = inner.index(after: destEnd)
+            }
+            guard parenDepth == 0 else { return nil }
+            source = String(inner[inner.startIndex..<destEnd])
+            remainder = inner[destEnd...].trimmingCharacters(in: .whitespaces)[...]
+        }
+
+        let title: String?
+        if remainder.isEmpty {
+            title = nil
+        } else if (remainder.hasPrefix("\"") && remainder.hasSuffix("\"") && remainder.count >= 2)
+            || (remainder.hasPrefix("'") && remainder.hasSuffix("'") && remainder.count >= 2) {
+            let rawTitle = String(remainder.dropFirst().dropLast())
+            title = rawTitle
+                .replacingOccurrences(of: "\\\"", with: "\"")
+                .replacingOccurrences(of: "\\\\", with: "\\")
+        } else {
+            return nil
+        }
+
+        return ImageData(source: source, altText: alt, title: title, scale: 1.0)
     }
 
     private static func matchTableHeader(runs: [InlineRun], plainText: String) -> TableData? {

@@ -1,4 +1,6 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import Leaf
 import LeafCore
@@ -1269,5 +1271,437 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertEqual(host.flowTextViews.count, 1)
         XCTAssertTrue(host.flowTextViews[0] === initialTopFlow)
         XCTAssertEqual(host.flowTextViews[0].string, "Kept Title\nKept outro.")
+    }
+
+    // MARK: - Image Heavy Block, ImageIO Downsampling, LRU Cache, Paste & Drag-Drop Tests
+
+    private func makeTestPNGData(width: Int, height: Int, color: (CGFloat, CGFloat, CGFloat)) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw NSError(domain: "LeafTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create CGContext"])
+        }
+        ctx.setFillColor(red: color.0, green: color.1, blue: color.2, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let cgImage = ctx.makeImage() else {
+            throw NSError(domain: "LeafTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to make CGImage"])
+        }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            throw NSError(domain: "LeafTests", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to create CGImageDestination"])
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw NSError(domain: "LeafTests", code: 4, userInfo: [NSLocalizedDescriptionKey: "Failed to finalize PNG"])
+        }
+        return data as Data
+    }
+
+    private func waitForCondition(
+        timeout: TimeInterval = 5.0,
+        condition: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        return condition()
+    }
+
+    func testImageIODownsamplingRespectsDisplayPixelSizeScaleFactorAndStrictLRUCacheEviction() async throws {
+        let docDir = tempDirectory.appendingPathComponent("image-cache-doc", isDirectory: true)
+        let assetsDir = docDir.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+
+        // Generate three large 2400x1200 high-resolution PNG images on disk.
+        let pngA = try makeTestPNGData(width: 2400, height: 1200, color: (0.85, 0.25, 0.25))
+        let pngB = try makeTestPNGData(width: 2400, height: 1200, color: (0.25, 0.75, 0.35))
+        let pngC = try makeTestPNGData(width: 2400, height: 1200, color: (0.25, 0.45, 0.85))
+        try pngA.write(to: assetsDir.appendingPathComponent("a.png"))
+        try pngB.write(to: assetsDir.appendingPathComponent("b.png"))
+        try pngC.write(to: assetsDir.appendingPathComponent("c.png"))
+
+        let docURL = docDir.appendingPathComponent("gallery.md")
+        let markdown = """
+        Intro
+
+        ![First](assets/a.png)
+
+        Middle
+
+        ![Second](assets/b.png)
+
+        ![Third](assets/c.png)
+        """ + "\n"
+        try markdown.write(to: docURL, atomically: true, encoding: .utf8)
+
+        let session = EditorSession(assetStore: FileSystemAssetStore(), documentURL: docURL)
+        session.load(markdown: markdown, documentURL: docURL)
+
+        // Strict LRU cache ceiling: at width 512pt (contentWidth = 512 - 112 = 400pt) & 1x scale,
+        // each 2400x1200 image downsamples to 400x200 (~320 KB). Cap at 700 KB so at most 2 fit!
+        let maxCacheBytes = 700 * 1024
+        let pipeline = ImageAssetPipeline(maxMemoryBytes: maxCacheBytes)
+        let host = EditorCanvasHost(session: session, imagePipeline: pipeline)
+        host.imageBackingScaleOverride = 1.0
+        host.frame = NSRect(x: 0, y: 0, width: 512, height: 800)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(host.imageBlockViews.count, 3)
+
+        let allLoaded = await waitForCondition {
+            host.imageBlockViews.allSatisfy {
+                if case .loaded = $0.loadState { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(allLoaded, "Expected all 3 local images to finish ImageIO downsampling")
+
+        // 1. Every image is downsampled to display pixel size (~400x200), never decoded at full 2400x1200.
+        for imageView in host.imageBlockViews {
+            guard let cgImage = imageView.renderedCGImage else {
+                return XCTFail("Expected rendered CGImage")
+            }
+            XCTAssertEqual(cgImage.width, 400)
+            XCTAssertEqual(cgImage.height, 200)
+            if case .loaded(let decodedSize, let intrinsicSize) = imageView.loadState {
+                XCTAssertEqual(decodedSize, CGSize(width: 400, height: 200))
+                XCTAssertEqual(intrinsicSize, CGSize(width: 2400, height: 1200))
+            } else {
+                XCTFail("Expected loaded state")
+            }
+        }
+
+        // 2. Strict byte ceiling holds and LRU eviction occurred for the 3rd image.
+        XCTAssertLessThanOrEqual(pipeline.cache.currentMemoryBytes, maxCacheBytes)
+        XCTAssertGreaterThanOrEqual(pipeline.cache.evictionCount, 1)
+        XCTAssertLessThanOrEqual(pipeline.cache.entryCount, 2)
+
+        // 3. Changing display scale to 50% via micro-bar downsamples further to 200x100 at 1x.
+        let firstView = host.imageBlockViews[0]
+        firstView.applyScalePreset(0.5)
+        let rescaledLoaded = await waitForCondition {
+            firstView.renderedCGImage?.width == 200
+        }
+        XCTAssertTrue(rescaledLoaded, "Expected 50% display scale to downsample to 200px width")
+        XCTAssertEqual(firstView.renderedCGImage?.height, 100)
+
+        // 4. Switching to 2x Retina triggers automatic re-downsampling via viewDidChangeBackingProperties().
+        host.imageBackingScaleOverride = 2.0
+        firstView.viewDidChangeBackingProperties()
+        let retinaLoaded = await waitForCondition {
+            firstView.renderedCGImage?.width == 400
+        }
+        XCTAssertTrue(retinaLoaded, "Expected 2x Retina backing scale to downsample 200pt to 400px width")
+        XCTAssertEqual(firstView.renderedCGImage?.height, 200)
+        XCTAssertLessThanOrEqual(pipeline.cache.currentMemoryBytes, maxCacheBytes)
+
+        // 5. Tall portrait image (1600x3200) is bounded by maxRenderedImageHeight * backingScale instead of over-decoding.
+        let portraitPNG = try makeTestPNGData(width: 1600, height: 3200, color: (0.6, 0.3, 0.7))
+        try portraitPNG.write(to: assetsDir.appendingPathComponent("portrait.png"))
+        let portraitSession = EditorSession(assetStore: FileSystemAssetStore(), documentURL: docURL)
+        portraitSession.load(markdown: "![Tall](assets/portrait.png)\n", documentURL: docURL)
+        let portraitHost = EditorCanvasHost(
+            session: portraitSession,
+            imagePipeline: ImageAssetPipeline(maxMemoryBytes: 8 * 1024 * 1024)
+        )
+        portraitHost.imageBackingScaleOverride = 1.0
+        portraitHost.frame = NSRect(x: 0, y: 0, width: 680, height: 800)
+        portraitHost.layoutSubtreeIfNeeded()
+
+        let portraitView = portraitHost.imageBlockViews[0]
+        let portraitLoaded = await waitForCondition {
+            if case .loaded = portraitView.loadState { return true }
+            return false
+        }
+        XCTAssertTrue(portraitLoaded)
+        XCTAssertLessThanOrEqual(portraitView.renderedCGImage?.height ?? .max, Int(ImageBlockView.maxRenderedImageHeight))
+        XCTAssertLessThanOrEqual(portraitView.renderedCGImage?.width ?? .max, 280)
+    }
+
+    func testRemoteImageAsyncFetchCancellationAndErrorPlaceholderWithRetry() async throws {
+        let remotePNG = try makeTestPNGData(width: 1600, height: 800, color: (0.2, 0.5, 0.9))
+
+        final class FetchTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var cancelledSlowFetch = false
+            var shouldFailFlaky = true
+            var slowStarted = false
+
+            func markSlowStarted() {
+                lock.lock()
+                slowStarted = true
+                lock.unlock()
+            }
+
+            func markSlowCancelled() {
+                lock.lock()
+                cancelledSlowFetch = true
+                lock.unlock()
+            }
+
+            func readSlowStarted() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return slowStarted
+            }
+
+            func readSlowCancelled() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return cancelledSlowFetch
+            }
+
+            func readShouldFailFlaky() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return shouldFailFlaky
+            }
+
+            func setShouldFailFlaky(_ value: Bool) {
+                lock.lock()
+                shouldFailFlaky = value
+                lock.unlock()
+            }
+        }
+
+        let tracker = FetchTracker()
+        let pipeline = ImageAssetPipeline(maxMemoryBytes: 8 * 1024 * 1024) { url in
+            switch url.lastPathComponent {
+            case "good.png":
+                try await Task.sleep(nanoseconds: 25_000_000)
+                return remotePNG
+            case "slow.png":
+                tracker.markSlowStarted()
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return remotePNG
+                } onCancel: {
+                    tracker.markSlowCancelled()
+                }
+            case "flaky.png":
+                if tracker.readShouldFailFlaky() {
+                    throw ImageAssetError.httpError(404)
+                }
+                return remotePNG
+            default:
+                throw ImageAssetError.httpError(404)
+            }
+        }
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: """
+        ![Good](https://cdn.example.com/good.png)
+
+        ![Slow](https://cdn.example.com/slow.png)
+
+        ![Flaky](https://cdn.example.com/flaky.png)
+        """)
+
+        let host = EditorCanvasHost(session: session, imagePipeline: pipeline)
+        host.imageBackingScaleOverride = 1.0
+        host.frame = NSRect(x: 0, y: 0, width: 512, height: 800)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(host.imageBlockViews.count, 3)
+        let goodView = host.imageBlockViews[0]
+        let slowView = host.imageBlockViews[1]
+        let flakyView = host.imageBlockViews[2]
+
+        // 1. Good remote image loads asynchronously and downsamples to 400x200.
+        let goodLoaded = await waitForCondition {
+            if case .loaded = goodView.loadState { return true }
+            return false
+        }
+        XCTAssertTrue(goodLoaded)
+        XCTAssertEqual(goodView.renderedCGImage?.width, 400)
+        XCTAssertEqual(goodView.renderedCGImage?.height, 200)
+
+        // 2. Flaky remote image shows failure placeholder on HTTP 404.
+        let flakyFailed = await waitForCondition {
+            if case .failed = flakyView.loadState { return true }
+            return false
+        }
+        XCTAssertTrue(flakyFailed)
+
+        // 3. Cancelling an in-flight load resets state to .idle (never stuck in .loading), and deleting cancels the fetch.
+        let slowStarted = await waitForCondition { tracker.readSlowStarted() }
+        XCTAssertTrue(slowStarted)
+        slowView.cancelPendingLoad()
+        XCTAssertEqual(slowView.loadState, .idle)
+
+        let slowCancelled = await waitForCondition { tracker.readSlowCancelled() }
+        XCTAssertTrue(slowCancelled, "Expected cancelling an in-flight remote image to cancel its fetch task")
+
+        let slowBlockID = slowView.blockID
+        _ = session.deleteHeavyBlock(at: slowBlockID)
+        host.reloadFromSession(caretPosition: session.selection?.focus, animated: false)
+        XCTAssertEqual(host.imageBlockViews.count, 2)
+
+        // 4. Retrying the failed remote image after recovery loads it cleanly.
+        tracker.setShouldFailFlaky(false)
+        flakyView.retryLoad()
+        let flakyRecovered = await waitForCondition {
+            if case .loaded = flakyView.loadState { return true }
+            return false
+        }
+        XCTAssertTrue(flakyRecovered)
+        XCTAssertEqual(flakyView.renderedCGImage?.width, 400)
+    }
+
+    func testImageMicroBarPopoverKeyboardTraversalPasteAndWorkspaceDragDropEndToEnd() async throws {
+        let workspaceDir = tempDirectory.appendingPathComponent("MyWorkspace", isDirectory: true)
+        let notesDir = workspaceDir.appendingPathComponent("notes", isDirectory: true)
+        let mediaDir = workspaceDir.appendingPathComponent("media", isDirectory: true)
+        let externalDir = tempDirectory.appendingPathComponent("ExternalDownloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: notesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+
+        let pngBytes = try makeTestPNGData(width: 800, height: 400, color: (0.4, 0.6, 0.3))
+        let insideImageURL = mediaDir.appendingPathComponent("workspace-pic.png")
+        let externalImageURL = externalDir.appendingPathComponent("outside-pic.png")
+        try pngBytes.write(to: insideImageURL)
+        try pngBytes.write(to: externalImageURL)
+
+        let docURL = notesDir.appendingPathComponent("post.md")
+        let initialMarkdown = """
+        #   Kept Heading  ###
+
+        Top paragraph.
+
+        Bottom *kept*.
+        """ + "\n"
+        try initialMarkdown.write(to: docURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: docURL, ofType: "net.daringfireball.markdown")
+        document.session.setWorkspaceURL(workspaceDir)
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.imageBackingScaleOverride = 1.0
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 700)
+        host.layoutSubtreeIfNeeded()
+
+        let initialFlow = host.flowTextViews[0]
+        XCTAssertTrue(window.makeFirstResponder(initialFlow))
+        // Place caret in "Top paragraph." so inserted image splits Flow Segment into Top + Image + Bottom.
+        let topParaOffset = ("Kept Heading\nTop" as NSString).length
+        initialFlow.setSelectedRange(NSRange(location: topParaOffset, length: 0))
+
+        // 1. Paste screenshot from custom NSPasteboard -> saved into notes/assets/screenshot.png
+        let customPasteboard = NSPasteboard.withUniqueName()
+        defer { customPasteboard.releaseGlobally() }
+        customPasteboard.clearContents()
+        customPasteboard.setData(pngBytes, forType: .png)
+
+        XCTAssertTrue(host.handlePaste(from: customPasteboard))
+        XCTAssertEqual(host.canvasItems.count, 3)
+        XCTAssertEqual(host.flowTextViews.count, 2)
+        XCTAssertEqual(host.imageBlockViews.count, 1)
+
+        let savedScreenshotURL = notesDir.appendingPathComponent("assets/screenshot.png")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedScreenshotURL.path))
+
+        let imageView = host.imageBlockViews[0]
+        let loaded = await waitForCondition {
+            if case .loaded = imageView.loadState { return true }
+            return false
+        }
+        XCTAssertTrue(loaded)
+
+        // 2. Selecting image reveals edge context micro-bar; no-op/scale-only popover save does NOT falsely dirty document.
+        imageView.selectImage()
+        XCTAssertTrue(imageView.isSelected)
+        XCTAssertTrue(imageView.isMicroBarVisible)
+        XCTAssertTrue(window.firstResponder === imageView)
+
+        var editCallbackCount = 0
+        let originalOnUserEdit = host.onUserEdit
+        host.onUserEdit = {
+            editCallbackCount += 1
+            originalOnUserEdit?()
+        }
+
+        imageView.openPropertiesPopover()
+        guard let scaleOnlyModel = host.activeImagePopoverModel else {
+            return XCTFail("Expected active ImagePropertiesPopoverModel")
+        }
+        scaleOnlyModel.scale = 0.5
+        scaleOnlyModel.save()
+        XCTAssertEqual(editCallbackCount, 0, "Scale-only popover save should not mark document edited")
+        XCTAssertEqual(imageView.imageData.scale, 0.5, accuracy: 0.001)
+
+        imageView.openPropertiesPopover()
+        guard let popoverModel = host.activeImagePopoverModel else {
+            return XCTFail("Expected active ImagePropertiesPopoverModel")
+        }
+        popoverModel.altText = "Architecture Shot"
+        popoverModel.scale = 0.75
+        popoverModel.save()
+        XCTAssertEqual(editCallbackCount, 1)
+
+        XCTAssertNil(host.activeImagePopover)
+        XCTAssertEqual(imageView.imageData.altText, "Architecture Shot")
+        XCTAssertEqual(imageView.imageData.scale, 0.75, accuracy: 0.001)
+        XCTAssertEqual(document.session.serializeMarkdown(), """
+        #   Kept Heading  ###
+
+        Top paragraph.
+
+        ![Architecture Shot](assets/screenshot.png)
+
+        Bottom *kept*.
+        """ + "\n")
+
+        // 3. Keyboard traversal: Up moves to upper FlowTextView, Down returns to image, Down moves to lower FlowTextView.
+        imageView.moveUp(nil)
+        XCTAssertTrue(window.firstResponder === host.flowTextViews[0])
+        host.flowTextViews[0].moveDown(nil)
+        XCTAssertTrue(window.firstResponder === imageView)
+        imageView.moveDown(nil)
+        XCTAssertTrue(window.firstResponder === host.flowTextViews[1])
+
+        // 4. Backspace while focused on image deletes it and automatically merges adjacent Flow Segments.
+        imageView.selectImage()
+        imageView.deleteBackward(nil)
+        XCTAssertEqual(host.canvasItems.count, 1)
+        XCTAssertEqual(host.imageBlockViews.count, 0)
+        XCTAssertEqual(host.flowTextViews.count, 1)
+        XCTAssertTrue(host.flowTextViews[0] === initialFlow)
+        XCTAssertEqual(host.flowTextViews[0].string, "Kept Heading\nTop paragraph.\nBottom kept.")
+
+        // 5. Drag-drop from INSIDE Workspace creates relative `../media/workspace-pic.png` WITHOUT copying into assets/.
+        let insideIDs = host.handleDroppedImageURLs([insideImageURL])
+        XCTAssertEqual(insideIDs.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: notesDir.appendingPathComponent("assets/workspace-pic.png").path))
+        XCTAssertEqual(
+            document.session.blocks.first(where: { $0.id == insideIDs[0] })?.kind,
+            .image(ImageData(source: "../media/workspace-pic.png"))
+        )
+
+        // 6. Drag-drop from OUTSIDE Workspace copies into notes/assets/outside-pic.png and references relative path.
+        let outsideIDs = host.handleDroppedImageURLs([externalImageURL])
+        XCTAssertEqual(outsideIDs.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: notesDir.appendingPathComponent("assets/outside-pic.png").path))
+        XCTAssertEqual(
+            document.session.blocks.first(where: { $0.id == outsideIDs[0] })?.kind,
+            .image(ImageData(source: "assets/outside-pic.png"))
+        )
     }
 }

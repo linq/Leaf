@@ -292,7 +292,7 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
         let lastBounds = lastLine.typographicBounds
 
         switch kind {
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
             return .none
 
         case .blockquote(let depth):
@@ -436,6 +436,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     var onRequestLinkPopover: (() -> Void)?
     var onNavigateOut: ((CanvasNavigationDirection) -> Bool)?
     var onFocusGained: ((UUID) -> Void)?
+    var onPasteFromPasteboard: ((NSPasteboard) -> Bool)?
+    var onHandleImageDrop: ((any NSDraggingInfo) -> Bool)?
 
     init(segment: FlowSegment) {
         self.segmentID = segment.id
@@ -488,7 +490,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     nonisolated static func headIndent(for kind: BlockKind) -> CGFloat {
         switch kind {
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
             return 0
         case .blockquote(let depth):
             let visualDepth = max(1, min(depth, 6))
@@ -955,10 +957,34 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func paste(_ sender: Any?) {
+        if onPasteFromPasteboard?(NSPasteboard.general) == true {
+            return
+        }
         guard let plain = NSPasteboard.general.string(forType: .string), !plain.isEmpty else {
             return
         }
         insertText(plain, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if ImagePasteboard.containsImage(sender.draggingPasteboard) {
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if ImagePasteboard.containsImage(sender.draggingPasteboard) {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if ImagePasteboard.containsImage(sender.draggingPasteboard) {
+            return onHandleImageDrop?(sender) ?? false
+        }
+        return super.performDragOperation(sender)
     }
 
     override func cut(_ sender: Any?) {
@@ -1120,7 +1146,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         paragraphStyle.headIndent = indent
 
         switch kind {
-        case .paragraph, .thematicBreak, .codeBlock, .table:
+        case .paragraph, .thematicBreak, .codeBlock, .table, .image:
             paragraphStyle.paragraphSpacing = 12
             return [
                 .font: NSFont.systemFont(ofSize: 16, weight: .regular),

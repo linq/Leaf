@@ -93,9 +93,65 @@ internal struct DirtyBlockSerializer: Sendable {
             )
         case .table(let table):
             return serializeTable(table, lineEnding: lineEnding)
+        case .image(let image):
+            return serializeImage(image)
         case .rawMarkdown:
             return block.plainText
         }
+    }
+
+    private func serializeImage(_ image: ImageData) -> String {
+        let escapedAlt = escapeImageAltText(image.altText)
+        let formattedSource = formatMarkdownDestination(image.source)
+        if let title = image.title, !title.isEmpty {
+            let escapedTitle = title
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "![\(escapedAlt)](\(formattedSource) \"\(escapedTitle)\")"
+        }
+        return "![\(escapedAlt)](\(formattedSource))"
+    }
+
+    private func escapeImageAltText(_ alt: String) -> String {
+        var result = ""
+        result.reserveCapacity(alt.count)
+        var backslashRun = 0
+        for ch in alt {
+            if ch == "\\" {
+                backslashRun += 1
+                result.append(ch)
+            } else if ch == "[" || ch == "]" {
+                if backslashRun % 2 == 0 {
+                    result.append("\\")
+                }
+                result.append(ch)
+                backslashRun = 0
+            } else if ch == "\n" || ch == "\r" {
+                backslashRun = 0
+                result.append(" ")
+            } else {
+                backslashRun = 0
+                result.append(ch)
+            }
+        }
+        // Escape an odd trailing backslash so it does not escape the closing `]` of `![alt](...)`.
+        if backslashRun % 2 == 1 {
+            result.append("\\")
+        }
+        return result
+    }
+
+    private func formatMarkdownDestination(_ destination: String) -> String {
+        let needsAngleBrackets = destination.contains(where: \.isWhitespace)
+            || destination.contains("(")
+            || destination.contains(")")
+        if needsAngleBrackets {
+            let sanitized = destination
+                .replacingOccurrences(of: "<", with: "%3C")
+                .replacingOccurrences(of: ">", with: "%3E")
+            return "<\(sanitized)>"
+        }
+        return destination
     }
 
     private func serializeTable(_ table: TableData, lineEnding: String) -> String {

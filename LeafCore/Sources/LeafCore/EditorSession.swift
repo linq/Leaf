@@ -13,6 +13,7 @@ public final class EditorSession {
 
     public let assetStore: any AssetStore
     public private(set) var documentURL: URL?
+    public private(set) var workspaceURL: URL?
     public private(set) var mode: EditorMode = .rendered
     public internal(set) var selection: DocumentSelection?
     public internal(set) var activeTableCellSelection: TableCellSelection?
@@ -42,12 +43,18 @@ public final class EditorSession {
 
     public init(
         assetStore: any AssetStore = InMemoryAssetStore(),
-        documentURL: URL? = nil
+        documentURL: URL? = nil,
+        workspaceURL: URL? = nil
     ) {
         self.assetStore = assetStore
         self.documentURL = documentURL
+        self.workspaceURL = workspaceURL
         self.parser = SwiftMarkdownParser()
         load(markdown: "", documentURL: documentURL)
+    }
+
+    public func setWorkspaceURL(_ url: URL?) {
+        self.workspaceURL = url
     }
 
     internal init(
@@ -214,7 +221,7 @@ public final class EditorSession {
 
         if range.startIndex == range.endIndex {
             switch storedBlocks[range.startIndex].block.kind {
-            case .thematicBreak, .table:
+            case .thematicBreak, .table, .image:
                 pendingTypingStyle = nil
                 let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: 0)
                 self.selection = .collapsed(at: caret)
@@ -406,6 +413,9 @@ public final class EditorSession {
         if case .table = currentKind {
             return exitHeavyBlockBelow(at: position.blockID)
         }
+        if case .image = currentKind {
+            return exitHeavyBlockBelow(at: position.blockID)
+        }
         if case .codeBlock = currentKind {
             return replaceText(
                 in: .collapsed(at: DocumentPosition(blockID: position.blockID, utf16Offset: clampedOffset)),
@@ -453,7 +463,7 @@ public final class EditorSession {
                 let caret = DocumentPosition(blockID: storedBlocks[index].block.id, utf16Offset: 0)
                 self.selection = .collapsed(at: caret)
                 return caret
-            case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
+            case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
                 break
             }
         }
@@ -535,6 +545,9 @@ public final class EditorSession {
         if case .thematicBreak = currentKind {
             return deleteHeavyBlock(at: position.blockID)
         }
+        if case .image = currentKind {
+            return deleteHeavyBlock(at: position.blockID)
+        }
         activeTableCellSelection = nil
 
         if clampedOffset > 0 {
@@ -576,7 +589,7 @@ public final class EditorSession {
                 return caret
             }
             downgradedKind = .paragraph
-        case .paragraph, .thematicBreak, .codeBlock, .table, .rawMarkdown:
+        case .paragraph, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
             downgradedKind = nil
         }
 
@@ -627,6 +640,12 @@ public final class EditorSession {
         if case .codeBlock = previousKind {
             let previousLen = storedBlocks[previousIndex].block.runs.utf16Length
             let caret = DocumentPosition(blockID: storedBlocks[previousIndex].block.id, utf16Offset: previousLen)
+            self.selection = .collapsed(at: caret)
+            return caret
+        }
+
+        if case .image = previousKind {
+            let caret = DocumentPosition(blockID: storedBlocks[previousIndex].block.id, utf16Offset: 0)
             self.selection = .collapsed(at: caret)
             return caret
         }
@@ -1018,7 +1037,7 @@ public final class EditorSession {
             return .blockquote
         case .listItem:
             return .listItem
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
             return .standard
         }
     }
@@ -1032,7 +1051,7 @@ public final class EditorSession {
                 return .listItem(kind: .task(checked: false), depth: depth)
             }
             return kind
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
             return .paragraph
         }
     }
@@ -1050,7 +1069,7 @@ public final class EditorSession {
             case .task:
                 return .listItem(kind: .task(checked: false), depth: depth)
             }
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
             return .paragraph
         }
     }

@@ -11,16 +11,25 @@ private final class FlippedCanvasDocumentView: NSView {
 /// into TextKit 2 views and standalone native Heavy Block views with 150ms interruptible Core Animation.
 final class EditorCanvasHost: NSView, NSPopoverDelegate {
     let session: EditorSession
+    let imagePipeline: ImageAssetPipeline
     var onUserEdit: (() -> Void)?
     var urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     /// Test hook to force Reduce Motion on or off; when `nil`, follows macOS accessibility setting.
     var reduceMotionOverride: Bool?
+    /// Test hook to fix the display backing scale factor for deterministic ImageIO downsampling tests.
+    var imageBackingScaleOverride: CGFloat?
 
     private struct ActiveLinkPopover {
         let popover: NSPopover
         let model: LinkPopoverModel
         let anchorRect: NSRect
         weak var anchorView: NSView?
+    }
+
+    private struct ActiveImagePopover {
+        let popover: NSPopover
+        let model: ImagePropertiesPopoverModel
+        weak var imageView: ImageBlockView?
     }
 
     private let scrollView = NSScrollView()
@@ -30,11 +39,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     private(set) var lastLayoutUsedAnimation: Bool = false
     private(set) var lastAnimationDuration: TimeInterval = 0
     private var linkPopoverSession: ActiveLinkPopover?
+    private var imagePopoverSession: ActiveImagePopover?
 
     var flowTextViews: [FlowTextView] { mountedViewsInOrder(as: FlowTextView.self) }
     var codeBlockViews: [CodeBlockView] { mountedViewsInOrder(as: CodeBlockView.self) }
     var thematicBreakViews: [ThematicBreakView] { mountedViewsInOrder(as: ThematicBreakView.self) }
     var tableBlockViews: [TableBlockView] { mountedViewsInOrder(as: TableBlockView.self) }
+    var imageBlockViews: [ImageBlockView] { mountedViewsInOrder(as: ImageBlockView.self) }
 
     private func mountedViewsInOrder<T: NSView>(as type: T.Type) -> [T] {
         canvasItems.compactMap { mountedViews[$0.id] as? T }
@@ -56,6 +67,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     var activeLinkPopover: NSPopover? { linkPopoverSession?.popover }
     var activeLinkPopoverModel: LinkPopoverModel? { linkPopoverSession?.model }
     var activeLinkAnchorRect: NSRect? { linkPopoverSession?.anchorRect }
+    var activeImagePopover: NSPopover? { imagePopoverSession?.popover }
+    var activeImagePopoverModel: ImagePropertiesPopoverModel? { imagePopoverSession?.model }
 
     private let horizontalMargin: CGFloat = 56
     private let maxReadingWidth: CGFloat = 720
@@ -63,13 +76,19 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     private let segmentGap: CGFloat = 14
     static let transitionDuration: TimeInterval = 0.15
 
-    init(session: EditorSession, onUserEdit: (() -> Void)? = nil) {
+    init(
+        session: EditorSession,
+        imagePipeline: ImageAssetPipeline = ImageAssetPipeline(),
+        onUserEdit: (() -> Void)? = nil
+    ) {
         self.session = session
+        self.imagePipeline = imagePipeline
         self.onUserEdit = onUserEdit
         super.init(frame: NSRect(x: 0, y: 0, width: 880, height: 680))
         wantsLayer = true
         layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
 
+        registerForDraggedTypes([.fileURL, .png, .tiff])
         configureScrollView()
         reloadFromSession(caretPosition: session.selection?.focus, animated: false)
     }
@@ -121,6 +140,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
 
         // Remove views whose CanvasItem no longer exists.
         for (id, view) in mountedViews where !newIDSet.contains(id) {
+            if let imagePopover = imagePopoverSession, imagePopover.model.blockID.rawValue == id {
+                dismissImagePopover(restoreFocus: false)
+            }
             view.removeFromSuperview()
             mountedViews.removeValue(forKey: id)
         }
@@ -252,6 +274,12 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
         view.onNavigateOut = { [weak self, weak view] direction in
             guard let self, let view else { return false }
             return self.navigate(fromItemID: view.segmentID, direction: direction)
+        }
+        view.onPasteFromPasteboard = { [weak self] pasteboard in
+            self?.handlePaste(from: pasteboard) ?? false
+        }
+        view.onHandleImageDrop = { [weak self] draggingInfo in
+            self?.handleImageDrop(from: draggingInfo) ?? false
         }
         return view
     }
@@ -432,6 +460,45 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
             }
             return tableView
 
+        case .image:
+            let imageView = ImageBlockView(
+                block: block,
+                pipeline: imagePipeline,
+                assetStore: session.assetStore,
+                documentURLProvider: { [weak self] in self?.session.documentURL }
+            )
+            imageView.backingScaleProvider = { [weak self] in
+                if let override = self?.imageBackingScaleOverride {
+                    return override
+                }
+                return self?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            }
+            imageView.reduceMotionProvider = { [weak self] in
+                self?.shouldReduceMotion() ?? false
+            }
+            imageView.onUpdateImage = { [weak self] blockID, imageData in
+                self?.updateImageBlock(blockID: blockID, imageData: imageData)
+            }
+            imageView.onDeleteBlock = { [weak self] blockID in
+                self?.deleteHeavyBlock(blockID)
+            }
+            imageView.onExitBelow = { [weak self] blockID in
+                self?.exitHeavyBlockBelow(blockID)
+            }
+            imageView.onNavigateOut = { [weak self] blockID, direction in
+                self?.navigate(fromItemID: blockID.rawValue, direction: direction) ?? false
+            }
+            imageView.onFocusGained = { [weak self] blockID in
+                self?.session.setSelection(.collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0)))
+            }
+            imageView.onHeightChanged = { [weak self] animated in
+                self?.layoutCanvasItems(animated: animated, newlyInserted: [])
+            }
+            imageView.onRequestEditPopover = { [weak self] imageBlockView, anchorRect in
+                self?.presentImagePopover(for: imageBlockView, anchorRect: anchorRect)
+            }
+            return imageView
+
         case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
             return nil
         }
@@ -446,9 +513,131 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     // MARK: - Heavy Block Actions & Cross-Segment Focus Navigation
 
     private func deleteHeavyBlock(_ blockID: BlockID) {
+        if imagePopoverSession?.model.blockID == blockID {
+            dismissImagePopover(restoreFocus: false)
+        }
         let caret = session.deleteHeavyBlock(at: blockID)
         reloadFromSession(caretPosition: caret, animated: true)
         onUserEdit?()
+    }
+
+    private func updateImageBlock(blockID: BlockID, imageData: ImageData) {
+        let previousImage: ImageData?
+        if let existing = session.blocks.first(where: { $0.id == blockID }),
+           case .image(let existingData) = existing.kind {
+            previousImage = existingData
+        } else {
+            previousImage = nil
+        }
+
+        guard session.updateImage(
+            at: blockID,
+            altText: imageData.altText,
+            source: imageData.source,
+            title: imageData.title,
+            scale: imageData.scale
+        ), let updatedBlock = session.blocks.first(where: { $0.id == blockID }) else {
+            return
+        }
+
+        if let imageView = mountedViews[blockID.rawValue] as? ImageBlockView {
+            imageView.update(with: updatedBlock)
+        }
+
+        if let previousImage, case .image(let updatedImage) = updatedBlock.kind {
+            let markdownChanged = previousImage.altText != updatedImage.altText
+                || previousImage.source != updatedImage.source
+                || previousImage.title != updatedImage.title
+            if markdownChanged {
+                onUserEdit?()
+            }
+        }
+    }
+
+    // MARK: - Image Paste & Drag-and-Drop
+
+    @objc func paste(_ sender: Any?) {
+        _ = handlePaste(from: .general)
+    }
+
+    @discardableResult
+    func handlePaste(from pasteboard: NSPasteboard, after blockID: BlockID? = nil) -> Bool {
+        guard session.mode == .rendered, !session.isComposing else { return false }
+
+        let imageURLs = ImagePasteboard.extractImageFileURLs(from: pasteboard)
+        if !imageURLs.isEmpty {
+            return !handleDroppedImageURLs(imageURLs, after: blockID).isEmpty
+        }
+
+        if let payload = ImagePasteboard.extractImageData(from: pasteboard) {
+            do {
+                let insertedID = try session.insertPastedImage(
+                    data: payload.data,
+                    suggestedFilename: payload.suggestedFilename,
+                    altText: "",
+                    after: blockID
+                )
+                reloadFromSession(
+                    caretPosition: DocumentPosition(blockID: insertedID, utf16Offset: 0),
+                    animated: true
+                )
+                onUserEdit?()
+                return true
+            } catch {
+                NSSound.beep()
+                return false
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    func handleDroppedImageURLs(_ urls: [URL], after blockID: BlockID? = nil) -> [BlockID] {
+        guard session.mode == .rendered, !session.isComposing else { return [] }
+        let imageURLs = urls.filter { ImagePasteboard.isImageFileURL($0) }
+        guard !imageURLs.isEmpty else { return [] }
+
+        var insertedIDs: [BlockID] = []
+        var anchorBlockID = blockID
+        for url in imageURLs {
+            do {
+                let createdID = try session.insertDroppedImage(
+                    fileURL: url,
+                    altText: "",
+                    after: anchorBlockID
+                )
+                insertedIDs.append(createdID)
+                anchorBlockID = createdID
+            } catch {
+                NSSound.beep()
+            }
+        }
+
+        if let lastID = insertedIDs.last {
+            reloadFromSession(
+                caretPosition: DocumentPosition(blockID: lastID, utf16Offset: 0),
+                animated: true
+            )
+            onUserEdit?()
+        }
+        return insertedIDs
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        ImagePasteboard.containsImage(sender.draggingPasteboard) ? .copy : []
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        ImagePasteboard.containsImage(sender.draggingPasteboard) ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        handleImageDrop(from: sender)
+    }
+
+    @discardableResult
+    func handleImageDrop(from draggingInfo: any NSDraggingInfo) -> Bool {
+        handlePaste(from: draggingInfo.draggingPasteboard)
     }
 
     private func tableData(for blockID: BlockID) -> TableData? {
@@ -768,10 +957,67 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        guard let closed = notification.object as? NSPopover, closed === linkPopoverSession?.popover else {
-            return
+        guard let closed = notification.object as? NSPopover else { return }
+        if closed === linkPopoverSession?.popover {
+            _ = clearLinkPopoverState(restoreFocus: true)
+        } else if closed === imagePopoverSession?.popover {
+            _ = clearImagePopoverState(restoreFocus: true)
         }
-        _ = clearLinkPopoverState(restoreFocus: true)
+    }
+
+    private func presentImagePopover(for imageView: ImageBlockView, anchorRect: NSRect) {
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        let blockID = imageView.blockID
+        let model = ImagePropertiesPopoverModel(blockID: blockID, imageData: imageView.imageData)
+        model.onSave = { [weak self] updatedImage in
+            guard let self else { return }
+            self.updateImageBlock(blockID: blockID, imageData: updatedImage)
+            self.dismissImagePopover(restoreFocus: true)
+        }
+        model.onDelete = { [weak self] in
+            guard let self else { return }
+            self.dismissImagePopover(restoreFocus: false)
+            self.deleteHeavyBlock(blockID)
+        }
+        model.onCancel = { [weak self] in
+            self?.dismissImagePopover(restoreFocus: true)
+        }
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = !shouldReduceMotion()
+        popover.delegate = self
+        popover.contentViewController = NSHostingController(rootView: ImagePropertiesPopoverView(model: model))
+
+        imagePopoverSession = ActiveImagePopover(
+            popover: popover,
+            model: model,
+            imageView: imageView
+        )
+        imageView.setPopoverPresented(true)
+
+        if imageView.window != nil {
+            popover.show(relativeTo: anchorRect, of: imageView, preferredEdge: .maxY)
+        }
+    }
+
+    func dismissImagePopover(restoreFocus: Bool = true) {
+        let existing = clearImagePopoverState(restoreFocus: restoreFocus)
+        if let existing, existing.isShown {
+            existing.performClose(nil)
+        }
+    }
+
+    private func clearImagePopoverState(restoreFocus: Bool) -> NSPopover? {
+        guard let current = imagePopoverSession else { return nil }
+        imagePopoverSession = nil
+        current.imageView?.setPopoverPresented(false)
+        if restoreFocus, let imageView = current.imageView, let window = imageView.window {
+            window.makeFirstResponder(imageView)
+        }
+        return current.popover
     }
 
     private func clearLinkPopoverState(restoreFocus: Bool) -> NSPopover? {

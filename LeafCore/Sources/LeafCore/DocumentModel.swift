@@ -197,6 +197,51 @@ public enum TableNavigationResult: Equatable, Sendable {
     case exitedBelow(DocumentPosition?)
 }
 
+public struct ImageData: Equatable, Hashable, Sendable {
+    public static let minScale: Double = 0.1
+    public static let maxScale: Double = 1.0
+    public static let scalePresets: [Double] = [0.25, 0.5, 0.75, 1.0]
+
+    public var source: String
+    public var altText: String
+    public var title: String?
+    public var scale: Double
+
+    public init(
+        source: String,
+        altText: String = "",
+        title: String? = nil,
+        scale: Double = 1.0
+    ) {
+        self.source = source
+        self.altText = altText
+        self.title = title
+        self.scale = Self.clampedScale(scale)
+    }
+
+    public static func clampedScale(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.0 }
+        return max(minScale, min(maxScale, value))
+    }
+
+    public static func isRemoteSource(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+    }
+
+    public static func scalePercentLabel(for scale: Double) -> String {
+        "\(Int((clampedScale(scale) * 100).rounded()))%"
+    }
+
+    public static func matchesPreset(_ scale: Double, preset: Double) -> Bool {
+        abs(clampedScale(scale) - preset) < 0.02
+    }
+
+    public var isRemoteURL: Bool {
+        Self.isRemoteSource(source)
+    }
+}
+
 public enum BlockKind: Equatable, Sendable {
     case paragraph
     case heading(level: Int)
@@ -205,13 +250,14 @@ public enum BlockKind: Equatable, Sendable {
     case thematicBreak
     case codeBlock(language: String)
     case table(TableData)
+    case image(ImageData)
     /// Top-level Markdown block not yet natively editable as a structured Block in this slice,
     /// preserved verbatim unless explicitly modified.
     case rawMarkdown
 
     public var isHeavyBlock: Bool {
         switch self {
-        case .thematicBreak, .codeBlock, .table:
+        case .thematicBreak, .codeBlock, .table, .image:
             return true
         case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
             return false

@@ -19,8 +19,14 @@ final class FileSystemAssetStore: AssetStore {
     }
 
     func resolveAssetURL(relativePath: String, relativeTo documentURL: URL?) -> URL? {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("/") {
+            return URL(fileURLWithPath: trimmed).standardizedFileURL
+        }
         guard let documentURL else { return nil }
-        return documentURL.deletingLastPathComponent().appendingPathComponent(relativePath)
+        let baseDir = documentURL.deletingLastPathComponent()
+        return URL(fileURLWithPath: trimmed, relativeTo: baseDir).standardizedFileURL
     }
 
     func readAsset(relativePath: String, relativeTo documentURL: URL?) throws -> Data {
@@ -28,5 +34,9 @@ final class FileSystemAssetStore: AssetStore {
             throw AssetStoreError.assetNotFound(relativePath)
         }
         return try Data(contentsOf: url)
+    }
+
+    func readExternalFile(at fileURL: URL) throws -> Data {
+        try Data(contentsOf: fileURL)
     }
 }

@@ -392,7 +392,17 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
             return Block(kind: .heading(level: level), runs: runs, isDirty: false)
         }
         if let paragraph = markup as? Paragraph {
-            let runs = extractInlineRuns(from: paragraph.inlineChildren)
+            let inlineChildren = Array(paragraph.inlineChildren)
+            if inlineChildren.count == 1, let image = inlineChildren[0] as? Markdown.Image {
+                let imageData = ImageData(
+                    source: image.source ?? "",
+                    altText: image.plainText,
+                    title: image.title,
+                    scale: 1.0
+                )
+                return Block(kind: .image(imageData), runs: [InlineRun(text: "")], isDirty: false)
+            }
+            let runs = extractInlineRuns(from: inlineChildren)
             return Block(kind: .paragraph, runs: runs, isDirty: false)
         }
         if markup is ThematicBreak {
