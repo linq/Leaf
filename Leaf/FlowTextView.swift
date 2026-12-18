@@ -292,7 +292,7 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
         let lastBounds = lastLine.typographicBounds
 
         switch kind {
-        case .paragraph, .heading, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
             return .none
 
         case .blockquote(let depth):
@@ -434,6 +434,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     var onResolveLinkAtPosition: ((DocumentPosition) -> InlineLink?)?
     var onOpenLinkPopover: ((InlineLink, NSRect) -> Void)?
     var onRequestLinkPopover: (() -> Void)?
+    var onNavigateOut: ((CanvasNavigationDirection) -> Bool)?
+    var onFocusGained: ((UUID) -> Void)?
 
     init(segment: FlowSegment) {
         self.segmentID = segment.id
@@ -486,7 +488,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     nonisolated static func headIndent(for kind: BlockKind) -> CGFloat {
         switch kind {
-        case .paragraph, .heading, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
             return 0
         case .blockquote(let depth):
             let visualDepth = max(1, min(depth, 6))
@@ -657,8 +659,19 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override var intrinsicContentSize: NSSize {
+        NSSize(
+            width: NSView.noIntrinsicMetric,
+            height: computeRequiredHeight(forWidth: textContainer?.size.width ?? max(120, bounds.width))
+        )
+    }
+
+    func computeRequiredHeight(forWidth width: CGFloat) -> CGFloat {
+        let targetWidth = max(120, width)
+        if let container = textContainer, abs(container.size.width - targetWidth) > 0.5 {
+            container.size = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+        }
         guard let layoutManager = textLayoutManager else {
-            return NSSize(width: NSView.noIntrinsicMetric, height: 40)
+            return 40
         }
         let range = layoutManager.documentRange
         layoutManager.ensureLayout(for: range)
@@ -671,10 +684,129 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             return true
         }
         let minLineHeight: CGFloat = 28
-        return NSSize(
-            width: NSView.noIntrinsicMetric,
-            height: max(minLineHeight, ceil(maxY)) + textContainerInset.height * 2
-        )
+        return max(minLineHeight, ceil(maxY)) + textContainerInset.height * 2
+    }
+
+    func refreshViewportLayout() {
+        guard let layoutManager = textLayoutManager else { return }
+        layoutManager.ensureLayout(for: layoutManager.documentRange)
+        layoutManager.textViewportLayoutController.layoutViewport()
+        needsDisplay = true
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok {
+            onFocusGained?(segmentID)
+        }
+        return ok
+    }
+
+    func focusAtStart() {
+        window?.makeFirstResponder(self)
+        setSelectedRange(NSRange(location: 0, length: 0))
+    }
+
+    func focusAtEnd() {
+        window?.makeFirstResponder(self)
+        let len = (string as NSString).length
+        setSelectedRange(NSRange(location: len, length: 0))
+    }
+
+    func focus(at position: DocumentPosition) {
+        window?.makeFirstResponder(self)
+        if let offset = currentSegment.segmentUTF16Offset(for: position) {
+            setSelectedRange(NSRange(location: offset, length: 0))
+        } else {
+            setSelectedRange(NSRange(location: 0, length: 0))
+        }
+    }
+
+    override func moveUp(_ sender: Any?) {
+        let sel = selectedRange()
+        if !hasMarkedText() && sel.length == 0 && isCaretOnFirstVisualLine(at: sel.location) {
+            if onNavigateOut?(.up) == true {
+                return
+            }
+        }
+        super.moveUp(sender)
+    }
+
+    override func moveDown(_ sender: Any?) {
+        let sel = selectedRange()
+        if !hasMarkedText() && sel.length == 0 && isCaretOnLastVisualLine(at: sel.location) {
+            if onNavigateOut?(.down) == true {
+                return
+            }
+        }
+        super.moveDown(sender)
+    }
+
+    func isCaretOnFirstVisualLine(at utf16Offset: Int) -> Bool {
+        let ns = string as NSString
+        if ns.length == 0 { return true }
+        let clamped = max(0, min(utf16Offset, ns.length))
+        let lines = visualLineUTF16Ranges()
+        guard let first = lines.first else {
+            return !ns.substring(to: clamped).contains("\n")
+        }
+        if lines.count <= 1 {
+            return true
+        }
+        if first.length > 0 && NSMaxRange(first) <= ns.length && ns.character(at: NSMaxRange(first) - 1) == 0x0A {
+            return clamped < NSMaxRange(first)
+        }
+        if clamped < NSMaxRange(first) {
+            return true
+        }
+        return clamped == NSMaxRange(first) && selectionAffinity == .upstream
+    }
+
+    func isCaretOnLastVisualLine(at utf16Offset: Int) -> Bool {
+        let ns = string as NSString
+        if ns.length == 0 { return true }
+        let clamped = max(0, min(utf16Offset, ns.length))
+        let lines = visualLineUTF16Ranges()
+        guard let last = lines.last else {
+            return !ns.substring(from: clamped).contains("\n")
+        }
+        if lines.count <= 1 {
+            return true
+        }
+        if last.length == 0 {
+            return clamped == ns.length
+        }
+        if clamped > last.location {
+            return true
+        }
+        if clamped == last.location {
+            let precededByNewline = last.location > 0 && ns.character(at: last.location - 1) == 0x0A
+            return precededByNewline || selectionAffinity == .downstream
+        }
+        return false
+    }
+
+    private func visualLineUTF16Ranges() -> [NSRange] {
+        guard let layoutManager = textLayoutManager else { return [] }
+        let docRange = layoutManager.documentRange
+        layoutManager.ensureLayout(for: docRange)
+        var ranges: [NSRange] = []
+        layoutManager.enumerateTextLayoutFragments(
+            from: docRange.location,
+            options: [.ensuresLayout]
+        ) { fragment in
+            let fragmentStart = layoutManager.offset(from: docRange.location, to: fragment.rangeInElement.location)
+            for line in fragment.textLineFragments {
+                ranges.append(
+                    NSRange(
+                        location: fragmentStart + line.characterRange.location,
+                        length: line.characterRange.length
+                    )
+                )
+            }
+            return true
+        }
+        return ranges
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -988,7 +1120,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         paragraphStyle.headIndent = indent
 
         switch kind {
-        case .paragraph:
+        case .paragraph, .thematicBreak, .codeBlock:
             paragraphStyle.paragraphSpacing = 12
             return [
                 .font: NSFont.systemFont(ofSize: 16, weight: .regular),

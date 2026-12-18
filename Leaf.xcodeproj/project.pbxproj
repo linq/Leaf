@@ -14,6 +14,7 @@
 		A10000050000000000000001 /* FlowTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000050000000000000001 /* FlowTextView.swift */; };
 		A10000060000000000000001 /* FileSystemAssetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000060000000000000001 /* FileSystemAssetStore.swift */; };
 		A100000A0000000000000001 /* LinkPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A0000000000000001 /* LinkPopoverView.swift */; };
+		A100000B0000000000000001 /* HeavyBlockViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000B0000000000000001 /* HeavyBlockViews.swift */; };
 		A10000070000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000020000000000000001 /* LeafCore */; };
 		A10000080000000000000001 /* LeafIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* LeafIntegrationTests.swift */; };
 		A10000090000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000030000000000000001 /* LeafCore */; };
@@ -37,6 +38,7 @@
 		A20000050000000000000001 /* FlowTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlowTextView.swift; sourceTree = "<group>"; };
 		A20000060000000000000001 /* FileSystemAssetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileSystemAssetStore.swift; sourceTree = "<group>"; };
 		A200000A0000000000000001 /* LinkPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkPopoverView.swift; sourceTree = "<group>"; };
+		A200000B0000000000000001 /* HeavyBlockViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeavyBlockViews.swift; sourceTree = "<group>"; };
 		A20000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000080000000000000001 /* LeafIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafIntegrationTests.swift; sourceTree = "<group>"; };
 		A20000100000000000000001 /* Leaf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Leaf.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -81,6 +83,7 @@
 				A20000040000000000000001 /* EditorCanvasHost.swift */,
 				A20000050000000000000001 /* FlowTextView.swift */,
 				A200000A0000000000000001 /* LinkPopoverView.swift */,
+				A200000B0000000000000001 /* HeavyBlockViews.swift */,
 				A20000060000000000000001 /* FileSystemAssetStore.swift */,
 				A20000070000000000000001 /* Info.plist */,
 			);
@@ -217,6 +220,7 @@
 				A10000040000000000000001 /* EditorCanvasHost.swift in Sources */,
 				A10000050000000000000001 /* FlowTextView.swift in Sources */,
 				A100000A0000000000000001 /* LinkPopoverView.swift in Sources */,
+				A100000B0000000000000001 /* HeavyBlockViews.swift in Sources */,
 				A10000060000000000000001 /* FileSystemAssetStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

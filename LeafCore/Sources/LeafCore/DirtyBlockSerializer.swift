@@ -26,7 +26,7 @@ internal struct DirtyBlockSerializer: Sendable {
             if !stored.block.isDirty, let raw = stored.rawMarkdown {
                 output += raw
             } else {
-                output += serializeDirtyBlock(at: index, in: blocks)
+                output += serializeDirtyBlock(at: index, in: blocks, lineEnding: lineEnding)
             }
         }
         output += trailingTrivia
@@ -50,7 +50,7 @@ internal struct DirtyBlockSerializer: Sendable {
         }
     }
 
-    func serializeDirtyBlock(at index: Int, in blocks: [StoredBlock]) -> String {
+    func serializeDirtyBlock(at index: Int, in blocks: [StoredBlock], lineEnding: String = "\n") -> String {
         let stored = blocks[index]
         let block = stored.block
         switch block.kind {
@@ -83,9 +83,46 @@ internal struct DirtyBlockSerializer: Sendable {
                 return "\(prefix)\(content)"
             }
             return content.isEmpty ? "\(indent)\(markerPrefix)" : "\(indent)\(markerPrefix) \(content)"
+        case .thematicBreak:
+            return "---"
+        case .codeBlock(let language):
+            return serializeCodeBlock(
+                code: block.plainText,
+                language: language,
+                lineEnding: lineEnding
+            )
         case .rawMarkdown:
             return block.plainText
         }
+    }
+
+    private func serializeCodeBlock(code: String, language: String, lineEnding: String) -> String {
+        let trimmedLanguage = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        var longestBacktickRun = 0
+        var currentRun = 0
+        for ch in code {
+            if ch == "`" {
+                currentRun += 1
+                longestBacktickRun = max(longestBacktickRun, currentRun)
+            } else {
+                currentRun = 0
+            }
+        }
+        let fenceLength = max(3, longestBacktickRun + 1)
+        let fence = String(repeating: "`", count: fenceLength)
+        let opening = trimmedLanguage.isEmpty ? fence : "\(fence)\(trimmedLanguage)"
+        guard !code.isEmpty else {
+            return "\(opening)\(lineEnding)\(fence)"
+        }
+        let normalizedCode: String
+        if lineEnding == "\n" {
+            normalizedCode = code.replacingOccurrences(of: "\r\n", with: "\n")
+        } else {
+            normalizedCode = code
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\n", with: lineEnding)
+        }
+        return "\(opening)\(lineEnding)\(normalizedCode)\(lineEnding)\(fence)"
     }
 
     /// Computes valid CommonMark nesting indentation for a list item at `index`.

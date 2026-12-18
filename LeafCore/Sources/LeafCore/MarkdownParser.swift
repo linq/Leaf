@@ -395,7 +395,25 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
             let runs = extractInlineRuns(from: paragraph.inlineChildren)
             return Block(kind: .paragraph, runs: runs, isDirty: false)
         }
+        if markup is ThematicBreak {
+            return Block(kind: .thematicBreak, runs: [InlineRun(text: "")], isDirty: false)
+        }
+        if let codeBlock = markup as? CodeBlock {
+            let language = codeBlock.language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let code = stripSingleTrailingLineBreak(from: codeBlock.code)
+            return Block(kind: .codeBlock(language: language), runs: [InlineRun(text: code)], isDirty: false)
+        }
         return Block(kind: .rawMarkdown, runs: [InlineRun(text: rawSlice)], isDirty: false)
+    }
+
+    private func stripSingleTrailingLineBreak(from text: String) -> String {
+        if text.hasSuffix("\r\n") {
+            return String(text.dropLast(2))
+        }
+        if text.hasSuffix("\n") {
+            return String(text.dropLast())
+        }
+        return text
     }
 
     private func extractInlineRuns(

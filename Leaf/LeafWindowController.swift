@@ -18,7 +18,7 @@ final class LeafWindowController: NSWindowController {
         window.tabbingMode = .preferred
         window.minSize = NSSize(width: 480, height: 360)
         window.contentView = canvasHost
-        window.initialFirstResponder = canvasHost.flowTextViews.first
+        window.initialFirstResponder = canvasHost.initialFocusView
         window.center()
         super.init(window: window)
     }

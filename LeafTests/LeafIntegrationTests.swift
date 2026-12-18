@@ -662,4 +662,278 @@ final class LeafIntegrationTests: XCTestCase {
         - *untouched* item
         """ + "\n")
     }
+
+    func testHybridCanvasSplitsAndMergesForThematicBreakWithReduceMotionAndUnclippedTextKit2Layout() throws {
+        let original = """
+        #   Top Heading  ###
+
+        Middle trigger
+
+        Bottom first paragraph.
+
+        Bottom second paragraph with extra content to confirm full TextKit 2 height is preserved.
+        """ + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("hr-split-merge.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 640)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.flowTextViews.count, 1)
+
+        let initialFlow = host.flowTextViews[0]
+        XCTAssertTrue(window.makeFirstResponder(initialFlow))
+
+        // Select "Middle trigger", type "---", press Enter with Reduce Motion disabled -> 150ms animated split
+        host.reduceMotionOverride = false
+        let middleStart = ("Top Heading\n" as NSString).length
+        let middleLen = ("Middle trigger" as NSString).length
+        initialFlow.setSelectedRange(NSRange(location: middleStart, length: middleLen))
+        initialFlow.insertText("---", replacementRange: NSRange(location: NSNotFound, length: 0))
+        initialFlow.insertNewline(nil)
+
+        XCTAssertTrue(host.lastLayoutUsedAnimation)
+        XCTAssertEqual(host.lastAnimationDuration, 0.15, accuracy: 0.001)
+        XCTAssertEqual(host.canvasItems.count, 3)
+        XCTAssertEqual(host.flowTextViews.count, 2)
+        XCTAssertEqual(host.thematicBreakViews.count, 1)
+
+        let topFlow = host.flowTextViews[0]
+        let hrView = host.thematicBreakViews[0]
+        let bottomFlow = host.flowTextViews[1]
+
+        // Upper FlowTextView is reused in place; focus lands directly on the new thematic break Heavy Block
+        XCTAssertTrue(topFlow === initialFlow)
+        XCTAssertTrue(window.firstResponder === hrView)
+        XCTAssertEqual(topFlow.string, "Top Heading")
+        XCTAssertEqual(
+            bottomFlow.string,
+            "Bottom first paragraph.\nBottom second paragraph with extra content to confirm full TextKit 2 height is preserved."
+        )
+
+        // Verify full target height is preserved during animation (no bottom-line clipping in either TextKit 2 segment)
+        for flowView in [topFlow, bottomFlow] {
+            let requiredHeight = flowView.computeRequiredHeight(forWidth: flowView.bounds.width)
+            XCTAssertGreaterThanOrEqual(flowView.frame.height, requiredHeight - 0.5)
+            guard let tlm = flowView.textLayoutManager else {
+                return XCTFail("Expected TextKit 2 layout manager")
+            }
+            tlm.ensureLayout(for: tlm.documentRange)
+            var maxFragmentY: CGFloat = 0
+            tlm.enumerateTextLayoutFragments(from: tlm.documentRange.location, options: [.ensuresLayout]) { fragment in
+                maxFragmentY = max(maxFragmentY, fragment.layoutFragmentFrame.maxY)
+                return true
+            }
+            XCTAssertLessThanOrEqual(maxFragmentY + flowView.textContainerInset.height, flowView.frame.height + 0.5)
+        }
+
+        // Exercise ThematicBreakView drawing
+        if let hrRep = hrView.bitmapImageRepForCachingDisplay(in: hrView.bounds) {
+            hrView.cacheDisplay(in: hrView.bounds, to: hrRep)
+        }
+
+        // Delete the thematic break with animation enabled -> growing existing FlowTextView preserves full height from frame 0!
+        hrView.deleteBackward(nil)
+
+        XCTAssertTrue(host.lastLayoutUsedAnimation)
+        XCTAssertEqual(host.lastAnimationDuration, 0.15, accuracy: 0.001)
+        XCTAssertEqual(host.canvasItems.count, 1)
+        XCTAssertEqual(host.flowTextViews.count, 1)
+        XCTAssertEqual(host.thematicBreakViews.count, 0)
+        XCTAssertTrue(host.flowTextViews[0] === initialFlow)
+        XCTAssertTrue(window.firstResponder === initialFlow)
+
+        let mergedHeight = initialFlow.computeRequiredHeight(forWidth: initialFlow.bounds.width)
+        XCTAssertGreaterThanOrEqual(initialFlow.frame.height, mergedHeight - 0.5)
+
+        // With Reduce Motion enabled, subsequent block height morph runs synchronously without animation
+        host.reduceMotionOverride = true
+        initialFlow.setSelectedRange(NSRange(location: (initialFlow.string as NSString).length, length: 0))
+        initialFlow.insertNewline(nil)
+        XCTAssertFalse(host.lastLayoutUsedAnimation)
+        XCTAssertEqual(host.lastAnimationDuration, 0)
+        // Undo the trailing newline for the final Dirty-Block serialization check
+        initialFlow.deleteBackward(nil)
+
+        // Untouched top and bottom blocks preserve exact original Markdown bytes
+        XCTAssertEqual(document.session.serializeMarkdown(), """
+        #   Top Heading  ###
+
+        Bottom first paragraph.
+
+        Bottom second paragraph with extra content to confirm full TextKit 2 height is preserved.
+        """ + "\n")
+
+        // Trailing thematic break: Down arrow at document end must NOT mutate document
+        let trailingURL = tempDirectory.appendingPathComponent("trailing-hr.md")
+        try "Intro\n\n---\n".write(to: trailingURL, atomically: true, encoding: .utf8)
+        let trailingDoc = try LeafDocument(contentsOf: trailingURL, ofType: "net.daringfireball.markdown")
+        trailingDoc.makeWindowControllers()
+        guard let trailingWC = trailingDoc.windowControllers.first as? LeafWindowController,
+              let trailingHR = trailingWC.canvasHost.thematicBreakViews.first else {
+            return XCTFail("Expected trailing ThematicBreakView")
+        }
+        trailingHR.moveDown(nil)
+        XCTAssertEqual(trailingDoc.session.blocks.count, 2)
+        XCTAssertFalse(trailingDoc.session.hasDirtyBlocks)
+    }
+
+    func testFencedCodeBlockHighlightingKeyboardFlowAndSingleKeypressNavigationAcrossSegments() throws {
+        let original = "Upper *kept*\n\nplaceholder\n\nLower **kept**\n"
+        let fileURL = tempDirectory.appendingPathComponent("code-block.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 640)
+        host.layoutSubtreeIfNeeded()
+
+        let initialFlow = host.flowTextViews[0]
+        XCTAssertTrue(window.makeFirstResponder(initialFlow))
+
+        // Trigger ```swift + Enter in the middle paragraph
+        let midStart = ("Upper kept\n" as NSString).length
+        let midLen = ("placeholder" as NSString).length
+        initialFlow.setSelectedRange(NSRange(location: midStart, length: midLen))
+        initialFlow.insertText("```swift", replacementRange: NSRange(location: NSNotFound, length: 0))
+        initialFlow.insertNewline(nil)
+
+        XCTAssertEqual(host.canvasItems.count, 3)
+        XCTAssertEqual(host.flowTextViews.count, 2)
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+
+        let topFlow = host.flowTextViews[0]
+        let codeView = host.codeBlockViews[0]
+        let bottomFlow = host.flowTextViews[1]
+
+        // Focus landed directly inside the new code block editor
+        XCTAssertTrue(window.firstResponder === codeView.codeTextView)
+
+        // Language selector sits in top-right corner of header bar and selects Swift
+        codeView.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(codeView.languagePopup.frame.minX, codeView.bounds.midX)
+        XCTAssertEqual(codeView.languagePopup.selectedItem?.title, "Swift")
+
+        // Line numbers toggle works
+        XCTAssertTrue(codeView.showLineNumbers)
+        codeView.setShowLineNumbers(false)
+        XCTAssertFalse(codeView.showLineNumbers)
+        codeView.setShowLineNumbers(true)
+        XCTAssertTrue(codeView.showLineNumbers)
+
+        // Type code + Tab indentation inside code block
+        codeView.codeTextView.insertText("let count = 42", replacementRange: NSRange(location: NSNotFound, length: 0))
+        codeView.codeTextView.setSelectedRange(NSRange(location: 0, length: 0))
+        codeView.codeTextView.insertTab(nil)
+        XCTAssertEqual(codeView.codeTextView.string, "    let count = 42")
+
+        // Moving caret inside code block syncs EditorSession.selection, and IME composing does not leak marked text
+        codeView.codeTextView.setSelectedRange(NSRange(location: 4, length: 3))
+        XCTAssertEqual(
+            document.session.selection,
+            DocumentSelection(
+                anchor: DocumentPosition(blockID: codeView.blockID, utf16Offset: 4),
+                focus: DocumentPosition(blockID: codeView.blockID, utf16Offset: 7)
+            )
+        )
+        codeView.codeTextView.setSelectedRange(NSRange(location: 18, length: 0))
+        codeView.codeTextView.setMarkedText(
+            "nihao",
+            selectedRange: NSRange(location: 5, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(document.session.isComposing)
+        XCTAssertEqual(document.session.blocks[1].plainText, "    let count = 42")
+        codeView.codeTextView.setMarkedText(
+            "",
+            selectedRange: NSRange(location: 0, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertFalse(document.session.isComposing)
+        XCTAssertEqual(document.session.blocks[1].plainText, "    let count = 42")
+
+        // Verify syntax highlight colors are applied in codeTextView
+        let attributed = codeView.codeTextView.attributedString()
+        let keywordColor = attributed.attribute(.foregroundColor, at: 4, effectiveRange: nil) as? NSColor
+        let numberColor = attributed.attribute(.foregroundColor, at: 16, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(keywordColor, CodeBlockView.color(for: .keyword))
+        XCTAssertEqual(numberColor, CodeBlockView.color(for: .number))
+
+        // Single-keypress navigation: single-line code block -> Up exits to topFlow on FIRST keypress (even from mid-line!)
+        codeView.codeTextView.setSelectedRange(NSRange(location: 8, length: 0))
+        codeView.codeTextView.moveUp(nil)
+        XCTAssertTrue(window.firstResponder === topFlow)
+
+        // Single-keypress navigation: topFlow (single visual line, mid-line caret) -> Down enters code block on FIRST keypress
+        topFlow.setSelectedRange(NSRange(location: 3, length: 0))
+        topFlow.moveDown(nil)
+        XCTAssertTrue(window.firstResponder === codeView.codeTextView)
+        XCTAssertEqual(codeView.codeTextView.selectedRange().location, 0)
+
+        // Single-keypress navigation: single-line code block (mid-line) -> Down exits to bottomFlow on FIRST keypress
+        codeView.codeTextView.setSelectedRange(NSRange(location: 6, length: 0))
+        codeView.codeTextView.moveDown(nil)
+        XCTAssertTrue(window.firstResponder === bottomFlow)
+        XCTAssertEqual(bottomFlow.selectedRange().location, 0)
+
+        // Single-keypress navigation: bottomFlow (first line, mid-line) -> Up enters code block at end on FIRST keypress
+        bottomFlow.setSelectedRange(NSRange(location: 4, length: 0))
+        bottomFlow.moveUp(nil)
+        XCTAssertTrue(window.firstResponder === codeView.codeTextView)
+        XCTAssertEqual(codeView.codeTextView.selectedRange().location, (codeView.codeTextView.string as NSString).length)
+
+        // Switch language via language selector and verify Dirty-Block serialization preserves untouched siblings
+        codeView.selectLanguage("python")
+        XCTAssertEqual(codeView.languagePopup.selectedItem?.title, "Python")
+        XCTAssertEqual(document.session.serializeMarkdown(), "Upper *kept*\n\n```python\n    let count = 42\n```\n\nLower **kept**\n")
+
+        // Cmd+Enter exits code block into a new empty paragraph below
+        guard let cmdEnter = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        ) else {
+            return XCTFail("Expected synthetic Cmd+Enter NSEvent")
+        }
+        codeView.codeTextView.keyDown(with: cmdEnter)
+        XCTAssertTrue(window.firstResponder === host.flowTextViews[1])
+        XCTAssertEqual(document.session.blocks.count, 4)
+        XCTAssertEqual(document.session.blocks[2].kind, .paragraph)
+        XCTAssertEqual(document.session.blocks[2].plainText, "")
+
+        // Return to code block, clear its content, and press Backspace at offset 0 -> deletes code block and merges Flow Segments
+        XCTAssertTrue(window.makeFirstResponder(codeView.codeTextView))
+        codeView.codeTextView.setSelectedRange(NSRange(location: 0, length: (codeView.codeTextView.string as NSString).length))
+        codeView.codeTextView.deleteBackward(nil)
+        XCTAssertEqual(codeView.codeTextView.string, "")
+        codeView.codeTextView.deleteBackward(nil)
+
+        XCTAssertEqual(host.canvasItems.count, 1)
+        XCTAssertEqual(host.flowTextViews.count, 1)
+        XCTAssertEqual(host.codeBlockViews.count, 0)
+        XCTAssertTrue(window.firstResponder === host.flowTextViews[0])
+    }
 }

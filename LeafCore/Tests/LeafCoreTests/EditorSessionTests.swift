@@ -28,14 +28,14 @@ struct EditorSessionTests {
 
         #expect(session.mode == .rendered)
         #expect(session.hasDirtyBlocks == false)
-        #expect(session.canvasProjection.items.count == 1)
+        #expect(session.canvasProjection.items.count == 2)
 
-        guard case .flowSegment(let segment) = session.canvasProjection.items.first else {
-            Issue.record("Expected a single FlowSegment")
+        guard case .flowSegment(let segment) = session.canvasProjection.items[0] else {
+            Issue.record("Expected FlowSegment at index 0")
             return
         }
 
-        #expect(segment.blocks.count == 6)
+        #expect(segment.blocks.count == 5)
         #expect(segment.blocks[0].kind == .heading(level: 1))
         #expect(segment.blocks[0].plainText == "Heading One")
         #expect(segment.blocks[0].isDirty == false)
@@ -56,8 +56,13 @@ struct EditorSessionTests {
         #expect(segment.blocks[4].plainText == "second untouched item")
         #expect(segment.blocks[4].isDirty == false)
 
-        #expect(segment.blocks[5].kind == .rawMarkdown)
-        #expect(segment.blocks[5].isDirty == false)
+        guard case .heavyBlock(let codeBlock) = session.canvasProjection.items[1] else {
+            Issue.record("Expected code block Heavy Block at index 1")
+            return
+        }
+        #expect(codeBlock.kind == .codeBlock(language: "swift"))
+        #expect(codeBlock.plainText == "let kept = 1")
+        #expect(codeBlock.isDirty == false)
 
         #expect(session.serializeMarkdown() == original)
     }

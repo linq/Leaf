@@ -34,7 +34,7 @@ internal enum BlockInputRuleMatcher {
                 newKind: .listItem(kind: .task(checked: checked), depth: depth),
                 listFormatting: currentFormatting
             )
-        case .heading, .rawMarkdown:
+        case .heading, .thematicBreak, .codeBlock, .rawMarkdown:
             return nil
         }
     }
@@ -129,6 +129,48 @@ internal enum BlockInputRuleMatcher {
         if slice.hasPrefix("[x] ") || slice.hasPrefix("[X] ") {
             return true
         }
+        return nil
+    }
+
+    static func matchOnEnter(text: String, currentKind: BlockKind) -> BlockKind? {
+        guard currentKind == .paragraph else { return nil }
+
+        // Strip up to 3 leading spaces per CommonMark leaf block rules.
+        var leadingSpaces = 0
+        var idx = text.startIndex
+        while idx < text.endIndex && text[idx] == " " && leadingSpaces < 3 {
+            leadingSpaces += 1
+            idx = text.index(after: idx)
+        }
+        let content = text[idx...]
+        guard !content.isEmpty else { return nil }
+
+        // Fenced code block: 3+ backticks (no backticks in info string) or 3+ tildes.
+        if let first = content.first, first == "`" || first == "~" {
+            var fenceCount = 0
+            var cursor = content.startIndex
+            while cursor < content.endIndex && content[cursor] == first {
+                fenceCount += 1
+                cursor = content.index(after: cursor)
+            }
+            if fenceCount >= 3 {
+                let infoRaw = content[cursor...]
+                if first == "`" && infoRaw.contains("`") {
+                    return nil
+                }
+                let language = infoRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return .codeBlock(language: language)
+            }
+        }
+
+        // Thematic break: 3+ identical `-`, `*`, or `_` (allowing intervening spaces/tabs).
+        let compact = content.filter { $0 != " " && $0 != "\t" }
+        if compact.count >= 3, let marker = compact.first,
+           marker == "-" || marker == "*" || marker == "_",
+           compact.allSatisfy({ $0 == marker }) {
+            return .thematicBreak
+        }
+
         return nil
     }
 }

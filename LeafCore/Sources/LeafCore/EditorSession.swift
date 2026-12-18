@@ -28,7 +28,7 @@ public final class EditorSession {
     }
 
     private var hasStructuralChanges: Bool = false
-    private let primaryFlowSegmentID = UUID()
+    private var flowSegmentTracker: [(id: UUID, blockIDs: [BlockID])] = []
     private var pendingTypingStyle: PendingTypingStyle?
 
     public init(
@@ -63,9 +63,21 @@ public final class EditorSession {
     }
 
     public var canvasProjection: CanvasProjection {
-        CanvasProjection(items: [
-            .flowSegment(FlowSegment(id: primaryFlowSegmentID, blocks: blocks))
-        ])
+        var items: [CanvasItem] = []
+        var segmentCursor = 0
+        for partition in partitionedBlocks() {
+            switch partition {
+            case .flow(let flowBlocks):
+                let segmentID = segmentCursor < flowSegmentTracker.count
+                    ? flowSegmentTracker[segmentCursor].id
+                    : flowBlocks[0].id.rawValue
+                segmentCursor += 1
+                items.append(.flowSegment(FlowSegment(id: segmentID, blocks: flowBlocks)))
+            case .heavy(let block):
+                items.append(.heavyBlock(block))
+            }
+        }
+        return CanvasProjection(items: items)
     }
 
     public var currentTypingStyle: TypingStyle {
@@ -97,6 +109,7 @@ public final class EditorSession {
         self.hasStructuralChanges = false
         self.isComposing = false
         pendingTypingStyle = nil
+        syncFlowSegmentIDs(reset: true)
         if let firstBlock = storedBlocks.first?.block {
             self.selection = .collapsed(at: DocumentPosition(blockID: firstBlock.id, utf16Offset: 0))
         } else {
@@ -125,7 +138,11 @@ public final class EditorSession {
                 )
             }
             if storedBlocks[index].block.isDirty {
-                storedBlocks[index].rawMarkdown = serializer.serializeDirtyBlock(at: index, in: storedBlocks)
+                storedBlocks[index].rawMarkdown = serializer.serializeDirtyBlock(
+                    at: index,
+                    in: storedBlocks,
+                    lineEnding: lineEnding
+                )
                 storedBlocks[index].block.isDirty = false
             }
         }
@@ -153,6 +170,29 @@ public final class EditorSession {
         }
 
         let normalizedReplacement = replacement.replacingOccurrences(of: "\r\n", with: "\n")
+
+        if range.startIndex == range.endIndex {
+            switch storedBlocks[range.startIndex].block.kind {
+            case .thematicBreak:
+                pendingTypingStyle = nil
+                let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: 0)
+                self.selection = .collapsed(at: caret)
+                return caret
+            case .codeBlock:
+                pendingTypingStyle = nil
+                let existing = storedBlocks[range.startIndex].block.plainText as NSString
+                let replaceRange = NSRange(location: range.startOffset, length: range.endOffset - range.startOffset)
+                let updated = existing.replacingCharacters(in: replaceRange, with: normalizedReplacement)
+                storedBlocks[range.startIndex].markDirty(runs: [InlineRun(text: updated)])
+                let newOffset = range.startOffset + (normalizedReplacement as NSString).length
+                let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: newOffset)
+                self.selection = .collapsed(at: caret)
+                return caret
+            case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
+                break
+            }
+        }
+
         let lines = normalizedReplacement.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
         let prefixRuns = storedBlocks[range.startIndex].block.runs.sliced(utf16Start: 0, utf16End: range.startOffset)
@@ -188,6 +228,7 @@ public final class EditorSession {
             if range.endIndex > range.startIndex {
                 storedBlocks.removeSubrange((range.startIndex + 1)...range.endIndex)
                 hasStructuralChanges = true
+                syncFlowSegmentIDs()
             }
 
             var newOffset = range.startOffset + (lines[0] as NSString).length
@@ -256,6 +297,7 @@ public final class EditorSession {
 
             storedBlocks.insert(contentsOf: inserted, at: range.startIndex + 1)
             hasStructuralChanges = true
+            syncFlowSegmentIDs()
 
             var firstOffset = range.startOffset + (lines[0] as NSString).length
             if !lines[0].isEmpty {
@@ -317,6 +359,31 @@ public final class EditorSession {
         let blockLen = currentStored.block.runs.utf16Length
         let clampedOffset = max(0, min(position.utf16Offset, blockLen))
 
+        if case .thematicBreak = currentKind {
+            return exitHeavyBlockBelow(at: position.blockID)
+        }
+        if case .codeBlock = currentKind {
+            return replaceText(
+                in: .collapsed(at: DocumentPosition(blockID: position.blockID, utf16Offset: clampedOffset)),
+                with: "\n"
+            )
+        }
+
+        // Enter-triggered Heavy Block Input Rules (`---` -> thematic break, ```lang -> code block).
+        if mode == .rendered && !isComposing && clampedOffset == blockLen,
+           let heavyKind = BlockInputRuleMatcher.matchOnEnter(
+               text: currentStored.block.plainText,
+               currentKind: currentKind
+           ) {
+            storedBlocks[index].markDirty(kind: heavyKind, runs: [InlineRun(text: "")])
+            resetBoundarySeparatorsIfNeeded(at: index, oldKind: currentKind, newKind: heavyKind)
+            hasStructuralChanges = true
+            syncFlowSegmentIDs()
+            let caret = DocumentPosition(blockID: storedBlocks[index].block.id, utf16Offset: 0)
+            self.selection = .collapsed(at: caret)
+            return caret
+        }
+
         // Pressing Enter on an empty blockquote or list item exits back to a plain paragraph.
         if blockLen == 0 {
             switch currentKind {
@@ -330,7 +397,7 @@ public final class EditorSession {
                 let caret = DocumentPosition(blockID: storedBlocks[index].block.id, utf16Offset: 0)
                 self.selection = .collapsed(at: caret)
                 return caret
-            case .paragraph, .heading, .rawMarkdown:
+            case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
                 break
             }
         }
@@ -348,6 +415,7 @@ public final class EditorSession {
             storedBlocks.insert(newBlock, at: index + 1)
             renumberFollowingOrderedSiblings(after: index + 1)
             hasStructuralChanges = true
+            syncFlowSegmentIDs()
             let caret = DocumentPosition(blockID: newBlock.block.id, utf16Offset: 0)
             self.selection = .collapsed(at: caret)
             return caret
@@ -366,6 +434,7 @@ public final class EditorSession {
             storedBlocks.insert(newBlock, at: index)
             renumberFollowingOrderedSiblings(after: index)
             hasStructuralChanges = true
+            syncFlowSegmentIDs()
             let caret = DocumentPosition(blockID: storedBlocks[index + 1].block.id, utf16Offset: 0)
             self.selection = .collapsed(at: caret)
             return caret
@@ -389,6 +458,7 @@ public final class EditorSession {
         storedBlocks.insert(newBlock, at: index + 1)
         renumberFollowingOrderedSiblings(after: index + 1)
         hasStructuralChanges = true
+        syncFlowSegmentIDs()
 
         let caret = DocumentPosition(blockID: newBlock.block.id, utf16Offset: 0)
         self.selection = .collapsed(at: caret)
@@ -404,6 +474,11 @@ public final class EditorSession {
 
         let plainText = storedBlocks[index].block.plainText as NSString
         let clampedOffset = max(0, min(position.utf16Offset, plainText.length))
+        let currentKind = storedBlocks[index].block.kind
+
+        if case .thematicBreak = currentKind {
+            return deleteHeavyBlock(at: position.blockID)
+        }
 
         if clampedOffset > 0 {
             let composedRange = plainText.rangeOfComposedCharacterSequence(at: clampedOffset - 1)
@@ -414,8 +489,16 @@ public final class EditorSession {
             return replaceText(in: deleteSelection, with: "")
         }
 
+        if case .codeBlock = currentKind {
+            if plainText.length == 0 {
+                return deleteHeavyBlock(at: position.blockID)
+            }
+            let caret = DocumentPosition(blockID: position.blockID, utf16Offset: 0)
+            self.selection = .collapsed(at: caret)
+            return caret
+        }
+
         // At offset 0, downgrade or exit structured blocks before merging across blocks.
-        let currentKind = storedBlocks[index].block.kind
         let downgradedKind: BlockKind?
         switch currentKind {
         case .heading:
@@ -430,7 +513,7 @@ public final class EditorSession {
                 return caret
             }
             downgradedKind = .paragraph
-        case .paragraph, .rawMarkdown:
+        case .paragraph, .thematicBreak, .codeBlock, .rawMarkdown:
             downgradedKind = nil
         }
 
@@ -453,6 +536,28 @@ public final class EditorSession {
         }
 
         let previousIndex = index - 1
+        let previousKind = storedBlocks[previousIndex].block.kind
+
+        if case .thematicBreak = previousKind {
+            let removedLeadingSeparator = previousIndex == 0 ? storedBlocks[0].separatorBefore : nil
+            storedBlocks.remove(at: previousIndex)
+            if previousIndex == 0 {
+                storedBlocks[0].separatorBefore = removedLeadingSeparator ?? ""
+            }
+            hasStructuralChanges = true
+            syncFlowSegmentIDs()
+            let caret = DocumentPosition(blockID: position.blockID, utf16Offset: 0)
+            self.selection = .collapsed(at: caret)
+            return caret
+        }
+
+        if case .codeBlock = previousKind {
+            let previousLen = storedBlocks[previousIndex].block.runs.utf16Length
+            let caret = DocumentPosition(blockID: storedBlocks[previousIndex].block.id, utf16Offset: previousLen)
+            self.selection = .collapsed(at: caret)
+            return caret
+        }
+
         let previousLen = storedBlocks[previousIndex].block.runs.utf16Length
         let trailingRuns = storedBlocks[index].block.runs
         let hasTrailingContent = trailingRuns.contains { !$0.text.isEmpty }
@@ -470,7 +575,101 @@ public final class EditorSession {
 
         storedBlocks.remove(at: index)
         hasStructuralChanges = true
+        syncFlowSegmentIDs()
         let caret = DocumentPosition(blockID: storedBlocks[previousIndex].block.id, utf16Offset: previousLen)
+        self.selection = .collapsed(at: caret)
+        return caret
+    }
+
+    // MARK: - Heavy Block & Code Block Operations
+
+    public func updateCodeBlock(at blockID: BlockID, code: String) {
+        guard let index = blockIndex(for: blockID),
+              case .codeBlock = storedBlocks[index].block.kind else {
+            return
+        }
+        let normalized = code.replacingOccurrences(of: "\r\n", with: "\n")
+        guard storedBlocks[index].block.plainText != normalized else { return }
+        storedBlocks[index].markDirty(runs: [InlineRun(text: normalized)])
+    }
+
+    public func setCodeBlockLanguage(_ language: String, at blockID: BlockID) {
+        guard let index = blockIndex(for: blockID),
+              case .codeBlock(let current) = storedBlocks[index].block.kind else {
+            return
+        }
+        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != current else { return }
+        storedBlocks[index].markDirty(kind: .codeBlock(language: trimmed))
+    }
+
+    public func syntaxHighlightSpans(forBlockID blockID: BlockID) -> [SyntaxHighlightSpan] {
+        guard let index = blockIndex(for: blockID),
+              case .codeBlock(let language) = storedBlocks[index].block.kind else {
+            return []
+        }
+        return SyntaxHighlighter.highlight(
+            code: storedBlocks[index].block.plainText,
+            language: language
+        )
+    }
+
+    @discardableResult
+    public func exitHeavyBlockBelow(at blockID: BlockID) -> DocumentPosition {
+        guard let index = blockIndex(for: blockID) else {
+            return selection?.focus ?? DocumentPosition(blockID: blockID, utf16Offset: 0)
+        }
+        pendingTypingStyle = nil
+        let newBlock = StoredBlock(
+            block: Block(kind: .paragraph, runs: [InlineRun(text: "")], isDirty: true),
+            rawMarkdown: nil,
+            separatorBefore: nil
+        )
+        storedBlocks.insert(newBlock, at: index + 1)
+        hasStructuralChanges = true
+        syncFlowSegmentIDs()
+        let caret = DocumentPosition(blockID: newBlock.block.id, utf16Offset: 0)
+        self.selection = .collapsed(at: caret)
+        return caret
+    }
+
+    @discardableResult
+    public func deleteHeavyBlock(at blockID: BlockID) -> DocumentPosition {
+        guard let index = blockIndex(for: blockID),
+              storedBlocks[index].block.kind.isHeavyBlock else {
+            return selection?.focus ?? DocumentPosition(blockID: blockID, utf16Offset: 0)
+        }
+        pendingTypingStyle = nil
+        let removedLeadingSeparator = index == 0 ? storedBlocks[0].separatorBefore : nil
+        storedBlocks.remove(at: index)
+        hasStructuralChanges = true
+
+        if storedBlocks.isEmpty {
+            let fallback = StoredBlock(
+                block: Block(kind: .paragraph, runs: [InlineRun(text: "")], isDirty: true),
+                rawMarkdown: nil,
+                separatorBefore: ""
+            )
+            storedBlocks.append(fallback)
+            syncFlowSegmentIDs()
+            let caret = DocumentPosition(blockID: fallback.block.id, utf16Offset: 0)
+            self.selection = .collapsed(at: caret)
+            return caret
+        }
+
+        if index == 0 {
+            storedBlocks[0].separatorBefore = removedLeadingSeparator ?? ""
+        }
+
+        syncFlowSegmentIDs()
+        let caret: DocumentPosition
+        if index > 0 {
+            let prev = storedBlocks[index - 1].block
+            caret = DocumentPosition(blockID: prev.id, utf16Offset: prev.runs.utf16Length)
+        } else {
+            let next = storedBlocks[0].block
+            caret = DocumentPosition(blockID: next.id, utf16Offset: 0)
+        }
         self.selection = .collapsed(at: caret)
         return caret
     }
@@ -515,7 +714,7 @@ public final class EditorSession {
     public func link(at position: DocumentPosition, includeTrailingEdge: Bool = true) -> InlineLink? {
         guard mode == .rendered,
               let index = blockIndex(for: position.blockID),
-              storedBlocks[index].block.kind != .rawMarkdown else {
+              storedBlocks[index].block.kind.supportsInlineFormatting else {
             return nil
         }
         return storedBlocks[index].block.runs.inlineLink(
@@ -529,7 +728,7 @@ public final class EditorSession {
         guard mode == .rendered,
               let range = normalizedRange(for: selection),
               range.startIndex == range.endIndex,
-              storedBlocks[range.startIndex].block.kind != .rawMarkdown else {
+              storedBlocks[range.startIndex].block.kind.supportsInlineFormatting else {
             return nil
         }
         let blockID = storedBlocks[range.startIndex].block.id
@@ -569,7 +768,7 @@ public final class EditorSession {
     ) -> DocumentPosition {
         guard let range = normalizedRange(for: selection),
               range.startIndex == range.endIndex,
-              storedBlocks[range.startIndex].block.kind != .rawMarkdown else {
+              storedBlocks[range.startIndex].block.kind.supportsInlineFormatting else {
             return selection.focus
         }
 
@@ -625,7 +824,7 @@ public final class EditorSession {
     public func removeLink(in selection: DocumentSelection) -> DocumentPosition {
         guard let range = normalizedRange(for: selection),
               range.startIndex == range.endIndex,
-              storedBlocks[range.startIndex].block.kind != .rawMarkdown else {
+              storedBlocks[range.startIndex].block.kind.supportsInlineFormatting else {
             return selection.focus
         }
 
@@ -673,7 +872,7 @@ public final class EditorSession {
         caretOffset: inout Int
     ) -> Bool {
         guard mode == .rendered && !isComposing else { return false }
-        guard storedBlocks[blockIndex].block.kind != .rawMarkdown else { return false }
+        guard storedBlocks[blockIndex].block.kind.supportsInlineFormatting else { return false }
         guard let outcome = InlineInputRuleEngine.apply(
             to: storedBlocks[blockIndex].block.runs,
             editStartOffset: editStartOffset,
@@ -784,7 +983,7 @@ public final class EditorSession {
             return .blockquote
         case .listItem:
             return .listItem
-        case .paragraph, .heading, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
             return .standard
         }
     }
@@ -798,7 +997,7 @@ public final class EditorSession {
                 return .listItem(kind: .task(checked: false), depth: depth)
             }
             return kind
-        case .paragraph, .heading, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
             return .paragraph
         }
     }
@@ -816,7 +1015,7 @@ public final class EditorSession {
             case .task:
                 return .listItem(kind: .task(checked: false), depth: depth)
             }
-        case .paragraph, .heading, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
             return .paragraph
         }
     }
@@ -891,6 +1090,49 @@ public final class EditorSession {
             }
             cursor += 1
         }
+    }
+
+    private enum BlockPartition {
+        case flow([Block])
+        case heavy(Block)
+    }
+
+    private func partitionedBlocks() -> [BlockPartition] {
+        var partitions: [BlockPartition] = []
+        var currentFlow: [Block] = []
+        for stored in storedBlocks {
+            if stored.block.kind.isHeavyBlock {
+                if !currentFlow.isEmpty {
+                    partitions.append(.flow(currentFlow))
+                    currentFlow = []
+                }
+                partitions.append(.heavy(stored.block))
+            } else {
+                currentFlow.append(stored.block)
+            }
+        }
+        if !currentFlow.isEmpty {
+            partitions.append(.flow(currentFlow))
+        }
+        return partitions
+    }
+
+    private func syncFlowSegmentIDs(reset: Bool = false) {
+        let previous = reset ? [] : flowSegmentTracker
+        var claimedIDs = Set<UUID>()
+        var updated: [(id: UUID, blockIDs: [BlockID])] = []
+
+        for partition in partitionedBlocks() {
+            guard case .flow(let flowBlocks) = partition else { continue }
+            let runIDs = flowBlocks.map(\.id)
+            let runSet = Set(runIDs)
+            let matchedID = previous.first { entry in
+                !claimedIDs.contains(entry.id) && entry.blockIDs.contains(where: runSet.contains)
+            }?.id ?? UUID()
+            claimedIDs.insert(matchedID)
+            updated.append((id: matchedID, blockIDs: runIDs))
+        }
+        flowSegmentTracker = updated
     }
 
     private func blockIndex(for blockID: BlockID) -> Int? {

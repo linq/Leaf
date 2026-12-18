@@ -82,9 +82,24 @@ public enum BlockKind: Equatable, Sendable {
     case heading(level: Int)
     case blockquote(depth: Int)
     case listItem(kind: ListItemKind, depth: Int)
+    case thematicBreak
+    case codeBlock(language: String)
     /// Top-level Markdown block not yet natively editable as a structured Block in this slice,
     /// preserved verbatim unless explicitly modified.
     case rawMarkdown
+
+    public var isHeavyBlock: Bool {
+        switch self {
+        case .thematicBreak, .codeBlock:
+            return true
+        case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
+            return false
+        }
+    }
+
+    public var supportsInlineFormatting: Bool {
+        !isHeavyBlock && self != .rawMarkdown
+    }
 }
 
 public struct Block: Identifiable, Equatable, Sendable {
@@ -183,11 +198,14 @@ public struct FlowSegment: Identifiable, Equatable, Sendable {
 
 public enum CanvasItem: Identifiable, Equatable, Sendable {
     case flowSegment(FlowSegment)
+    case heavyBlock(Block)
 
     public var id: UUID {
         switch self {
         case .flowSegment(let segment):
             return segment.id
+        case .heavyBlock(let block):
+            return block.id.rawValue
         }
     }
 }
