@@ -68,6 +68,8 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Edit Link…", action: #selector(FlowTextView.editLink(_:)), keyEquivalent: "k")
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 

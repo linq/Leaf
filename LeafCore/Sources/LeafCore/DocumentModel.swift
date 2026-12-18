@@ -38,6 +38,39 @@ public struct InlineRun: Equatable, Sendable {
     }
 }
 
+public struct TypingStyle: Equatable, Hashable, Sendable {
+    public var style: InlineStyle
+    public var linkDestination: String?
+
+    public init(style: InlineStyle = [], linkDestination: String? = nil) {
+        self.style = style
+        self.linkDestination = linkDestination
+    }
+
+    public static let plain = TypingStyle()
+}
+
+public struct InlineLink: Equatable, Hashable, Sendable {
+    public var blockID: BlockID
+    public var utf16Range: Range<Int>
+    public var text: String
+    public var destination: String
+
+    public init(blockID: BlockID, utf16Range: Range<Int>, text: String, destination: String) {
+        self.blockID = blockID
+        self.utf16Range = utf16Range
+        self.text = text
+        self.destination = destination
+    }
+
+    public var selection: DocumentSelection {
+        DocumentSelection(
+            anchor: DocumentPosition(blockID: blockID, utf16Offset: utf16Range.lowerBound),
+            focus: DocumentPosition(blockID: blockID, utf16Offset: utf16Range.upperBound)
+        )
+    }
+}
+
 public enum ListItemKind: Equatable, Hashable, Sendable {
     case unordered
     case ordered(number: Int)

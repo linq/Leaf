@@ -398,4 +398,268 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertTrue(emptyFlow.handleTaskCheckboxClick(atViewPoint: NSPoint(x: emptyHitRect.midX, y: emptyHitRect.midY)))
         XCTAssertEqual(emptyDoc.session.blocks[1].kind, .listItem(kind: .task(checked: true), depth: 0))
     }
+
+    func testInlineInputRulesRenderRoundedInlineCodeAndKeepMarkersHiddenInFlowCanvas() throws {
+        let fileURL = tempDirectory.appendingPathComponent("inline-rules.md")
+        try "".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController else {
+            return XCTFail("Expected LeafWindowController")
+        }
+
+        let host = wc.canvasHost
+        host.frame = NSRect(x: 0, y: 0, width: 680, height: 600)
+        host.layoutSubtreeIfNeeded()
+
+        let flowView = host.flowTextViews[0]
+        let noRange = NSRange(location: NSNotFound, length: 0)
+
+        for ch in "**粗体** *斜体* ~~删除~~ `code` [Leaf](https://leaf.app) plain" {
+            flowView.insertText(String(ch), replacementRange: noRange)
+        }
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(flowView.string, "粗体 斜体 删除 code Leaf plain")
+
+        // Verify attributed styling in FlowTextView
+        let attributed = flowView.attributedString()
+        let boldFont = attributed.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertTrue(boldFont?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+
+        let italicOffset = ("粗体 " as NSString).length
+        let italicFont = attributed.attribute(.font, at: italicOffset, effectiveRange: nil) as? NSFont
+        XCTAssertTrue(italicFont?.fontDescriptor.symbolicTraits.contains(.italic) == true)
+
+        let strikeOffset = ("粗体 斜体 " as NSString).length
+        let strikeStyle = attributed.attribute(.strikethroughStyle, at: strikeOffset, effectiveRange: nil) as? Int
+        XCTAssertEqual(strikeStyle, NSUnderlineStyle.single.rawValue)
+
+        let codeOffset = ("粗体 斜体 删除 " as NSString).length
+        let codeFont = attributed.attribute(.font, at: codeOffset, effectiveRange: nil) as? NSFont
+        XCTAssertTrue(codeFont?.isFixedPitch == true)
+
+        // Inline code draws a rounded light background pill with valid positive dimensions
+        let codePills = flowView.inlineCodePillRects()
+        XCTAssertEqual(codePills.count, 1)
+        XCTAssertGreaterThan(codePills[0].width, 16)
+        XCTAssertGreaterThan(codePills[0].height, 12)
+
+        // Link renders in linkColor with underline
+        let linkOffset = ("粗体 斜体 删除 code " as NSString).length
+        let linkColor = attributed.attribute(.foregroundColor, at: linkOffset, effectiveRange: nil) as? NSColor
+        let linkUnderline = attributed.attribute(.underlineStyle, at: linkOffset, effectiveRange: nil) as? Int
+        XCTAssertEqual(linkColor, .linkColor)
+        XCTAssertEqual(linkUnderline, NSUnderlineStyle.single.rawValue)
+
+        // Subsequent text after link resets to plain styling
+        let plainOffset = ("粗体 斜体 删除 code Leaf " as NSString).length
+        let plainColor = attributed.attribute(.foregroundColor, at: plainOffset, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(plainColor, .labelColor)
+        XCTAssertNil(attributed.attribute(.underlineStyle, at: plainOffset, effectiveRange: nil))
+
+        // Moving caret back inside rendered bold and link edits in place without revealing markers
+        flowView.setSelectedRange(NSRange(location: 1, length: 0))
+        flowView.insertText("字", replacementRange: noRange)
+        XCTAssertEqual(flowView.string, "粗字体 斜体 删除 code Leaf plain")
+        XCTAssertFalse(flowView.string.contains("*"))
+
+        // Exercise full TextKit 2 draw(at:in:) including inline code pill drawing
+        guard let rep = flowView.bitmapImageRepForCachingDisplay(in: flowView.bounds) else {
+            return XCTFail("Expected bitmap representation")
+        }
+        flowView.cacheDisplay(in: flowView.bounds, to: rep)
+    }
+
+    func testRealAppKitNSTextInputClientIMEFlowSuppressesBlockAndInlineRulesUntilCommit() throws {
+        let fileURL = tempDirectory.appendingPathComponent("ime-rules.md")
+        try "".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController else {
+            return XCTFail("Expected LeafWindowController")
+        }
+
+        let flowView = wc.canvasHost.flowTextViews[0]
+        let noRange = NSRange(location: NSNotFound, length: 0)
+
+        // 1. Block Input Rule suspended during IME setMarkedText, triggered only after insertText + unmarkText
+        flowView.setMarkedText("# ", selectedRange: NSRange(location: 2, length: 0), replacementRange: noRange)
+        XCTAssertTrue(flowView.hasMarkedText())
+        XCTAssertTrue(document.session.isComposing)
+        XCTAssertEqual(document.session.blocks[0].kind, .paragraph)
+
+        flowView.insertText("# 标题", replacementRange: flowView.markedRange())
+        flowView.unmarkText()
+        XCTAssertFalse(flowView.hasMarkedText())
+        XCTAssertFalse(document.session.isComposing)
+        XCTAssertEqual(document.session.blocks[0].kind, .heading(level: 1))
+        XCTAssertEqual(flowView.string, "标题")
+
+        // 2. Inline Input Rule suspended during IME setMarkedText, triggered upon commit, subsequent IME text stays plain
+        flowView.insertNewline(nil)
+        flowView.setMarkedText("**zhongwen**", selectedRange: NSRange(location: 12, length: 0), replacementRange: noRange)
+        XCTAssertTrue(document.session.isComposing)
+        XCTAssertEqual(document.session.blocks[1].runs, [InlineRun(text: "")])
+
+        flowView.insertText("**中文**", replacementRange: flowView.markedRange())
+        flowView.unmarkText()
+        XCTAssertFalse(document.session.isComposing)
+        XCTAssertEqual(document.session.blocks[1].runs, [InlineRun(text: "中文", style: .bold)])
+        XCTAssertEqual(document.session.currentTypingStyle, .plain)
+
+        flowView.setMarkedText("zhengwen", selectedRange: NSRange(location: 8, length: 0), replacementRange: noRange)
+        XCTAssertTrue(document.session.isComposing)
+        flowView.insertText("正文", replacementRange: flowView.markedRange())
+        flowView.unmarkText()
+        XCTAssertEqual(document.session.blocks[1].runs, [
+            InlineRun(text: "中文", style: .bold),
+            InlineRun(text: "正文")
+        ])
+
+        // 3. Direct setMarkedText -> unmarkText() commits marked text and keeps model synced
+        flowView.insertNewline(nil)
+        flowView.setMarkedText("*斜体*", selectedRange: NSRange(location: 4, length: 0), replacementRange: noRange)
+        XCTAssertTrue(document.session.isComposing)
+        XCTAssertEqual(document.session.blocks[2].runs, [InlineRun(text: "")])
+
+        flowView.unmarkText()
+        XCTAssertFalse(document.session.isComposing)
+        XCTAssertEqual(document.session.blocks[2].runs, [InlineRun(text: "斜体", style: .italic)])
+        XCTAssertEqual(flowView.string, "标题\n中文正文\n斜体")
+        XCTAssertEqual(document.session.serializeMarkdown(), "# 标题\n\n**中文**正文\n\n*斜体*")
+
+        // 4. Cancelling IME over a non-empty selection restores FlowTextView in sync with EditorSession
+        flowView.setSelectedRange(NSRange(location: 3, length: 2)) // selects "中文"
+        flowView.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: noRange)
+        XCTAssertTrue(document.session.isComposing)
+        flowView.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: noRange)
+        XCTAssertFalse(document.session.isComposing)
+        XCTAssertEqual(flowView.string, "标题\n中文正文\n斜体")
+    }
+
+    func testClickingRenderedLinkAndCmdKOpenSwiftUIPopoverForEditRemoveAndOpenURL() throws {
+        let original = """
+        #   Kept Heading  ###
+
+        Check [Leaf](https://old.example) today.
+
+        - *untouched* item
+        """ + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("links.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController else {
+            return XCTFail("Expected LeafWindowController")
+        }
+
+        let host = wc.canvasHost
+        host.frame = NSRect(x: 0, y: 0, width: 680, height: 600)
+        host.layoutSubtreeIfNeeded()
+
+        var openedURLs: [URL] = []
+        host.urlOpener = { url in
+            openedURLs.append(url)
+            return true
+        }
+
+        let flowView = host.flowTextViews[0]
+        let paraID = document.session.blocks[1].id
+        let linkSelection = DocumentSelection(
+            anchor: DocumentPosition(blockID: paraID, utf16Offset: 6),
+            focus: DocumentPosition(blockID: paraID, utf16Offset: 10)
+        )
+        let linkRect = flowView.boundingRect(for: linkSelection)
+
+        // 1. Clicking rendered link opens SwiftUI popover anchored to link with text & URL
+        XCTAssertTrue(flowView.handleLinkClick(atViewPoint: NSPoint(x: linkRect.midX, y: linkRect.midY)))
+        XCTAssertNotNil(host.activeLinkPopover)
+        guard let clickModel = host.activeLinkPopoverModel else {
+            return XCTFail("Expected active LinkPopoverModel after clicking link")
+        }
+        XCTAssertTrue(clickModel.isEditingExistingLink)
+        XCTAssertEqual(clickModel.text, "Leaf")
+        XCTAssertEqual(clickModel.destination, "https://old.example")
+        XCTAssertEqual(host.activeLinkAnchorRect, linkRect)
+
+        // Open target URL through popover action
+        clickModel.openDestination()
+        XCTAssertEqual(openedURLs, [URL(string: "https://old.example")!])
+        XCTAssertNil(host.activeLinkPopover)
+
+        // 2. Cmd+K (editLink selector) inside link opens popover to edit text & URL with Dirty-Block preservation
+        let caretInLink = ("Kept Heading\nCheck Le" as NSString).length
+        flowView.setSelectedRange(NSRange(location: caretInLink, length: 0))
+        flowView.editLink(nil)
+
+        guard let editModel = host.activeLinkPopoverModel else {
+            return XCTFail("Expected active LinkPopoverModel after Cmd+K")
+        }
+        XCTAssertTrue(editModel.isEditingExistingLink)
+        XCTAssertEqual(editModel.text, "Leaf")
+        editModel.text = "Leaf App"
+        editModel.destination = "https://leaf.app"
+        editModel.save()
+
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertEqual(document.session.blocks[0].isDirty, false)
+        XCTAssertEqual(document.session.blocks[1].isDirty, true)
+        XCTAssertEqual(document.session.blocks[2].isDirty, false)
+        XCTAssertEqual(flowView.string, "Kept Heading\nCheck Leaf App today.\nuntouched item")
+        XCTAssertEqual(document.session.serializeMarkdown(), """
+        #   Kept Heading  ###
+
+        Check [Leaf App](https://leaf.app) today.
+
+        - *untouched* item
+        """ + "\n")
+
+        // 3. Remove link keeps text and clears destination
+        flowView.editLink(nil)
+        guard let removeModel = host.activeLinkPopoverModel else {
+            return XCTFail("Expected active LinkPopoverModel to remove link")
+        }
+        removeModel.remove()
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertNil(document.session.link(at: DocumentPosition(blockID: paraID, utf16Offset: 8)))
+        XCTAssertEqual(document.session.serializeMarkdown(), """
+        #   Kept Heading  ###
+
+        Check Leaf App today.
+
+        - *untouched* item
+        """ + "\n")
+
+        // 4. Cmd+K with plain selection creates a new link and resolves both domains and relative local paths properly
+        let wordStart = ("Kept Heading\nCheck " as NSString).length
+        flowView.setSelectedRange(NSRange(location: wordStart, length: 8))
+        host.editLink(nil)
+        guard let createModel = host.activeLinkPopoverModel else {
+            return XCTFail("Expected active LinkPopoverModel to create link")
+        }
+        XCTAssertFalse(createModel.isEditingExistingLink)
+        XCTAssertEqual(createModel.text, "Leaf App")
+        createModel.destination = "./guide.md"
+        XCTAssertEqual(
+            createModel.resolvedURL,
+            tempDirectory.appendingPathComponent("guide.md").standardizedFileURL
+        )
+        createModel.destination = "leaf.app"
+        XCTAssertEqual(createModel.resolvedURL, URL(string: "https://leaf.app"))
+        createModel.save()
+        XCTAssertEqual(document.session.serializeMarkdown(), """
+        #   Kept Heading  ###
+
+        Check [Leaf App](leaf.app) today.
+
+        - *untouched* item
+        """ + "\n")
+    }
 }

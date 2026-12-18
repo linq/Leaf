@@ -147,25 +147,65 @@ internal struct DirtyBlockSerializer: Sendable {
 
     private func serializeRuns(_ runs: [InlineRun]) -> String {
         var result = ""
-        for run in runs {
-            var piece = run.text
-            if run.style.contains(.code) {
-                piece = "`\(piece)`"
-            }
-            if run.style.contains(.bold) {
-                piece = "**\(piece)**"
-            }
-            if run.style.contains(.italic) {
-                piece = "*\(piece)*"
-            }
-            if run.style.contains(.strikethrough) {
-                piece = "~~\(piece)~~"
-            }
+        var index = 0
+        while index < runs.count {
+            let run = runs[index]
             if let destination = run.linkDestination {
-                piece = "[\(piece)](\(destination))"
+                var groupContent = ""
+                var cursor = index
+                while cursor < runs.count, runs[cursor].linkDestination == destination {
+                    groupContent += serializeStyledRun(runs[cursor])
+                    cursor += 1
+                }
+                if !groupContent.isEmpty {
+                    let formattedDest = destination.contains(where: \.isWhitespace) ? "<\(destination)>" : destination
+                    result += "[\(groupContent)](\(formattedDest))"
+                }
+                index = cursor
+            } else {
+                result += serializeStyledRun(run)
+                index += 1
             }
-            result += piece
         }
         return result
+    }
+
+    private func serializeStyledRun(_ run: InlineRun) -> String {
+        guard !run.text.isEmpty else { return "" }
+        var piece = run.text
+        if run.style.contains(.code) {
+            piece = serializeInlineCode(piece)
+        }
+        if run.style.contains(.bold) {
+            piece = "**\(piece)**"
+        }
+        if run.style.contains(.italic) {
+            piece = "*\(piece)*"
+        }
+        if run.style.contains(.strikethrough) {
+            piece = "~~\(piece)~~"
+        }
+        return piece
+    }
+
+    private func serializeInlineCode(_ code: String) -> String {
+        var longestBacktickRun = 0
+        var currentRun = 0
+        for ch in code {
+            if ch == "`" {
+                currentRun += 1
+                longestBacktickRun = max(longestBacktickRun, currentRun)
+            } else {
+                currentRun = 0
+            }
+        }
+        let fence = String(repeating: "`", count: longestBacktickRun + 1)
+        let needsPadding = code.hasPrefix("`")
+            || code.hasSuffix("`")
+            || (code.hasPrefix(" ") && code.hasSuffix(" ") && code.contains(where: { $0 != " " }))
+        if needsPadding {
+            return "\(fence) \(code) \(fence)"
+        }
+        return "\(fence)\(code)\(fence)"
     }
 }

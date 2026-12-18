@@ -6,6 +6,8 @@ import LeafCore
 
 private extension NSAttributedString.Key {
     static let leafBlockDescriptor = NSAttributedString.Key("dev.leaf.blockDescriptor")
+    static let leafInlineCode = NSAttributedString.Key("dev.leaf.inlineCode")
+    static let leafLinkDestination = NSAttributedString.Key("dev.leaf.linkDestination")
 }
 
 final class FlowBlockDescriptor: NSObject, Sendable {
@@ -75,10 +77,12 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
 
     override var renderingSurfaceBounds: CGRect {
         var bounds = super.renderingSurfaceBounds
-        // Expand leftward so gutter decorations drawn left of layoutFragmentFrame.origin.x are never clipped.
+        // Expand leftward so gutter decorations drawn left of layoutFragmentFrame.origin.x are never clipped,
+        // and slightly rightward so trailing inline code pill padding is never clipped.
         let leftAllowance = max(96.0, layoutFragmentFrame.origin.x + 24.0)
+        let rightAllowance: CGFloat = 10.0
         bounds.origin.x -= leftAllowance
-        bounds.size.width += leftAllowance
+        bounds.size.width += leftAllowance + rightAllowance
         return bounds
     }
 
@@ -125,7 +129,69 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
             context.restoreGState()
         }
 
+        let codePills = inlineCodePillRects(origin: point)
+        if !codePills.isEmpty {
+            context.saveGState()
+            let fillColor = NSColor.labelColor.withAlphaComponent(0.075).cgColor
+            let strokeColor = NSColor.separatorColor.withAlphaComponent(0.22).cgColor
+            context.setFillColor(fillColor)
+            context.setStrokeColor(strokeColor)
+            context.setLineWidth(0.75)
+            for rect in codePills {
+                let path = CGPath(roundedRect: rect, cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+                context.addPath(path)
+                context.drawPath(using: .fillStroke)
+            }
+            context.restoreGState()
+        }
+
         super.draw(at: point, in: context)
+    }
+
+    func inlineCodePillRects(origin: CGPoint) -> [CGRect] {
+        guard let paragraph = textElement as? NSTextParagraph else { return [] }
+        let attr = paragraph.attributedString
+        guard attr.length > 0 else { return [] }
+
+        var rects: [CGRect] = []
+        attr.enumerateAttribute(
+            .leafInlineCode,
+            in: NSRange(location: 0, length: attr.length),
+            options: []
+        ) { value, range, _ in
+            guard (value as? Bool) == true, range.length > 0 else { return }
+            let codeEnd = NSMaxRange(range)
+            for line in textLineFragments {
+                let lineRange = line.characterRange
+                guard lineRange.length > 0 else { continue }
+                let lineEnd = NSMaxRange(lineRange)
+                let overlapStart = max(range.location, lineRange.location)
+                let overlapEnd = min(codeEnd, lineEnd)
+                guard overlapStart < overlapEnd else { continue }
+
+                let localStart = overlapStart - lineRange.location
+                let localEnd = overlapEnd - lineRange.location
+                let startX = line.locationForCharacter(at: localStart).x
+                var endX = line.locationForCharacter(at: localEnd).x
+                if localEnd == lineRange.length && endX <= startX + 0.5 {
+                    endX = line.typographicBounds.maxX
+                }
+                let minX = min(startX, endX)
+                let width = abs(endX - startX)
+                guard width > 0.5 else { continue }
+
+                let lineBounds = line.typographicBounds
+                let verticalInset = min(2.0, lineBounds.height * 0.1)
+                let pillRect = CGRect(
+                    x: origin.x + minX - 3.0,
+                    y: origin.y + lineBounds.minY + verticalInset,
+                    width: width + 6.0,
+                    height: max(12.0, lineBounds.height - verticalInset * 2.0)
+                )
+                rects.append(pillRect)
+            }
+        }
+        return rects
     }
 
     private func buildEntries(origin: CGPoint) -> [FragmentEntry] {
@@ -351,7 +417,8 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
 final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     let segmentID: UUID
     private(set) var currentSegment: FlowSegment
-    private var isSyncingModel = false
+    private var modelSyncDepth = 0
+    private var isSyncingModel: Bool { modelSyncDepth > 0 }
     private var isSettingMarkedText = false
     private var preMarkedSelection: DocumentSelection?
 
@@ -363,6 +430,10 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     var onToggleTaskItem: ((BlockID) -> Bool)?
     var onComposingChanged: ((Bool) -> Void)?
     var onSelectionChanged: ((DocumentSelection) -> Void)?
+    var onTypingStyleQuery: (() -> TypingStyle)?
+    var onResolveLinkAtPosition: ((DocumentPosition) -> InlineLink?)?
+    var onOpenLinkPopover: ((InlineLink, NSRect) -> Void)?
+    var onRequestLinkPopover: (() -> Void)?
 
     init(segment: FlowSegment) {
         self.segmentID = segment.id
@@ -457,11 +528,106 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         return result
     }
 
+    func inlineCodePillRects() -> [CGRect] {
+        guard let layoutManager = textLayoutManager else { return [] }
+        let range = layoutManager.documentRange
+        layoutManager.ensureLayout(for: range)
+        let origin = textContainerOrigin
+        var rects: [CGRect] = []
+        layoutManager.enumerateTextLayoutFragments(
+            from: range.location,
+            options: [.ensuresLayout]
+        ) { fragment in
+            if let leafFragment = fragment as? LeafTextLayoutFragment {
+                let fragmentOrigin = CGPoint(
+                    x: fragment.layoutFragmentFrame.origin.x + origin.x,
+                    y: fragment.layoutFragmentFrame.origin.y + origin.y
+                )
+                rects.append(contentsOf: leafFragment.inlineCodePillRects(origin: fragmentOrigin))
+            }
+            return true
+        }
+        return rects
+    }
+
+    func boundingRect(for selection: DocumentSelection) -> NSRect {
+        guard let layoutManager = textLayoutManager else {
+            return NSRect(x: textContainerOrigin.x, y: textContainerOrigin.y, width: 4, height: 20)
+        }
+        let docRange = layoutManager.documentRange
+        layoutManager.ensureLayout(for: docRange)
+
+        let anchorOffset = currentSegment.segmentUTF16Offset(for: selection.anchor) ?? selectedRange().location
+        let focusOffset = currentSegment.segmentUTF16Offset(for: selection.focus) ?? anchorOffset
+        let startOffset = max(0, min(anchorOffset, focusOffset))
+        let endOffset = max(startOffset, max(anchorOffset, focusOffset))
+
+        let origin = textContainerOrigin
+        if let startLoc = layoutManager.location(docRange.location, offsetBy: startOffset),
+           let endLoc = layoutManager.location(docRange.location, offsetBy: endOffset),
+           let textRange = NSTextRange(location: startLoc, end: endLoc) {
+            var combined: CGRect?
+            layoutManager.enumerateTextSegments(
+                in: textRange,
+                type: startOffset == endOffset ? .selection : .standard,
+                options: []
+            ) { _, frame, _, _ in
+                let viewRect = frame.offsetBy(dx: origin.x, dy: origin.y)
+                if let existing = combined {
+                    combined = existing.union(viewRect)
+                } else {
+                    combined = viewRect
+                }
+                return true
+            }
+            if var rect = combined {
+                if rect.width < 2 {
+                    rect.size.width = 2
+                }
+                if rect.height < 16 {
+                    rect.size.height = 18
+                }
+                return rect
+            }
+        }
+        return NSRect(x: origin.x, y: origin.y, width: 2, height: 20)
+    }
+
+    func documentPosition(atViewPoint point: NSPoint) -> DocumentPosition? {
+        guard let layoutManager = textLayoutManager else { return nil }
+        let docRange = layoutManager.documentRange
+        layoutManager.ensureLayout(for: docRange)
+        let origin = textContainerOrigin
+        let containerPoint = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+
+        guard let fragment = layoutManager.textLayoutFragment(for: containerPoint) else {
+            return nil
+        }
+        let localPoint = CGPoint(
+            x: containerPoint.x - fragment.layoutFragmentFrame.minX,
+            y: containerPoint.y - fragment.layoutFragmentFrame.minY
+        )
+
+        for line in fragment.textLineFragments {
+            guard line.characterRange.length > 0 else { continue }
+            guard line.typographicBounds.contains(localPoint) else { continue }
+            let localCharIdx = line.characterIndex(for: localPoint)
+            guard localCharIdx >= 0 && localCharIdx < line.characterRange.length else { continue }
+
+            let fragmentStart = layoutManager.offset(from: docRange.location, to: fragment.rangeInElement.location)
+            let segmentOffset = fragmentStart + line.characterRange.location + localCharIdx
+            return currentSegment.documentPosition(forSegmentUTF16Offset: segmentOffset)
+        }
+        return nil
+    }
+
     func apply(segment: FlowSegment, caretPosition: DocumentPosition?) {
         currentSegment = segment
         let attributed = Self.renderAttributedString(for: segment)
 
-        isSyncingModel = true
+        modelSyncDepth += 1
+        defer { modelSyncDepth -= 1 }
+
         if hasMarkedText() {
             super.unmarkText()
             onComposingChanged?(false)
@@ -473,7 +639,6 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         } else {
             textStorage?.setAttributedString(attributed)
         }
-        isSyncingModel = false
 
         if let caretPosition, let utf16Offset = segment.segmentUTF16Offset(for: caretPosition) {
             setSelectedRange(NSRange(location: utf16Offset, length: 0))
@@ -522,7 +687,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         }
     }
 
-    // MARK: - Task Checkbox Click Handling
+    // MARK: - Task Checkbox & Link Click Handling
 
     override func mouseDown(with event: NSEvent) {
         let viewPoint = convert(event.locationInWindow, from: nil)
@@ -530,6 +695,9 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             return
         }
         super.mouseDown(with: event)
+        if event.clickCount == 1 && selectedRange().length == 0 {
+            _ = handleLinkClick(atViewPoint: viewPoint)
+        }
     }
 
     @discardableResult
@@ -542,9 +710,30 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         return false
     }
 
+    @discardableResult
+    func handleLinkClick(atViewPoint point: NSPoint) -> Bool {
+        guard !hasMarkedText(),
+              let position = documentPosition(atViewPoint: point),
+              let link = onResolveLinkAtPosition?(position) else {
+            return false
+        }
+        let anchorRect = boundingRect(for: link.selection)
+        onOpenLinkPopover?(link, anchorRect)
+        return true
+    }
+
+    @objc func editLink(_ sender: Any?) {
+        guard !hasMarkedText() else { return }
+        onRequestLinkPopover?()
+    }
+
     // MARK: - Editing Routing (TextKit 2 -> EditorSession)
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        guard !isSyncingModel else {
+            super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+            return
+        }
         if !hasMarkedText() && preMarkedSelection == nil {
             let baseRange = replacementRange.location == NSNotFound ? self.selectedRange() : replacementRange
             preMarkedSelection = documentSelection(forSegmentRange: baseRange)
@@ -555,14 +744,39 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         let composing = hasMarkedText()
         onComposingChanged?(composing)
         if !composing {
+            let cancelledSelection = preMarkedSelection
             preMarkedSelection = nil
+            // If composition was cancelled after temporarily replacing a non-empty selection in text storage,
+            // resync the TextKit 2 buffer from the unmodified FlowSegment so offsets never desync.
+            if self.string != currentSegment.plainText {
+                apply(segment: currentSegment, caretPosition: cancelledSelection?.focus)
+            }
         }
     }
 
     override func unmarkText() {
+        let wasMarked = hasMarkedText()
+        let marked = markedRange()
+        let committedText: String?
+        if !isSyncingModel && wasMarked && marked.location != NSNotFound && marked.length > 0 {
+            let nsString = string as NSString
+            if NSMaxRange(marked) <= nsString.length {
+                committedText = nsString.substring(with: marked)
+            } else {
+                committedText = nil
+            }
+        } else {
+            committedText = nil
+        }
+
         super.unmarkText()
+        let remainingSelection = preMarkedSelection
         preMarkedSelection = nil
         onComposingChanged?(false)
+
+        if !isSyncingModel, let committedText, !committedText.isEmpty, let selection = remainingSelection, let onReplaceText {
+            _ = onReplaceText(selection, committedText)
+        }
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
@@ -603,8 +817,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelectingFlag)
         guard !isSyncingModel && !isSettingMarkedText && !hasMarkedText() else { return }
         if let selection = documentSelection(forSegmentRange: charRange) {
-            updateTypingAttributes(for: selection.focus.blockID, in: currentSegment)
             onSelectionChanged?(selection)
+            updateTypingAttributes(for: selection.focus.blockID, in: currentSegment)
         }
     }
 
@@ -623,7 +837,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func deleteForward(_ sender: Any?) {
-        guard !isSyncingModel else {
+        guard !isSyncingModel && !hasMarkedText() else {
             super.deleteForward(sender)
             return
         }
@@ -638,7 +852,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func insertNewline(_ sender: Any?) {
-        guard !isSyncingModel else {
+        guard !isSyncingModel && !hasMarkedText() else {
             super.insertNewline(sender)
             return
         }
@@ -655,7 +869,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func deleteBackward(_ sender: Any?) {
-        guard !isSyncingModel else {
+        guard !isSyncingModel && !hasMarkedText() else {
             super.deleteBackward(sender)
             return
         }
@@ -714,7 +928,31 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     private func updateTypingAttributes(for blockID: BlockID, in segment: FlowSegment) {
         guard let block = segment.blocks.first(where: { $0.id == blockID }) else { return }
-        typingAttributes = Self.baseAttributes(for: block.kind, blockID: block.id)
+        var attrs = Self.baseAttributes(for: block.kind, blockID: block.id)
+        let activeStyle = onTypingStyleQuery?() ?? .plain
+        Self.applyInlineAttributes(style: activeStyle.style, linkDestination: activeStyle.linkDestination, to: &attrs)
+        typingAttributes = attrs
+    }
+
+    private static func applyInlineAttributes(
+        style: InlineStyle,
+        linkDestination: String?,
+        to attrs: inout [NSAttributedString.Key: Any]
+    ) {
+        if let baseFont = attrs[.font] as? NSFont {
+            attrs[.font] = styledFont(from: baseFont, style: style)
+        }
+        if style.contains(.strikethrough) {
+            attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+        }
+        if style.contains(.code) {
+            attrs[.leafInlineCode] = true
+        }
+        if let destination = linkDestination {
+            attrs[.leafLinkDestination] = destination
+            attrs[.foregroundColor] = NSColor.linkColor
+            attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        }
     }
 
     private static func renderAttributedString(for segment: FlowSegment) -> NSAttributedString {
@@ -730,16 +968,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
             for run in block.runs {
                 var attrs = base
-                if let baseFont = base[.font] as? NSFont {
-                    attrs[.font] = styledFont(from: baseFont, style: run.style)
-                }
-                if run.style.contains(.strikethrough) {
-                    attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-                }
-                if run.linkDestination != nil {
-                    attrs[.foregroundColor] = NSColor.linkColor
-                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                }
+                applyInlineAttributes(style: run.style, linkDestination: run.linkDestination, to: &attrs)
                 output.append(NSAttributedString(string: run.text, attributes: attrs))
             }
 

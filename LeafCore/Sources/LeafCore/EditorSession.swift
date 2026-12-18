@@ -22,8 +22,14 @@ public final class EditorSession {
     private var storedBlocks: [StoredBlock] = []
     private var trailingTrivia: String = ""
     private var lineEnding: String = "\n"
+    private struct PendingTypingStyle {
+        let style: TypingStyle
+        let position: DocumentPosition
+    }
+
     private var hasStructuralChanges: Bool = false
     private let primaryFlowSegmentID = UUID()
+    private var pendingTypingStyle: PendingTypingStyle?
 
     public init(
         assetStore: any AssetStore = InMemoryAssetStore(),
@@ -62,6 +68,22 @@ public final class EditorSession {
         ])
     }
 
+    public var currentTypingStyle: TypingStyle {
+        guard let selection else { return .plain }
+        if selection.isCollapsed,
+           let pending = pendingTypingStyle,
+           pending.position == selection.focus {
+            return pending.style
+        }
+        guard let index = blockIndex(for: selection.focus.blockID) else {
+            return .plain
+        }
+        return storedBlocks[index].block.runs.styleAtInsertion(
+            utf16Offset: selection.focus.utf16Offset,
+            isReplacingRange: !selection.isCollapsed
+        )
+    }
+
     // MARK: - Document Lifecycle
 
     public func load(markdown: String, documentURL: URL? = nil) {
@@ -74,6 +96,7 @@ public final class EditorSession {
         self.lineEnding = parsed.lineEnding
         self.hasStructuralChanges = false
         self.isComposing = false
+        pendingTypingStyle = nil
         if let firstBlock = storedBlocks.first?.block {
             self.selection = .collapsed(at: DocumentPosition(blockID: firstBlock.id, utf16Offset: 0))
         } else {
@@ -113,6 +136,10 @@ public final class EditorSession {
 
     public func setSelection(_ selection: DocumentSelection?) {
         self.selection = selection
+        if let selection, selection.isCollapsed, selection.focus == pendingTypingStyle?.position {
+            return
+        }
+        pendingTypingStyle = nil
     }
 
     public func setComposing(_ composing: Bool) {
@@ -131,11 +158,28 @@ public final class EditorSession {
         let prefixRuns = storedBlocks[range.startIndex].block.runs.sliced(utf16Start: 0, utf16End: range.startOffset)
         let endRuns = storedBlocks[range.endIndex].block.runs
         let suffixRuns = endRuns.sliced(utf16Start: range.endOffset, utf16End: endRuns.utf16Length)
-        let insertionStyle = storedBlocks[range.startIndex].block.runs.styleAtInsertion(utf16Offset: range.startOffset)
+        let insertionStyle: TypingStyle
+        if selection.isCollapsed,
+           let pending = pendingTypingStyle,
+           pending.position == selection.focus {
+            insertionStyle = pending.style
+        } else {
+            insertionStyle = storedBlocks[range.startIndex].block.runs.styleAtInsertion(
+                utf16Offset: range.startOffset,
+                isReplacingRange: !selection.isCollapsed
+            )
+        }
+        pendingTypingStyle = nil
 
         if lines.count == 1 {
             var mergedRuns = prefixRuns
-            mergedRuns.appendMerged(InlineRun(text: lines[0], style: insertionStyle.style, linkDestination: insertionStyle.link))
+            mergedRuns.appendMerged(
+                InlineRun(
+                    text: lines[0],
+                    style: insertionStyle.style,
+                    linkDestination: insertionStyle.linkDestination
+                )
+            )
             for run in suffixRuns {
                 mergedRuns.appendMerged(run)
             }
@@ -147,20 +191,39 @@ public final class EditorSession {
             }
 
             var newOffset = range.startOffset + (lines[0] as NSString).length
+            var inlineEditStart = range.startOffset
+            var resetTypingStyleToPlain = false
             if !lines[0].isEmpty {
+                let offsetBeforeBlockRules = newOffset
                 applyBlockInputRules(
                     at: range.startIndex,
                     editStartOffset: range.startOffset,
                     caretOffset: &newOffset
                 )
+                let removedPrefix = max(0, offsetBeforeBlockRules - newOffset)
+                inlineEditStart = max(0, inlineEditStart - removedPrefix)
+                resetTypingStyleToPlain = applyInlineInputRules(
+                    at: range.startIndex,
+                    editStartOffset: inlineEditStart,
+                    caretOffset: &newOffset
+                )
             }
 
             let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: newOffset)
+            if resetTypingStyleToPlain {
+                pendingTypingStyle = PendingTypingStyle(style: .plain, position: caret)
+            }
             self.selection = .collapsed(at: caret)
             return caret
         } else {
             var firstRuns = prefixRuns
-            firstRuns.appendMerged(InlineRun(text: lines[0], style: insertionStyle.style, linkDestination: insertionStyle.link))
+            firstRuns.appendMerged(
+                InlineRun(
+                    text: lines[0],
+                    style: insertionStyle.style,
+                    linkDestination: insertionStyle.linkDestination
+                )
+            )
             storedBlocks[range.startIndex].markDirty(runs: firstRuns)
 
             if range.endIndex > range.startIndex {
@@ -194,23 +257,39 @@ public final class EditorSession {
             storedBlocks.insert(contentsOf: inserted, at: range.startIndex + 1)
             hasStructuralChanges = true
 
-            var ignoredOffset = range.startOffset + (lines[0] as NSString).length
+            var firstOffset = range.startOffset + (lines[0] as NSString).length
             if !lines[0].isEmpty {
+                let before = firstOffset
                 applyBlockInputRules(
                     at: range.startIndex,
                     editStartOffset: range.startOffset,
-                    caretOffset: &ignoredOffset
+                    caretOffset: &firstOffset
+                )
+                let removed = max(0, before - firstOffset)
+                _ = applyInlineInputRules(
+                    at: range.startIndex,
+                    editStartOffset: max(0, range.startOffset - removed),
+                    caretOffset: &firstOffset
                 )
             }
 
             let lastInsertedIndex = range.startIndex + inserted.count
             var lastCaretOffset = (lines[lines.count - 1] as NSString).length
+            var resetLastTypingStyleToPlain = false
             for idx in (range.startIndex + 1)...lastInsertedIndex {
                 if idx == lastInsertedIndex {
                     applyBlockInputRules(at: idx, editStartOffset: 0, caretOffset: &lastCaretOffset)
+                    if !lines[lines.count - 1].isEmpty {
+                        resetLastTypingStyleToPlain = applyInlineInputRules(
+                            at: idx,
+                            editStartOffset: 0,
+                            caretOffset: &lastCaretOffset
+                        )
+                    }
                 } else {
                     var tempOffset = storedBlocks[idx].block.runs.utf16Length
                     applyBlockInputRules(at: idx, editStartOffset: 0, caretOffset: &tempOffset)
+                    _ = applyInlineInputRules(at: idx, editStartOffset: 0, caretOffset: &tempOffset)
                 }
             }
 
@@ -218,6 +297,9 @@ public final class EditorSession {
                 blockID: storedBlocks[lastInsertedIndex].block.id,
                 utf16Offset: lastCaretOffset
             )
+            if resetLastTypingStyleToPlain {
+                pendingTypingStyle = PendingTypingStyle(style: .plain, position: caret)
+            }
             self.selection = .collapsed(at: caret)
             return caret
         }
@@ -228,6 +310,7 @@ public final class EditorSession {
         guard let index = blockIndex(for: position.blockID) else {
             return position
         }
+        pendingTypingStyle = nil
 
         let currentStored = storedBlocks[index]
         let currentKind = currentStored.block.kind
@@ -317,6 +400,7 @@ public final class EditorSession {
         guard let index = blockIndex(for: position.blockID) else {
             return position
         }
+        pendingTypingStyle = nil
 
         let plainText = storedBlocks[index].block.plainText as NSString
         let clampedOffset = max(0, min(position.utf16Offset, plainText.length))
@@ -426,7 +510,181 @@ public final class EditorSession {
         return true
     }
 
+    // MARK: - Link Inspection & Editing
+
+    public func link(at position: DocumentPosition, includeTrailingEdge: Bool = true) -> InlineLink? {
+        guard mode == .rendered,
+              let index = blockIndex(for: position.blockID),
+              storedBlocks[index].block.kind != .rawMarkdown else {
+            return nil
+        }
+        return storedBlocks[index].block.runs.inlineLink(
+            at: position.utf16Offset,
+            blockID: position.blockID,
+            includeTrailingEdge: includeTrailingEdge
+        )
+    }
+
+    public func link(in selection: DocumentSelection) -> InlineLink? {
+        guard mode == .rendered,
+              let range = normalizedRange(for: selection),
+              range.startIndex == range.endIndex,
+              storedBlocks[range.startIndex].block.kind != .rawMarkdown else {
+            return nil
+        }
+        let blockID = storedBlocks[range.startIndex].block.id
+        if range.startOffset == range.endOffset {
+            return link(at: DocumentPosition(blockID: blockID, utf16Offset: range.startOffset), includeTrailingEdge: true)
+        }
+        guard let startLink = link(at: DocumentPosition(blockID: blockID, utf16Offset: range.startOffset), includeTrailingEdge: false),
+              let endLink = link(at: DocumentPosition(blockID: blockID, utf16Offset: range.endOffset), includeTrailingEdge: true),
+              startLink == endLink else {
+            return nil
+        }
+        return startLink
+    }
+
+    public func plainText(in selection: DocumentSelection) -> String {
+        guard let range = normalizedRange(for: selection) else { return "" }
+        if range.startIndex == range.endIndex {
+            let runs = storedBlocks[range.startIndex].block.runs
+            return runs.sliced(utf16Start: range.startOffset, utf16End: range.endOffset).map(\.text).joined()
+        }
+        var parts: [String] = []
+        for idx in range.startIndex...range.endIndex {
+            let runs = storedBlocks[idx].block.runs
+            let len = runs.utf16Length
+            let start = (idx == range.startIndex) ? range.startOffset : 0
+            let end = (idx == range.endIndex) ? range.endOffset : len
+            parts.append(runs.sliced(utf16Start: start, utf16End: end).map(\.text).joined())
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    @discardableResult
+    public func setLink(
+        in selection: DocumentSelection,
+        text: String,
+        destination: String
+    ) -> DocumentPosition {
+        guard let range = normalizedRange(for: selection),
+              range.startIndex == range.endIndex,
+              storedBlocks[range.startIndex].block.kind != .rawMarkdown else {
+            return selection.focus
+        }
+
+        let trimmedDestination = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDestination.isEmpty else {
+            return removeLink(in: selection)
+        }
+
+        let blockRuns = storedBlocks[range.startIndex].block.runs
+        let totalLen = blockRuns.utf16Length
+        let prefixRuns = blockRuns.sliced(utf16Start: 0, utf16End: range.startOffset)
+        let targetRuns = blockRuns.sliced(utf16Start: range.startOffset, utf16End: range.endOffset)
+        let suffixRuns = blockRuns.sliced(utf16Start: range.endOffset, utf16End: totalLen)
+
+        let existingText = targetRuns.map(\.text).joined()
+        let resolvedText = text.isEmpty ? trimmedDestination : text
+
+        let replacementRuns: [InlineRun]
+        if existingText == resolvedText && !targetRuns.isEmpty {
+            replacementRuns = targetRuns.map { run in
+                InlineRun(text: run.text, style: run.style, linkDestination: trimmedDestination)
+            }
+        } else {
+            let uniformStyle: InlineStyle
+            if let first = targetRuns.first,
+               targetRuns.allSatisfy({ $0.style == first.style }) {
+                uniformStyle = first.style
+            } else {
+                uniformStyle = []
+            }
+            replacementRuns = [
+                InlineRun(text: resolvedText, style: uniformStyle, linkDestination: trimmedDestination)
+            ]
+        }
+
+        var merged = prefixRuns
+        for run in replacementRuns {
+            merged.appendMerged(run)
+        }
+        for run in suffixRuns {
+            merged.appendMerged(run)
+        }
+        storedBlocks[range.startIndex].markDirty(runs: merged)
+
+        let newOffset = range.startOffset + (resolvedText as NSString).length
+        let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: newOffset)
+        pendingTypingStyle = PendingTypingStyle(style: .plain, position: caret)
+        self.selection = .collapsed(at: caret)
+        return caret
+    }
+
+    @discardableResult
+    public func removeLink(in selection: DocumentSelection) -> DocumentPosition {
+        guard let range = normalizedRange(for: selection),
+              range.startIndex == range.endIndex,
+              storedBlocks[range.startIndex].block.kind != .rawMarkdown else {
+            return selection.focus
+        }
+
+        let blockID = storedBlocks[range.startIndex].block.id
+        let startOffset: Int
+        let endOffset: Int
+        if range.startOffset == range.endOffset,
+           let expanded = link(at: DocumentPosition(blockID: blockID, utf16Offset: range.startOffset)) {
+            startOffset = expanded.utf16Range.lowerBound
+            endOffset = expanded.utf16Range.upperBound
+        } else {
+            startOffset = range.startOffset
+            endOffset = range.endOffset
+        }
+
+        let blockRuns = storedBlocks[range.startIndex].block.runs
+        let totalLen = blockRuns.utf16Length
+        let targetRuns = blockRuns.sliced(utf16Start: startOffset, utf16End: endOffset)
+        guard targetRuns.contains(where: { $0.linkDestination != nil }) else {
+            let caret = DocumentPosition(blockID: blockID, utf16Offset: endOffset)
+            self.selection = .collapsed(at: caret)
+            return caret
+        }
+
+        var merged = blockRuns.sliced(utf16Start: 0, utf16End: startOffset)
+        for run in targetRuns {
+            merged.appendMerged(InlineRun(text: run.text, style: run.style, linkDestination: nil))
+        }
+        for run in blockRuns.sliced(utf16Start: endOffset, utf16End: totalLen) {
+            merged.appendMerged(run)
+        }
+        storedBlocks[range.startIndex].markDirty(runs: merged)
+
+        pendingTypingStyle = nil
+        let caret = DocumentPosition(blockID: blockID, utf16Offset: endOffset)
+        self.selection = .collapsed(at: caret)
+        return caret
+    }
+
     // MARK: - Helpers
+
+    private func applyInlineInputRules(
+        at blockIndex: Int,
+        editStartOffset: Int,
+        caretOffset: inout Int
+    ) -> Bool {
+        guard mode == .rendered && !isComposing else { return false }
+        guard storedBlocks[blockIndex].block.kind != .rawMarkdown else { return false }
+        guard let outcome = InlineInputRuleEngine.apply(
+            to: storedBlocks[blockIndex].block.runs,
+            editStartOffset: editStartOffset,
+            caretOffset: caretOffset
+        ) else {
+            return false
+        }
+        storedBlocks[blockIndex].markDirty(runs: outcome.runs)
+        caretOffset = outcome.caretOffset
+        return outcome.triggeredAtCaret
+    }
 
     private func maxIndentDepth(forListItemAt index: Int) -> Int {
         guard index > 0, case .listItem(_, let previousDepth) = storedBlocks[index - 1].block.kind else {
