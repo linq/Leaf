@@ -403,6 +403,28 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
             let code = stripSingleTrailingLineBreak(from: codeBlock.code)
             return Block(kind: .codeBlock(language: language), runs: [InlineRun(text: code)], isDirty: false)
         }
+        if let table = markup as? Markdown.Table {
+            let headers = Array(table.head.cells).map { cell in
+                TableCell(runs: extractInlineRuns(from: cell.inlineChildren))
+            }
+            let alignments: [TableColumnAlignment] = table.columnAlignments.map { alignment in
+                switch alignment {
+                case .center:
+                    return .center
+                case .right:
+                    return .right
+                case .left, nil:
+                    return .left
+                }
+            }
+            let bodyRows = Array(table.body.rows).map { row in
+                Array(row.cells).map { cell in
+                    TableCell(runs: extractInlineRuns(from: cell.inlineChildren))
+                }
+            }
+            let data = TableData(alignments: alignments, headers: headers, rows: bodyRows)
+            return Block(kind: .table(data), runs: [InlineRun(text: "")], isDirty: false)
+        }
         return Block(kind: .rawMarkdown, runs: [InlineRun(text: rawSlice)], isDirty: false)
     }
 

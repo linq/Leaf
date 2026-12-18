@@ -936,4 +936,338 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertEqual(host.codeBlockViews.count, 0)
         XCTAssertTrue(window.firstResponder === host.flowTextViews[0])
     }
+
+    func testInteractiveGFMTableCreationFlippedOrderNavigationCmdEnterAndIncrementalReuse() throws {
+        let original = "Upper *kept*\n\nplaceholder\n\nLower **kept**\n"
+        let fileURL = tempDirectory.appendingPathComponent("table-nav.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 680)
+        host.layoutSubtreeIfNeeded()
+
+        let initialFlow = host.flowTextViews[0]
+        XCTAssertTrue(window.makeFirstResponder(initialFlow))
+
+        // 1. Type `| 列1 | 列2 |` + Enter -> splits Flow Segment and creates flipped top-down GFM Table
+        let midStart = ("Upper kept\n" as NSString).length
+        let midLen = ("placeholder" as NSString).length
+        initialFlow.setSelectedRange(NSRange(location: midStart, length: midLen))
+        initialFlow.insertText("| 列1 | 列2 |", replacementRange: NSRange(location: NSNotFound, length: 0))
+        initialFlow.insertNewline(nil)
+
+        XCTAssertEqual(host.canvasItems.count, 3)
+        XCTAssertEqual(host.flowTextViews.count, 2)
+        XCTAssertEqual(host.tableBlockViews.count, 1)
+
+        let topFlow = host.flowTextViews[0]
+        let tableView = host.tableBlockViews[0]
+        let bottomFlow = host.flowTextViews[1]
+
+        XCTAssertTrue(topFlow === initialFlow)
+        XCTAssertTrue(tableView.isFlipped)
+        tableView.layoutSubtreeIfNeeded()
+
+        // Visual row order: header row 0 is at the top (smaller minY in flipped coordinates)
+        XCTAssertEqual(tableView.rowViews.count, 2)
+        XCTAssertTrue(tableView.rowViews[0].isHeader)
+        XCTAssertFalse(tableView.rowViews[1].isHeader)
+        XCTAssertLessThan(tableView.rowViews[0].frame.minY, tableView.rowViews[1].frame.minY)
+        XCTAssertEqual(tableView.cellView(at: TableCellCoordinate(row: 0, column: 0))?.string, "列1")
+        XCTAssertEqual(tableView.cellView(at: TableCellCoordinate(row: 0, column: 1))?.string, "列2")
+
+        // Focus landed in first body cell (row 1, col 0) because headers were pre-filled
+        let row1Col0 = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 0)))
+        let row1Col1 = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 1)))
+        let row0View = tableView.rowViews[0]
+        let row1View = tableView.rowViews[1]
+        let headerCell0 = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 0, column: 0)))
+        XCTAssertTrue(window.firstResponder === row1Col0)
+
+        // 2. Tab to last cell, then Tab on last cell -> appends row 2 incrementally reusing existing row & cell views
+        row1Col0.insertTab(nil)
+        XCTAssertTrue(window.firstResponder === row1Col1)
+
+        row1Col1.insertTab(nil)
+        tableView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(tableView.rowViews.count, 3)
+        XCTAssertTrue(tableView.rowViews[0] === row0View)
+        XCTAssertTrue(tableView.rowViews[1] === row1View)
+        XCTAssertTrue(tableView.cellView(at: TableCellCoordinate(row: 0, column: 0)) === headerCell0)
+        XCTAssertTrue(tableView.cellView(at: TableCellCoordinate(row: 1, column: 0)) === row1Col0)
+        XCTAssertLessThan(tableView.rowViews[1].frame.minY, tableView.rowViews[2].frame.minY)
+
+        let row2Col0 = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 2, column: 0)))
+        XCTAssertTrue(window.firstResponder === row2Col0)
+
+        // 3. Shift+Tab steps backward
+        row2Col0.insertBacktab(nil)
+        XCTAssertTrue(window.firstResponder === row1Col1)
+
+        // 4. Up from header row 0 exits to topFlow; Down from last row exits to bottomFlow
+        tableView.focusCell(at: TableCellCoordinate(row: 0, column: 1), utf16Offset: 0)
+        tableView.cellView(at: TableCellCoordinate(row: 0, column: 1))?.moveUp(nil)
+        XCTAssertTrue(window.firstResponder === topFlow)
+
+        // Down from topFlow re-enters table at (0, 0)
+        topFlow.setSelectedRange(NSRange(location: 3, length: 0))
+        topFlow.moveDown(nil)
+        XCTAssertTrue(window.firstResponder === headerCell0)
+
+        // Down from last row exits to bottomFlow
+        tableView.focusCell(at: TableCellCoordinate(row: 2, column: 0), utf16Offset: 0)
+        row2Col0.moveDown(nil)
+        XCTAssertTrue(window.firstResponder === bottomFlow)
+
+        // Up from bottomFlow re-enters table at bottom row
+        bottomFlow.setSelectedRange(NSRange(location: 2, length: 0))
+        bottomFlow.moveUp(nil)
+        XCTAssertTrue(window.firstResponder === row2Col0)
+
+        // 5. Cmd+Enter reliably intercepted via performKeyEquivalent -> focuses existing lower paragraph without adding redundant block
+        let cmdEnter = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        ))
+        XCTAssertTrue(tableView.performKeyEquivalent(with: cmdEnter))
+        XCTAssertTrue(window.firstResponder === bottomFlow)
+        XCTAssertEqual(document.session.blocks.count, 3)
+
+        // 6. Cmd+Option+T via performKeyEquivalent on bottomFlow creates a second table at document end; Cmd+Enter creates a new paragraph below it
+        let cmdOptionT = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .option],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "t",
+            charactersIgnoringModifiers: "t",
+            isARepeat: false,
+            keyCode: 17
+        ))
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdOptionT))
+        XCTAssertEqual(host.tableBlockViews.count, 2)
+        let secondTable = host.tableBlockViews[1]
+        XCTAssertTrue(window.firstResponder === secondTable.cellView(at: TableCellCoordinate(row: 0, column: 0)))
+
+        XCTAssertTrue(secondTable.performKeyEquivalent(with: cmdEnter))
+        XCTAssertEqual(document.session.blocks.count, 5)
+        XCTAssertEqual(document.session.blocks[4].kind, .paragraph)
+        XCTAssertEqual(document.session.blocks[4].plainText, "")
+        XCTAssertTrue(window.firstResponder === host.flowTextViews.last)
+
+        // 7. Keypad Cmd+Enter (with .numericPad modifier flag) is also intercepted cleanly
+        secondTable.focusCell(at: TableCellCoordinate(row: 0, column: 0), utf16Offset: 0)
+        let keypadCmdEnter = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .numericPad],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\u{03}",
+            charactersIgnoringModifiers: "\u{03}",
+            isARepeat: false,
+            keyCode: 76
+        ))
+        XCTAssertTrue(secondTable.performKeyEquivalent(with: keypadCmdEnter))
+        XCTAssertTrue(window.firstResponder === host.flowTextViews.last)
+    }
+
+    func testTableCellInlineRunsIMELinkPopoverToolbarReuseAndDeleteMerge() throws {
+        let original = """
+        #   Kept Title  ###
+
+        | Col A | Col B |
+        | --- | --- |
+        |  |  |
+
+        *Kept* outro.
+        """ + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("table-rich.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 680)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(host.canvasItems.count, 3)
+        let initialTopFlow = host.flowTextViews[0]
+        let tableView = host.tableBlockViews[0]
+
+        // 1. Floating top micro-bar is hidden until hover or focus
+        XCTAssertFalse(tableView.isToolbarVisible)
+        XCTAssertTrue(tableView.toolbarView.isHidden)
+        tableView.setHovered(true)
+        XCTAssertTrue(tableView.isToolbarVisible)
+        XCTAssertFalse(tableView.toolbarView.isHidden)
+        tableView.setHovered(false)
+        XCTAssertFalse(tableView.isToolbarVisible)
+
+        // Focus cell (1, 0) -> micro-bar becomes visible
+        let cellA = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 0)))
+        let cellB = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 1)))
+        tableView.focusCell(at: TableCellCoordinate(row: 1, column: 0), utf16Offset: 0)
+        XCTAssertTrue(tableView.isToolbarVisible)
+        XCTAssertTrue(window.firstResponder === cellA)
+
+        // 2. Type inline styles inside cell A (bold, italic, inline code, link) with hidden markers
+        let noRange = NSRange(location: NSNotFound, length: 0)
+        for ch in "**粗体** *斜体* `code` [Leaf](https://leaf.app) end" {
+            cellA.insertText(String(ch), replacementRange: noRange)
+        }
+        XCTAssertEqual(cellA.string, "粗体 斜体 code Leaf end")
+        let attrA = cellA.attributedString()
+        let boldFont = attrA.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertTrue(boldFont?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+        let codeOffset = ("粗体 斜体 " as NSString).length
+        let codeFont = attrA.attribute(.font, at: codeOffset, effectiveRange: nil) as? NSFont
+        XCTAssertTrue(codeFont?.isFixedPitch == true)
+        let linkOffset = ("粗体 斜体 code " as NSString).length
+        XCTAssertEqual(attrA.attribute(.foregroundColor, at: linkOffset, effectiveRange: nil) as? NSColor, .linkColor)
+
+        // Exercise offscreen drawing of TableBlockView including TableCellLayoutManager inline code pills
+        if let rep = tableView.bitmapImageRepForCachingDisplay(in: tableView.bounds) {
+            tableView.cacheDisplay(in: tableView.bounds, to: rep)
+        }
+
+        // 3. Real AppKit NSTextInputClient IME flow inside cell B suppresses rules until commit
+        tableView.focusCell(at: TableCellCoordinate(row: 1, column: 1), utf16Offset: 0)
+        cellB.setMarkedText("**zhongwen**", selectedRange: NSRange(location: 12, length: 0), replacementRange: noRange)
+        XCTAssertTrue(cellB.hasMarkedText())
+        XCTAssertTrue(document.session.isComposing)
+        if case .table(let t) = document.session.blocks[1].kind {
+            XCTAssertEqual(t.cell(at: TableCellCoordinate(row: 1, column: 1))?.plainText, "")
+        }
+        cellB.insertText("**中文**", replacementRange: cellB.markedRange())
+        cellB.unmarkText()
+        XCTAssertFalse(cellB.hasMarkedText())
+        XCTAssertFalse(document.session.isComposing)
+        XCTAssertEqual(cellB.string, "中文")
+        if case .table(let t) = document.session.blocks[1].kind {
+            XCTAssertEqual(t.cell(at: TableCellCoordinate(row: 1, column: 1))?.runs, [InlineRun(text: "中文", style: .bold)])
+        }
+
+        // 4. Cmd+K inside table cell opens SwiftUI LinkPopoverView and updates link in place
+        tableView.focusCell(at: TableCellCoordinate(row: 1, column: 0), utf16Offset: linkOffset + 1)
+        cellA.editLink(nil)
+        let linkModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertTrue(linkModel.isEditingExistingLink)
+        XCTAssertEqual(linkModel.text, "Leaf")
+        XCTAssertEqual(linkModel.destination, "https://leaf.app")
+        linkModel.text = "Leaf Docs"
+        linkModel.destination = "https://docs.leaf.app"
+        linkModel.save()
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertEqual(cellA.string, "粗体 斜体 code Leaf Docs end")
+        // Typing immediately after saving a link in a table cell stays plain (does not bleed link destination)
+        cellA.insertText("!", replacementRange: noRange)
+        XCTAssertEqual(cellA.string, "粗体 斜体 code Leaf Docs! end")
+        if case .table(let t) = document.session.blocks[1].kind {
+            let bangRun = t.cell(at: TableCellCoordinate(row: 1, column: 0))?.runs.first { $0.text.contains("!") }
+            XCTAssertNil(bangRun?.linkDestination)
+        }
+        cellA.deleteBackward(nil)
+
+        // Edge Up on a top-of-document table keeps the micro-bar visible because focus never left
+        let edgeURL = tempDirectory.appendingPathComponent("top-table.md")
+        try "| A | B |\n| --- | --- |\n| 1 | 2 |\n".write(to: edgeURL, atomically: true, encoding: .utf8)
+        let edgeDoc = try LeafDocument(contentsOf: edgeURL, ofType: "net.daringfireball.markdown")
+        edgeDoc.makeWindowControllers()
+        if let edgeWC = edgeDoc.windowControllers.first as? LeafWindowController,
+           let edgeTable = edgeWC.canvasHost.tableBlockViews.first,
+           let topCell = edgeTable.cellView(at: TableCellCoordinate(row: 0, column: 0)) {
+            edgeTable.focusCell(at: TableCellCoordinate(row: 0, column: 0), utf16Offset: 0)
+            topCell.moveUp(nil)
+            XCTAssertTrue(edgeTable.isToolbarVisible)
+        }
+
+        // 5. Micro-bar alignment, add/delete column, add/delete row reuse existing views incrementally
+        let row0View = tableView.rowViews[0]
+        let row1View = tableView.rowViews[1]
+        let header0 = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 0, column: 0)))
+
+        tableView.setActiveColumnAlignment(.center)
+        XCTAssertTrue(tableView.rowViews[0] === row0View)
+        XCTAssertTrue(tableView.rowViews[1] === row1View)
+        XCTAssertTrue(tableView.cellView(at: TableCellCoordinate(row: 0, column: 0)) === header0)
+        XCTAssertEqual(cellA.columnAlignment, .center)
+        XCTAssertEqual(cellA.alignment, .center)
+        XCTAssertEqual(tableView.alignmentControl.selectedSegment, 1)
+
+        tableView.addColumnAction()
+        XCTAssertEqual(tableView.tableData.columnCount, 3)
+        XCTAssertTrue(tableView.rowViews[0] === row0View)
+        XCTAssertTrue(tableView.cellView(at: TableCellCoordinate(row: 0, column: 0)) === header0)
+        XCTAssertTrue(tableView.cellView(at: TableCellCoordinate(row: 1, column: 0)) === cellA)
+        XCTAssertTrue(tableView.cellView(at: TableCellCoordinate(row: 1, column: 2)) === cellB)
+
+        tableView.deleteColumnAction()
+        XCTAssertEqual(tableView.tableData.columnCount, 2)
+        XCTAssertTrue(tableView.cellView(at: TableCellCoordinate(row: 1, column: 0)) === cellA)
+        XCTAssertTrue(tableView.cellView(at: TableCellCoordinate(row: 1, column: 1)) === cellB)
+
+        tableView.addRowAction()
+        XCTAssertEqual(tableView.rowViews.count, 3)
+        XCTAssertTrue(tableView.rowViews[0] === row0View)
+        XCTAssertTrue(tableView.rowViews[1] === row1View)
+
+        tableView.deleteRowAction()
+        XCTAssertEqual(tableView.rowViews.count, 2)
+        XCTAssertTrue(tableView.rowViews[0] === row0View)
+        XCTAssertTrue(tableView.rowViews[1] === row1View)
+
+        // 6. Save to disk: only the dirty table is rewritten as canonical GFM; untouched siblings remain byte-for-byte intact
+        try document.write(
+            to: fileURL,
+            ofType: "net.daringfireball.markdown",
+            for: .saveOperation,
+            originalContentsURL: fileURL
+        )
+        let savedOnDisk = try String(contentsOf: fileURL, encoding: .utf8)
+        XCTAssertEqual(savedOnDisk, """
+        #   Kept Title  ###
+
+        | Col A | Col B |
+        | :---: | --- |
+        | **粗体** *斜体* `code` [Leaf Docs](https://docs.leaf.app) end | **中文** |
+
+        *Kept* outro.
+        """ + "\n")
+
+        // 7. Delete table via micro-bar merges adjacent Flow Segments back into one FlowTextView
+        tableView.deleteTableAction()
+        XCTAssertEqual(host.canvasItems.count, 1)
+        XCTAssertEqual(host.tableBlockViews.count, 0)
+        XCTAssertEqual(host.flowTextViews.count, 1)
+        XCTAssertTrue(host.flowTextViews[0] === initialTopFlow)
+        XCTAssertEqual(host.flowTextViews[0].string, "Kept Title\nKept outro.")
+    }
 }

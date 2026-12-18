@@ -20,7 +20,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
         let popover: NSPopover
         let model: LinkPopoverModel
         let anchorRect: NSRect
-        weak var anchorTextView: FlowTextView?
+        weak var anchorView: NSView?
     }
 
     private let scrollView = NSScrollView()
@@ -34,6 +34,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     var flowTextViews: [FlowTextView] { mountedViewsInOrder(as: FlowTextView.self) }
     var codeBlockViews: [CodeBlockView] { mountedViewsInOrder(as: CodeBlockView.self) }
     var thematicBreakViews: [ThematicBreakView] { mountedViewsInOrder(as: ThematicBreakView.self) }
+    var tableBlockViews: [TableBlockView] { mountedViewsInOrder(as: TableBlockView.self) }
 
     private func mountedViewsInOrder<T: NSView>(as type: T.Type) -> [T] {
         canvasItems.compactMap { mountedViews[$0.id] as? T }
@@ -88,6 +89,29 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     override func layout() {
         super.layout()
         layoutCanvasItems(animated: false, newlyInserted: [])
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.isCommandOptionT,
+           let first = window?.firstResponder as? NSView,
+           first.isDescendant(of: self) {
+            if let textView = first as? NSTextView, textView.hasMarkedText() {
+                return super.performKeyEquivalent(with: event)
+            }
+            insertTable(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc func insertTable(_ sender: Any?) {
+        guard session.mode == .rendered, !session.isComposing else { return }
+        let tableID = session.insertTable()
+        reloadFromSession(
+            caretPosition: DocumentPosition(blockID: tableID, utf16Offset: 0),
+            animated: true
+        )
+        onUserEdit?()
     }
 
     func reloadFromSession(caretPosition: DocumentPosition? = nil, animated: Bool = false) {
@@ -287,6 +311,127 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
             }
             return codeView
 
+        case .table:
+            let tableView = TableBlockView(block: block)
+            tableView.reduceMotionProvider = { [weak self] in
+                self?.shouldReduceMotion() ?? false
+            }
+            tableView.onReplaceCellText = { [weak self] blockID, coord, range, replacement in
+                guard let self else { return (TableCell(), range.lowerBound) }
+                let caret = self.session.replaceTextInTableCell(
+                    blockID: blockID,
+                    coordinate: coord,
+                    utf16Range: range,
+                    with: replacement
+                )
+                let updatedCell = self.tableData(for: blockID)?.cell(at: coord) ?? TableCell()
+                self.onUserEdit?()
+                return (updatedCell, caret)
+            }
+            tableView.onDeleteCellBackward = { [weak self] blockID, coord, offset in
+                guard let self else { return (TableCell(), offset) }
+                let caret = self.session.deleteBackwardInTableCell(
+                    blockID: blockID,
+                    coordinate: coord,
+                    utf16Offset: offset
+                )
+                let updatedCell = self.tableData(for: blockID)?.cell(at: coord) ?? TableCell()
+                self.onUserEdit?()
+                return (updatedCell, caret)
+            }
+            tableView.onComposingChanged = { [weak self] composing in
+                self?.session.setComposing(composing)
+            }
+            tableView.onCellSelectionChanged = { [weak self] blockID, coord, range in
+                self?.session.setTableCellSelection(
+                    TableCellSelection(
+                        blockID: blockID,
+                        coordinate: coord,
+                        utf16Range: range.location..<(range.location + range.length)
+                    )
+                )
+            }
+            tableView.onTypingStyleQuery = { [weak self] blockID, coord, offset, isReplacing in
+                self?.session.currentTableCellTypingStyle(
+                    blockID: blockID,
+                    coordinate: coord,
+                    utf16Offset: offset,
+                    isReplacingRange: isReplacing
+                ) ?? .plain
+            }
+            tableView.onTab = { [weak self] blockID, coord in
+                guard let self else { return (.exitedBelow(nil), nil) }
+                let result = self.session.moveToNextTableCell(in: blockID, from: coord)
+                if case .movedToCell(_, let didAppendRow) = result, didAppendRow {
+                    self.onUserEdit?()
+                    return (result, self.tableData(for: blockID))
+                }
+                return (result, nil)
+            }
+            tableView.onBacktab = { [weak self] blockID, coord in
+                guard let self else { return .exitedAbove(nil) }
+                return self.session.moveToPreviousTableCell(in: blockID, from: coord)
+            }
+            tableView.onMoveVertical = { [weak self] blockID, coord, delta in
+                guard let self else { return delta < 0 ? .exitedAbove(nil) : .exitedBelow(nil) }
+                return self.session.moveTableCellVertically(in: blockID, from: coord, deltaRow: delta)
+            }
+            tableView.onExitBelow = { [weak self] blockID in
+                self?.exitTableBelow(blockID)
+            }
+            tableView.onNavigateOut = { [weak self] blockID, direction in
+                self?.navigate(fromItemID: blockID.rawValue, direction: direction) ?? false
+            }
+            tableView.onInsertRowAfter = { [weak self] blockID, row in
+                self?.performTableMutation(blockID: blockID) { $0.insertTableRow(in: blockID, afterRow: row) }
+            }
+            tableView.onDeleteRowAt = { [weak self] blockID, row in
+                self?.performTableMutation(blockID: blockID) { $0.deleteTableRow(in: blockID, atRow: row) }
+            }
+            tableView.onInsertColumnAfter = { [weak self] blockID, col in
+                self?.performTableMutation(blockID: blockID) { $0.insertTableColumn(in: blockID, afterColumn: col) }
+            }
+            tableView.onDeleteColumnAt = { [weak self] blockID, col in
+                self?.performTableMutation(blockID: blockID) { $0.deleteTableColumn(in: blockID, atColumn: col) }
+            }
+            tableView.onSetColumnAlignment = { [weak self] blockID, col, alignment in
+                guard let self,
+                      self.session.setTableColumnAlignment(alignment, in: blockID, column: col),
+                      let data = self.tableData(for: blockID) else {
+                    return nil
+                }
+                self.onUserEdit?()
+                return data
+            }
+            tableView.onDeleteBlock = { [weak self] blockID in
+                self?.deleteHeavyBlock(blockID)
+            }
+            tableView.onResolveCellLink = { [weak self] blockID, coord, offset in
+                self?.session.tableCellLink(
+                    blockID: blockID,
+                    coordinate: coord,
+                    utf16Offset: offset,
+                    includeTrailingEdge: false
+                )
+            }
+            tableView.onOpenCellLinkPopover = { [weak self] cellView, blockID, coord, link, anchorRect in
+                self?.presentLinkPopoverForTableCell(
+                    cellView: cellView,
+                    blockID: blockID,
+                    coordinate: coord,
+                    existingLink: link,
+                    targetRange: link.utf16Range,
+                    anchorRect: anchorRect
+                )
+            }
+            tableView.onRequestCellLinkPopover = { [weak self] cellView, blockID, coord in
+                self?.presentLinkPopoverForTableCellSelection(cellView: cellView, blockID: blockID, coordinate: coord)
+            }
+            tableView.onHeightChanged = { [weak self] animated in
+                self?.layoutCanvasItems(animated: animated, newlyInserted: [])
+            }
+            return tableView
+
         case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
             return nil
         }
@@ -306,10 +451,42 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
         onUserEdit?()
     }
 
+    private func tableData(for blockID: BlockID) -> TableData? {
+        guard let block = session.blocks.first(where: { $0.id == blockID }),
+              case .table(let data) = block.kind else {
+            return nil
+        }
+        return data
+    }
+
+    private func performTableMutation(
+        blockID: BlockID,
+        _ mutation: (EditorSession) -> TableCellCoordinate?
+    ) -> (TableData, TableCellCoordinate)? {
+        guard let coord = mutation(session),
+              let data = tableData(for: blockID) else {
+            return nil
+        }
+        onUserEdit?()
+        return (data, coord)
+    }
+
     private func exitHeavyBlockBelow(_ blockID: BlockID) {
         let caret = session.exitHeavyBlockBelow(at: blockID)
         reloadFromSession(caretPosition: caret, animated: true)
         onUserEdit?()
+    }
+
+    private func exitTableBelow(_ blockID: BlockID) {
+        let oldCount = session.blocks.count
+        let caret = session.exitTableBelow(at: blockID)
+        let insertedParagraph = session.blocks.count != oldCount
+        if insertedParagraph {
+            reloadFromSession(caretPosition: caret, animated: true)
+            onUserEdit?()
+        } else {
+            focusPositionIfNeeded(caret, forceResponderTransfer: true)
+        }
     }
 
     @discardableResult
@@ -347,7 +524,19 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
                 }
             }
         case .heavyBlock(let block):
-            if let heavyView = view as? HeavyBlockViewProtocol {
+            if let tableView = view as? TableBlockView {
+                if fromAbove {
+                    tableView.focusFromAbove()
+                } else {
+                    tableView.focusFromBelow()
+                }
+                let coord = tableView.activeCell
+                let len = (tableView.cellView(at: coord)?.string as NSString?)?.length ?? 0
+                let offset = fromAbove ? 0 : len
+                session.setTableCellSelection(
+                    TableCellSelection(blockID: block.id, coordinate: coord, utf16Range: offset..<offset)
+                )
+            } else if let heavyView = view as? HeavyBlockViewProtocol {
                 if fromAbove {
                     heavyView.focusFromAbove()
                     session.setSelection(.collapsed(at: DocumentPosition(blockID: block.id, utf16Offset: 0)))
@@ -373,7 +562,21 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
                 }
             case .heavyBlock(let block):
                 if block.id == position.blockID {
-                    if let codeView = mountedViews[item.id] as? CodeBlockView {
+                    if let tableView = mountedViews[item.id] as? TableBlockView {
+                        let targetCoord: TableCellCoordinate
+                        let targetOffset: Int
+                        if let cellSel = session.activeTableCellSelection, cellSel.blockID == block.id {
+                            targetCoord = cellSel.coordinate
+                            targetOffset = cellSel.utf16Range.lowerBound
+                        } else {
+                            targetCoord = TableCellCoordinate(row: 0, column: 0)
+                            targetOffset = 0
+                        }
+                        let responderInTable = (window?.firstResponder as? NSView)?.isDescendant(of: tableView) ?? false
+                        if forceResponderTransfer || !responderInTable {
+                            tableView.focusCell(at: targetCoord, utf16Offset: targetOffset)
+                        }
+                    } else if let codeView = mountedViews[item.id] as? CodeBlockView {
                         if forceResponderTransfer || window?.firstResponder !== codeView.codeTextView {
                             codeView.focus(at: position.utf16Offset)
                         }
@@ -512,6 +715,18 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     @discardableResult
     func presentLinkPopoverForCurrentSelection() -> Bool {
         guard session.mode == .rendered else { return false }
+
+        if let cellSel = session.activeTableCellSelection,
+           let tableView = mountedViews[cellSel.blockID.rawValue] as? TableBlockView,
+           let cellView = tableView.cellView(at: cellSel.coordinate) {
+            presentLinkPopoverForTableCellSelection(
+                cellView: cellView,
+                blockID: cellSel.blockID,
+                coordinate: cellSel.coordinate
+            )
+            return true
+        }
+
         guard let selection = session.selection ?? session.blocks.first.map({
             DocumentSelection.collapsed(at: DocumentPosition(blockID: $0.id, utf16Offset: 0))
         }) else {
@@ -562,10 +777,108 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     private func clearLinkPopoverState(restoreFocus: Bool) -> NSPopover? {
         guard let current = linkPopoverSession else { return nil }
         linkPopoverSession = nil
-        if restoreFocus, let restoreView = current.anchorTextView, let window = restoreView.window {
+        if restoreFocus, let restoreView = current.anchorView, let window = restoreView.window {
             window.makeFirstResponder(restoreView)
         }
         return current.popover
+    }
+
+    private func presentLinkPopoverForTableCellSelection(
+        cellView: TableCellTextView,
+        blockID: BlockID,
+        coordinate: TableCellCoordinate
+    ) {
+        let sel = cellView.selectedRange()
+        let utf16Range = sel.location..<(sel.location + sel.length)
+        let cellSelection = TableCellSelection(blockID: blockID, coordinate: coordinate, utf16Range: utf16Range)
+        if let existing = session.tableCellLink(in: cellSelection) {
+            let rect = cellView.boundingRect(forUTF16Range: existing.utf16Range)
+            presentLinkPopoverForTableCell(
+                cellView: cellView,
+                blockID: blockID,
+                coordinate: coordinate,
+                existingLink: existing,
+                targetRange: existing.utf16Range,
+                anchorRect: rect
+            )
+        } else {
+            let rect = cellView.boundingRect(forUTF16Range: utf16Range)
+            presentLinkPopoverForTableCell(
+                cellView: cellView,
+                blockID: blockID,
+                coordinate: coordinate,
+                existingLink: nil,
+                targetRange: utf16Range,
+                anchorRect: rect
+            )
+        }
+    }
+
+    private func presentLinkPopoverForTableCell(
+        cellView: TableCellTextView,
+        blockID: BlockID,
+        coordinate: TableCellCoordinate,
+        existingLink: InlineLink?,
+        targetRange: Range<Int>,
+        anchorRect: NSRect
+    ) {
+        let selectedText = existingLink?.text ?? session.tableCellPlainText(
+            in: TableCellSelection(blockID: blockID, coordinate: coordinate, utf16Range: targetRange)
+        )
+        let model = LinkPopoverModel(
+            targetSelection: DocumentSelection(
+                anchor: DocumentPosition(blockID: blockID, utf16Offset: targetRange.lowerBound),
+                focus: DocumentPosition(blockID: blockID, utf16Offset: targetRange.upperBound)
+            ),
+            isEditingExistingLink: existingLink != nil,
+            text: selectedText,
+            destination: existingLink?.destination ?? "",
+            documentURL: session.documentURL
+        )
+
+        dismissLinkPopover()
+
+        model.onSave = { [weak self] text, destination in
+            guard let self else { return }
+            let caret = self.session.setTableCellLink(
+                blockID: blockID,
+                coordinate: coordinate,
+                utf16Range: targetRange,
+                text: text,
+                destination: destination
+            )
+            self.finishTableCellLinkEdit(blockID: blockID, coordinate: coordinate, caretOffset: caret)
+        }
+        model.onRemove = { [weak self] in
+            guard let self else { return }
+            let caret = self.session.removeTableCellLink(
+                blockID: blockID,
+                coordinate: coordinate,
+                utf16Range: targetRange
+            )
+            self.finishTableCellLinkEdit(blockID: blockID, coordinate: coordinate, caretOffset: caret)
+        }
+        model.onOpen = { [weak self] url in
+            guard let self else { return }
+            _ = self.urlOpener(url)
+            self.dismissLinkPopover()
+        }
+        model.onCancel = { [weak self] in
+            self?.dismissLinkPopover()
+        }
+
+        showLinkPopover(model: model, anchorRect: anchorRect, anchorView: cellView)
+    }
+
+    private func finishTableCellLinkEdit(blockID: BlockID, coordinate: TableCellCoordinate, caretOffset: Int) {
+        // Refresh the cell BEFORE dismissing the popover so restoring first responder
+        // reflects the updated caret offset and preserves pending plain typing style.
+        if let tableView = mountedViews[blockID.rawValue] as? TableBlockView,
+           let updatedCell = tableData(for: blockID)?.cell(at: coordinate) {
+            tableView.refreshCell(at: coordinate, with: updatedCell, caretOffset: caretOffset)
+        }
+        dismissLinkPopover()
+        onUserEdit?()
     }
 
     private func flowTextView(containing blockID: BlockID) -> FlowTextView? {
@@ -615,6 +928,10 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
             self?.dismissLinkPopover()
         }
 
+        showLinkPopover(model: model, anchorRect: anchorRect, anchorView: flowView)
+    }
+
+    private func showLinkPopover(model: LinkPopoverModel, anchorRect: NSRect, anchorView: NSView) {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = !shouldReduceMotion()
@@ -625,11 +942,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
             popover: popover,
             model: model,
             anchorRect: anchorRect,
-            anchorTextView: flowView
+            anchorView: anchorView
         )
 
-        if flowView.window != nil {
-            popover.show(relativeTo: anchorRect, of: flowView, preferredEdge: .maxY)
+        if anchorView.window != nil {
+            popover.show(relativeTo: anchorRect, of: anchorView, preferredEdge: .maxY)
         }
     }
 

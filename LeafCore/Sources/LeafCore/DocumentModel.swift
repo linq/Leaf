@@ -77,6 +77,126 @@ public enum ListItemKind: Equatable, Hashable, Sendable {
     case task(checked: Bool)
 }
 
+public enum TableColumnAlignment: String, Equatable, Hashable, Sendable, Codable {
+    case left
+    case center
+    case right
+}
+
+public struct TableCellCoordinate: Equatable, Hashable, Sendable {
+    /// Row 0 is the header row; rows 1... are body rows.
+    public var row: Int
+    public var column: Int
+
+    public init(row: Int, column: Int) {
+        self.row = row
+        self.column = column
+    }
+}
+
+public struct TableCell: Equatable, Sendable {
+    public var runs: [InlineRun]
+
+    public init(runs: [InlineRun] = [InlineRun(text: "")]) {
+        self.runs = runs.isEmpty ? [InlineRun(text: "")] : runs
+    }
+
+    public init(text: String) {
+        self.runs = [InlineRun(text: text)]
+    }
+
+    public var plainText: String {
+        runs.map(\.text).joined()
+    }
+}
+
+public struct TableData: Equatable, Sendable {
+    public var alignments: [TableColumnAlignment]
+    public var headers: [TableCell]
+    public var rows: [[TableCell]]
+
+    public init(
+        alignments: [TableColumnAlignment],
+        headers: [TableCell],
+        rows: [[TableCell]]
+    ) {
+        let colCount = max(1, headers.count)
+        var normalizedHeaders = Array(headers.prefix(colCount))
+        while normalizedHeaders.count < colCount {
+            normalizedHeaders.append(TableCell())
+        }
+
+        var normalizedAlignments = Array(alignments.prefix(colCount))
+        while normalizedAlignments.count < colCount {
+            normalizedAlignments.append(.left)
+        }
+
+        let normalizedRows: [[TableCell]] = rows.map { row in
+            var copy = Array(row.prefix(colCount))
+            while copy.count < colCount {
+                copy.append(TableCell())
+            }
+            return copy
+        }
+
+        self.alignments = normalizedAlignments
+        self.headers = normalizedHeaders
+        self.rows = normalizedRows
+    }
+
+    public var columnCount: Int {
+        headers.count
+    }
+
+    /// Total row count including the header row at index 0.
+    public var rowCount: Int {
+        1 + rows.count
+    }
+
+    public func cell(at coordinate: TableCellCoordinate) -> TableCell? {
+        guard coordinate.column >= 0 && coordinate.column < columnCount else { return nil }
+        if coordinate.row == 0 {
+            return headers[coordinate.column]
+        }
+        let bodyIndex = coordinate.row - 1
+        guard bodyIndex >= 0 && bodyIndex < rows.count else { return nil }
+        return rows[bodyIndex][coordinate.column]
+    }
+
+    public mutating func setCell(_ cell: TableCell, at coordinate: TableCellCoordinate) {
+        guard coordinate.column >= 0 && coordinate.column < columnCount else { return }
+        if coordinate.row == 0 {
+            headers[coordinate.column] = cell
+            return
+        }
+        let bodyIndex = coordinate.row - 1
+        guard bodyIndex >= 0 && bodyIndex < rows.count else { return }
+        rows[bodyIndex][coordinate.column] = cell
+    }
+}
+
+public struct TableCellSelection: Equatable, Hashable, Sendable {
+    public var blockID: BlockID
+    public var coordinate: TableCellCoordinate
+    public var utf16Range: Range<Int>
+
+    public init(blockID: BlockID, coordinate: TableCellCoordinate, utf16Range: Range<Int>) {
+        self.blockID = blockID
+        self.coordinate = coordinate
+        self.utf16Range = utf16Range
+    }
+
+    public var isCollapsed: Bool {
+        utf16Range.lowerBound == utf16Range.upperBound
+    }
+}
+
+public enum TableNavigationResult: Equatable, Sendable {
+    case movedToCell(TableCellCoordinate, didAppendRow: Bool)
+    case exitedAbove(DocumentPosition?)
+    case exitedBelow(DocumentPosition?)
+}
+
 public enum BlockKind: Equatable, Sendable {
     case paragraph
     case heading(level: Int)
@@ -84,13 +204,14 @@ public enum BlockKind: Equatable, Sendable {
     case listItem(kind: ListItemKind, depth: Int)
     case thematicBreak
     case codeBlock(language: String)
+    case table(TableData)
     /// Top-level Markdown block not yet natively editable as a structured Block in this slice,
     /// preserved verbatim unless explicitly modified.
     case rawMarkdown
 
     public var isHeavyBlock: Bool {
         switch self {
-        case .thematicBreak, .codeBlock:
+        case .thematicBreak, .codeBlock, .table:
             return true
         case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
             return false

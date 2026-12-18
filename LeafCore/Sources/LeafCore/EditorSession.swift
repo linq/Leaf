@@ -14,22 +14,31 @@ public final class EditorSession {
     public let assetStore: any AssetStore
     public private(set) var documentURL: URL?
     public private(set) var mode: EditorMode = .rendered
-    public private(set) var selection: DocumentSelection?
+    public internal(set) var selection: DocumentSelection?
+    public internal(set) var activeTableCellSelection: TableCellSelection?
     public private(set) var isComposing: Bool = false
 
     private let parser: any MarkdownParsing
     private let serializer = DirtyBlockSerializer()
-    private var storedBlocks: [StoredBlock] = []
+    internal var storedBlocks: [StoredBlock] = []
     private var trailingTrivia: String = ""
     private var lineEnding: String = "\n"
-    private struct PendingTypingStyle {
+    internal struct PendingTypingStyle {
         let style: TypingStyle
         let position: DocumentPosition
     }
 
-    private var hasStructuralChanges: Bool = false
+    internal struct PendingTableCellTypingStyle {
+        let style: TypingStyle
+        let blockID: BlockID
+        let coordinate: TableCellCoordinate
+        let utf16Offset: Int
+    }
+
+    internal var hasStructuralChanges: Bool = false
     private var flowSegmentTracker: [(id: UUID, blockIDs: [BlockID])] = []
-    private var pendingTypingStyle: PendingTypingStyle?
+    internal var pendingTypingStyle: PendingTypingStyle?
+    internal var pendingTableCellTypingStyle: PendingTableCellTypingStyle?
 
     public init(
         assetStore: any AssetStore = InMemoryAssetStore(),
@@ -108,7 +117,9 @@ public final class EditorSession {
         self.lineEnding = parsed.lineEnding
         self.hasStructuralChanges = false
         self.isComposing = false
+        self.activeTableCellSelection = nil
         pendingTypingStyle = nil
+        pendingTableCellTypingStyle = nil
         syncFlowSegmentIDs(reset: true)
         if let firstBlock = storedBlocks.first?.block {
             self.selection = .collapsed(at: DocumentPosition(blockID: firstBlock.id, utf16Offset: 0))
@@ -153,10 +164,40 @@ public final class EditorSession {
 
     public func setSelection(_ selection: DocumentSelection?) {
         self.selection = selection
+        if let selection,
+           let currentCell = activeTableCellSelection,
+           selection.focus.blockID == currentCell.blockID {
+            // Keep active table cell selection when selection remains on the same table block.
+        } else {
+            activeTableCellSelection = nil
+        }
         if let selection, selection.isCollapsed, selection.focus == pendingTypingStyle?.position {
             return
         }
         pendingTypingStyle = nil
+    }
+
+    public func setTableCellSelection(_ cellSelection: TableCellSelection?) {
+        guard let cellSelection,
+              let index = blockIndex(for: cellSelection.blockID),
+              case .table(let table) = storedBlocks[index].block.kind,
+              let cell = table.cell(at: cellSelection.coordinate) else {
+            activeTableCellSelection = nil
+            return
+        }
+        let maxLen = cell.runs.utf16Length
+        let lower = max(0, min(cellSelection.utf16Range.lowerBound, maxLen))
+        let upper = max(lower, min(cellSelection.utf16Range.upperBound, maxLen))
+        activeTableCellSelection = TableCellSelection(
+            blockID: cellSelection.blockID,
+            coordinate: cellSelection.coordinate,
+            utf16Range: lower..<upper
+        )
+        if let pending = pendingTableCellTypingStyle,
+           !(lower == upper && pending.blockID == cellSelection.blockID && pending.coordinate == cellSelection.coordinate && pending.utf16Offset == lower) {
+            pendingTableCellTypingStyle = nil
+        }
+        selection = .collapsed(at: DocumentPosition(blockID: cellSelection.blockID, utf16Offset: 0))
     }
 
     public func setComposing(_ composing: Bool) {
@@ -173,7 +214,7 @@ public final class EditorSession {
 
         if range.startIndex == range.endIndex {
             switch storedBlocks[range.startIndex].block.kind {
-            case .thematicBreak:
+            case .thematicBreak, .table:
                 pendingTypingStyle = nil
                 let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: 0)
                 self.selection = .collapsed(at: caret)
@@ -362,6 +403,9 @@ public final class EditorSession {
         if case .thematicBreak = currentKind {
             return exitHeavyBlockBelow(at: position.blockID)
         }
+        if case .table = currentKind {
+            return exitHeavyBlockBelow(at: position.blockID)
+        }
         if case .codeBlock = currentKind {
             return replaceText(
                 in: .collapsed(at: DocumentPosition(blockID: position.blockID, utf16Offset: clampedOffset)),
@@ -369,18 +413,30 @@ public final class EditorSession {
             )
         }
 
-        // Enter-triggered Heavy Block Input Rules (`---` -> thematic break, ```lang -> code block).
+        // Enter-triggered Heavy Block Input Rules (`---`, ```lang, `| Col 1 | Col 2 |`).
         if mode == .rendered && !isComposing && clampedOffset == blockLen,
            let heavyKind = BlockInputRuleMatcher.matchOnEnter(
-               text: currentStored.block.plainText,
+               runs: currentStored.block.runs,
                currentKind: currentKind
            ) {
             storedBlocks[index].markDirty(kind: heavyKind, runs: [InlineRun(text: "")])
             resetBoundarySeparatorsIfNeeded(at: index, oldKind: currentKind, newKind: heavyKind)
             hasStructuralChanges = true
             syncFlowSegmentIDs()
-            let caret = DocumentPosition(blockID: storedBlocks[index].block.id, utf16Offset: 0)
+            let blockID = storedBlocks[index].block.id
+            let caret = DocumentPosition(blockID: blockID, utf16Offset: 0)
             self.selection = .collapsed(at: caret)
+            if case .table(let tableData) = heavyKind {
+                let headersFilled = tableData.headers.contains { !$0.plainText.isEmpty }
+                let targetRow = (headersFilled && !tableData.rows.isEmpty) ? 1 : 0
+                self.activeTableCellSelection = TableCellSelection(
+                    blockID: blockID,
+                    coordinate: TableCellCoordinate(row: targetRow, column: 0),
+                    utf16Range: 0..<0
+                )
+            } else {
+                self.activeTableCellSelection = nil
+            }
             return caret
         }
 
@@ -397,7 +453,7 @@ public final class EditorSession {
                 let caret = DocumentPosition(blockID: storedBlocks[index].block.id, utf16Offset: 0)
                 self.selection = .collapsed(at: caret)
                 return caret
-            case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
+            case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
                 break
             }
         }
@@ -479,6 +535,7 @@ public final class EditorSession {
         if case .thematicBreak = currentKind {
             return deleteHeavyBlock(at: position.blockID)
         }
+        activeTableCellSelection = nil
 
         if clampedOffset > 0 {
             let composedRange = plainText.rangeOfComposedCharacterSequence(at: clampedOffset - 1)
@@ -487,6 +544,12 @@ public final class EditorSession {
                 focus: DocumentPosition(blockID: position.blockID, utf16Offset: clampedOffset)
             )
             return replaceText(in: deleteSelection, with: "")
+        }
+
+        if case .table = currentKind {
+            let caret = DocumentPosition(blockID: position.blockID, utf16Offset: 0)
+            self.selection = .collapsed(at: caret)
+            return caret
         }
 
         if case .codeBlock = currentKind {
@@ -513,7 +576,7 @@ public final class EditorSession {
                 return caret
             }
             downgradedKind = .paragraph
-        case .paragraph, .thematicBreak, .codeBlock, .rawMarkdown:
+        case .paragraph, .thematicBreak, .codeBlock, .table, .rawMarkdown:
             downgradedKind = nil
         }
 
@@ -549,6 +612,16 @@ public final class EditorSession {
             let caret = DocumentPosition(blockID: position.blockID, utf16Offset: 0)
             self.selection = .collapsed(at: caret)
             return caret
+        }
+
+        if case .table(let table) = previousKind {
+            let tableID = storedBlocks[previousIndex].block.id
+            let lastCoord = TableCellCoordinate(row: table.rowCount - 1, column: table.columnCount - 1)
+            let lastLen = table.cell(at: lastCoord)?.runs.utf16Length ?? 0
+            setTableCellSelection(
+                TableCellSelection(blockID: tableID, coordinate: lastCoord, utf16Range: lastLen..<lastLen)
+            )
+            return DocumentPosition(blockID: tableID, utf16Offset: 0)
         }
 
         if case .codeBlock = previousKind {
@@ -640,6 +713,7 @@ public final class EditorSession {
             return selection?.focus ?? DocumentPosition(blockID: blockID, utf16Offset: 0)
         }
         pendingTypingStyle = nil
+        activeTableCellSelection = nil
         let removedLeadingSeparator = index == 0 ? storedBlocks[0].separatorBefore : nil
         storedBlocks.remove(at: index)
         hasStructuralChanges = true
@@ -777,43 +851,14 @@ public final class EditorSession {
             return removeLink(in: selection)
         }
 
-        let blockRuns = storedBlocks[range.startIndex].block.runs
-        let totalLen = blockRuns.utf16Length
-        let prefixRuns = blockRuns.sliced(utf16Start: 0, utf16End: range.startOffset)
-        let targetRuns = blockRuns.sliced(utf16Start: range.startOffset, utf16End: range.endOffset)
-        let suffixRuns = blockRuns.sliced(utf16Start: range.endOffset, utf16End: totalLen)
-
-        let existingText = targetRuns.map(\.text).joined()
-        let resolvedText = text.isEmpty ? trimmedDestination : text
-
-        let replacementRuns: [InlineRun]
-        if existingText == resolvedText && !targetRuns.isEmpty {
-            replacementRuns = targetRuns.map { run in
-                InlineRun(text: run.text, style: run.style, linkDestination: trimmedDestination)
-            }
-        } else {
-            let uniformStyle: InlineStyle
-            if let first = targetRuns.first,
-               targetRuns.allSatisfy({ $0.style == first.style }) {
-                uniformStyle = first.style
-            } else {
-                uniformStyle = []
-            }
-            replacementRuns = [
-                InlineRun(text: resolvedText, style: uniformStyle, linkDestination: trimmedDestination)
-            ]
-        }
-
-        var merged = prefixRuns
-        for run in replacementRuns {
-            merged.appendMerged(run)
-        }
-        for run in suffixRuns {
-            merged.appendMerged(run)
-        }
+        let (merged, newOffset) = Self.applyingLink(
+            to: storedBlocks[range.startIndex].block.runs,
+            utf16Range: range.startOffset..<range.endOffset,
+            text: text,
+            destination: trimmedDestination
+        )
         storedBlocks[range.startIndex].markDirty(runs: merged)
 
-        let newOffset = range.startOffset + (resolvedText as NSString).length
         let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: newOffset)
         pendingTypingStyle = PendingTypingStyle(style: .plain, position: caret)
         self.selection = .collapsed(at: caret)
@@ -840,23 +885,13 @@ public final class EditorSession {
             endOffset = range.endOffset
         }
 
-        let blockRuns = storedBlocks[range.startIndex].block.runs
-        let totalLen = blockRuns.utf16Length
-        let targetRuns = blockRuns.sliced(utf16Start: startOffset, utf16End: endOffset)
-        guard targetRuns.contains(where: { $0.linkDestination != nil }) else {
+        if let merged = Self.removingLink(from: storedBlocks[range.startIndex].block.runs, utf16Range: startOffset..<endOffset) {
+            storedBlocks[range.startIndex].markDirty(runs: merged)
+        } else {
             let caret = DocumentPosition(blockID: blockID, utf16Offset: endOffset)
             self.selection = .collapsed(at: caret)
             return caret
         }
-
-        var merged = blockRuns.sliced(utf16Start: 0, utf16End: startOffset)
-        for run in targetRuns {
-            merged.appendMerged(InlineRun(text: run.text, style: run.style, linkDestination: nil))
-        }
-        for run in blockRuns.sliced(utf16Start: endOffset, utf16End: totalLen) {
-            merged.appendMerged(run)
-        }
-        storedBlocks[range.startIndex].markDirty(runs: merged)
 
         pendingTypingStyle = nil
         let caret = DocumentPosition(blockID: blockID, utf16Offset: endOffset)
@@ -948,7 +983,7 @@ public final class EditorSession {
         }
     }
 
-    private func resetBoundarySeparatorsIfNeeded(at index: Int, oldKind: BlockKind, newKind: BlockKind) {
+    internal func resetBoundarySeparatorsIfNeeded(at index: Int, oldKind: BlockKind, newKind: BlockKind) {
         let familyChanged = blockFamily(oldKind) != blockFamily(newKind)
         let blockquoteDepthChanged: Bool
         if case .blockquote(let d1) = oldKind, case .blockquote(let d2) = newKind, d1 != d2 {
@@ -983,7 +1018,7 @@ public final class EditorSession {
             return .blockquote
         case .listItem:
             return .listItem
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
             return .standard
         }
     }
@@ -997,7 +1032,7 @@ public final class EditorSession {
                 return .listItem(kind: .task(checked: false), depth: depth)
             }
             return kind
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
             return .paragraph
         }
     }
@@ -1015,7 +1050,7 @@ public final class EditorSession {
             case .task:
                 return .listItem(kind: .task(checked: false), depth: depth)
             }
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
             return .paragraph
         }
     }
@@ -1117,7 +1152,7 @@ public final class EditorSession {
         return partitions
     }
 
-    private func syncFlowSegmentIDs(reset: Bool = false) {
+    internal func syncFlowSegmentIDs(reset: Bool = false) {
         let previous = reset ? [] : flowSegmentTracker
         var claimedIDs = Set<UUID>()
         var updated: [(id: UUID, blockIDs: [BlockID])] = []
@@ -1135,7 +1170,7 @@ public final class EditorSession {
         flowSegmentTracker = updated
     }
 
-    private func blockIndex(for blockID: BlockID) -> Int? {
+    internal func blockIndex(for blockID: BlockID) -> Int? {
         storedBlocks.firstIndex { $0.block.id == blockID }
     }
 

@@ -4,7 +4,7 @@ import LeafCore
 
 // MARK: - Block Descriptor & Decoration Geometry
 
-private extension NSAttributedString.Key {
+extension NSAttributedString.Key {
     static let leafBlockDescriptor = NSAttributedString.Key("dev.leaf.blockDescriptor")
     static let leafInlineCode = NSAttributedString.Key("dev.leaf.inlineCode")
     static let leafLinkDestination = NSAttributedString.Key("dev.leaf.linkDestination")
@@ -292,7 +292,7 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
         let lastBounds = lastLine.typographicBounds
 
         switch kind {
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
             return .none
 
         case .blockquote(let depth):
@@ -488,7 +488,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     nonisolated static func headIndent(for kind: BlockKind) -> CGFloat {
         switch kind {
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .rawMarkdown:
             return 0
         case .blockquote(let depth):
             let visualDepth = max(1, min(depth, 6))
@@ -1066,7 +1066,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         typingAttributes = attrs
     }
 
-    private static func applyInlineAttributes(
+    static func applyInlineAttributes(
         style: InlineStyle,
         linkDestination: String?,
         to attrs: inout [NSAttributedString.Key: Any]
@@ -1120,7 +1120,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         paragraphStyle.headIndent = indent
 
         switch kind {
-        case .paragraph, .thematicBreak, .codeBlock:
+        case .paragraph, .thematicBreak, .codeBlock, .table:
             paragraphStyle.paragraphSpacing = 12
             return [
                 .font: NSFont.systemFont(ofSize: 16, weight: .regular),
@@ -1183,7 +1183,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         }
     }
 
-    private static func styledFont(from base: NSFont, style: InlineStyle) -> NSFont {
+    static func styledFont(from base: NSFont, style: InlineStyle) -> NSFont {
         if style.contains(.code) {
             return NSFont.monospacedSystemFont(ofSize: max(12, base.pointSize - 1.5), weight: .regular)
         }

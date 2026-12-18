@@ -91,9 +91,61 @@ internal struct DirtyBlockSerializer: Sendable {
                 language: language,
                 lineEnding: lineEnding
             )
+        case .table(let table):
+            return serializeTable(table, lineEnding: lineEnding)
         case .rawMarkdown:
             return block.plainText
         }
+    }
+
+    private func serializeTable(_ table: TableData, lineEnding: String) -> String {
+        func formatRow(_ cells: [TableCell]) -> String {
+            let formattedCells = cells.map { cell -> String in
+                let raw = EditorSession.flattenLineBreaks(in: serializeRuns(cell.runs))
+                return escapeTablePipes(in: raw)
+            }
+            return "| " + formattedCells.joined(separator: " | ") + " |"
+        }
+
+        let separatorCells = table.alignments.map { alignment -> String in
+            switch alignment {
+            case .left:
+                return "---"
+            case .center:
+                return ":---:"
+            case .right:
+                return "---:"
+            }
+        }
+        let separatorLine = "| " + separatorCells.joined(separator: " | ") + " |"
+
+        var lines: [String] = [formatRow(table.headers), separatorLine]
+        for row in table.rows {
+            lines.append(formatRow(row))
+        }
+        return lines.joined(separator: lineEnding)
+    }
+
+    private func escapeTablePipes(in text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        var backslashRun = 0
+        for ch in text {
+            if ch == "\\" {
+                backslashRun += 1
+                result.append(ch)
+            } else if ch == "|" {
+                if backslashRun % 2 == 0 {
+                    result.append("\\")
+                }
+                result.append(ch)
+                backslashRun = 0
+            } else {
+                backslashRun = 0
+                result.append(ch)
+            }
+        }
+        return result
     }
 
     private func serializeCodeBlock(code: String, language: String, lineEnding: String) -> String {

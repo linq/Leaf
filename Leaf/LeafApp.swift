@@ -70,6 +70,12 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Edit Link…", action: #selector(FlowTextView.editLink(_:)), keyEquivalent: "k")
+        let insertTableItem = editMenu.addItem(
+            withTitle: "Insert Table",
+            action: #selector(EditorCanvasHost.insertTable(_:)),
+            keyEquivalent: "t"
+        )
+        insertTableItem.keyEquivalentModifierMask = [.command, .option]
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 

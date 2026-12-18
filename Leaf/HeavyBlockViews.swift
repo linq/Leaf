@@ -6,10 +6,60 @@ enum CanvasNavigationDirection {
     case down
 }
 
-private extension NSEvent {
+extension NSEvent {
+    private var primaryCommandModifiers: NSEvent.ModifierFlags {
+        modifierFlags.intersection([.command, .option, .control, .shift])
+    }
+
     var isCommandReturn: Bool {
-        let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
-        return flags == .command && (keyCode == 36 || keyCode == 76)
+        primaryCommandModifiers == .command && (keyCode == 36 || keyCode == 76)
+    }
+
+    var isCommandOptionT: Bool {
+        primaryCommandModifiers == [.command, .option]
+            && (keyCode == 17 || charactersIgnoringModifiers?.lowercased() == "t")
+    }
+}
+
+extension NSTextView {
+    func isLayoutManagerCaretOnFirstVisualLine(at utf16Offset: Int) -> Bool {
+        let ns = string as NSString
+        if ns.length == 0 { return true }
+        let clamped = max(0, min(utf16Offset, ns.length))
+        // Caret at end after a trailing newline sits on the extra empty line below line 1.
+        if clamped == ns.length && ns.character(at: ns.length - 1) == 0x0A {
+            return false
+        }
+        guard let lm = layoutManager, let tc = textContainer else {
+            return !ns.substring(to: clamped).contains("\n")
+        }
+        lm.ensureLayout(for: tc)
+        guard lm.numberOfGlyphs > 0 else { return true }
+        let charIndex = min(clamped, ns.length - 1)
+        let glyphIndex = lm.glyphIndexForCharacter(at: charIndex)
+        var lineRange = NSRange(location: 0, length: 0)
+        _ = lm.lineFragmentRect(forGlyphAt: min(glyphIndex, lm.numberOfGlyphs - 1), effectiveRange: &lineRange)
+        return lineRange.location == 0
+    }
+
+    func isLayoutManagerCaretOnLastVisualLine(at utf16Offset: Int) -> Bool {
+        let ns = string as NSString
+        if ns.length == 0 { return true }
+        let clamped = max(0, min(utf16Offset, ns.length))
+        if clamped >= ns.length { return true }
+        // If text ends with '\n', there is an extra trailing empty line below all characters.
+        if ns.character(at: ns.length - 1) == 0x0A {
+            return false
+        }
+        guard let lm = layoutManager, let tc = textContainer else {
+            return !ns.substring(from: clamped).contains("\n")
+        }
+        lm.ensureLayout(for: tc)
+        guard lm.numberOfGlyphs > 0 else { return true }
+        let glyphIndex = lm.glyphIndexForCharacter(at: clamped)
+        var lineRange = NSRange(location: 0, length: 0)
+        _ = lm.lineFragmentRect(forGlyphAt: min(glyphIndex, lm.numberOfGlyphs - 1), effectiveRange: &lineRange)
+        return NSMaxRange(lineRange) >= lm.numberOfGlyphs
     }
 }
 
@@ -236,43 +286,11 @@ final class CodeEditorTextView: NSTextView {
     }
 
     func isCaretOnFirstVisualLine(at utf16Offset: Int) -> Bool {
-        let ns = string as NSString
-        if ns.length == 0 { return true }
-        let clamped = max(0, min(utf16Offset, ns.length))
-        // Caret at end after a trailing newline sits on the extra empty line below line 1.
-        if clamped == ns.length && ns.character(at: ns.length - 1) == 0x0A {
-            return false
-        }
-        guard let lm = layoutManager, let tc = textContainer else {
-            return !ns.substring(to: clamped).contains("\n")
-        }
-        lm.ensureLayout(for: tc)
-        guard lm.numberOfGlyphs > 0 else { return true }
-        let charIndex = min(clamped, ns.length - 1)
-        let glyphIndex = lm.glyphIndexForCharacter(at: charIndex)
-        var lineRange = NSRange(location: 0, length: 0)
-        _ = lm.lineFragmentRect(forGlyphAt: min(glyphIndex, lm.numberOfGlyphs - 1), effectiveRange: &lineRange)
-        return lineRange.location == 0
+        isLayoutManagerCaretOnFirstVisualLine(at: utf16Offset)
     }
 
     func isCaretOnLastVisualLine(at utf16Offset: Int) -> Bool {
-        let ns = string as NSString
-        if ns.length == 0 { return true }
-        let clamped = max(0, min(utf16Offset, ns.length))
-        if clamped >= ns.length { return true }
-        // If text ends with '\n', there is an extra trailing empty line below all characters.
-        if ns.character(at: ns.length - 1) == 0x0A {
-            return false
-        }
-        guard let lm = layoutManager, let tc = textContainer else {
-            return !ns.substring(from: clamped).contains("\n")
-        }
-        lm.ensureLayout(for: tc)
-        guard lm.numberOfGlyphs > 0 else { return true }
-        let glyphIndex = lm.glyphIndexForCharacter(at: clamped)
-        var lineRange = NSRange(location: 0, length: 0)
-        _ = lm.lineFragmentRect(forGlyphAt: min(glyphIndex, lm.numberOfGlyphs - 1), effectiveRange: &lineRange)
-        return NSMaxRange(lineRange) >= lm.numberOfGlyphs
+        isLayoutManagerCaretOnLastVisualLine(at: utf16Offset)
     }
 }
 
