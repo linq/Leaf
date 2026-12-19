@@ -1169,7 +1169,7 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === host.flowTextViews.last)
     }
 
-    func testTableCellEditorsAndHoverControlsAreCreatedOnDemandAndReleasedOnBlur() throws {
+    func testTableCellEditorsAndHoverControlsAreCreatedOnDemandAndReleasedOnBlur() async throws {
         let original = """
         Intro paragraph
 
@@ -1188,6 +1188,7 @@ final class LeafIntegrationTests: XCTestCase {
         try original.write(to: fileURL, atomically: true, encoding: .utf8)
 
         let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        defer { document.close() }
         document.makeWindowControllers()
         guard let wc = document.windowControllers.first as? LeafWindowController,
               let window = wc.window else {
@@ -1244,21 +1245,28 @@ final class LeafIntegrationTests: XCTestCase {
         editor.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertEqual(tableView.tableData.cell(at: coordinate)?.plainText, "alpha!")
 
-        // Leaving the table releases its editor and toolbar.
+        // Blur cleanup is queued on the main thread to allow focus changes between cells.
         XCTAssertTrue(window.makeFirstResponder(host.flowTextViews[0]))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(tableView.liveEditorCount, 0)
-        XCTAssertFalse(tableView.hasToolbarControls)
+        let releasedAfterTyping = await waitForCondition {
+            tableView.liveEditorCount == 0 && !tableView.hasToolbarControls
+        }
+        XCTAssertTrue(releasedAfterTyping, "Leaving the table must release its editor and toolbar")
         XCTAssertEqual(cellHost.nearestUTF16Offset(atViewPoint: cellHost.convert(clickPoint, from: nil)), 6)
 
         // Hovering a cell prepares its editor so real clicks reach NSTextView; leaving releases it again.
         let hoverHost = try XCTUnwrap(tableView.cellHost(at: TableCellCoordinate(row: 1, column: 1)))
-        hoverHost.pointerDidEnter()
+        hoverHost.pointerDidEnter(pressedMouseButtons: 1)
+        XCTAssertNil(hoverHost.editor, "Dragging across a cell must not create an editor")
+        hoverHost.pointerDidExit(pressedMouseButtons: 1)
+        hoverHost.pointerDidEnter(pressedMouseButtons: 0)
         XCTAssertNotNil(hoverHost.editor)
         XCTAssertEqual(tableView.liveEditorCount, 1)
         tableView.releaseIdleCellEditors()
         XCTAssertNotNil(hoverHost.editor, "A hovered editor survives table blur")
-        hoverHost.pointerDidExit()
+        hoverHost.pointerDidExit(pressedMouseButtons: 1)
+        XCTAssertNotNil(hoverHost.editor, "A drag must keep its editor until blur")
+        hoverHost.pointerDidEnter(pressedMouseButtons: 0)
+        hoverHost.pointerDidExit(pressedMouseButtons: 0)
         XCTAssertNil(hoverHost.editor)
         XCTAssertEqual(tableView.liveEditorCount, 0)
 
@@ -1296,8 +1304,8 @@ final class LeafIntegrationTests: XCTestCase {
             4..<9
         )
         XCTAssertTrue(window.makeFirstResponder(host.flowTextViews[0]))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(tableView.liveEditorCount, 0)
+        let releasedAfterSelection = await waitForCondition { tableView.liveEditorCount == 0 }
+        XCTAssertTrue(releasedAfterSelection, "Leaving a selected cell must release its editor")
 
         // Focusing the code block shows its header; leaving it hides the header again.
         XCTAssertTrue(window.makeFirstResponder(codeView.codeTextView))
@@ -1868,6 +1876,7 @@ final class LeafIntegrationTests: XCTestCase {
         imageView.selectImage()
         XCTAssertTrue(imageView.isSelected)
         XCTAssertTrue(imageView.isMicroBarVisible)
+        XCTAssertGreaterThan(imageView.microBar.frame.width, 0)
         XCTAssertTrue(window.firstResponder === imageView)
 
         var editCallbackCount = 0
@@ -3964,6 +3973,8 @@ final class LeafIntegrationTests: XCTestCase {
             }
             XCTAssertTrue(loaded)
             let view = try XCTUnwrap(host.imageBlockViews.first { $0.blockID == id })
+            XCTAssertFalse(view.isSelected)
+            XCTAssertNil(view.microBar.superview, "Scrolling to an image should not build editing controls")
             XCTAssertEqual(view.intrinsicPixelSize?.width, 3840)
             XCTAssertLessThan(try XCTUnwrap(view.renderedCGImage).width, 3840)
         }

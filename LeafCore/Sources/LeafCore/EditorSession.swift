@@ -95,7 +95,8 @@ public final class EditorSession {
     public var canvasProjection: CanvasProjection {
         var items: [CanvasItem] = []
         var segmentCursor = 0
-        for partition in partitionedBlocks() {
+        // Keep segment boundaries stable while typing. Structural edits refresh the tracker.
+        for partition in partitionedBlocks(reuseBoundaries: true) {
             switch partition {
             case .flow(let flowBlocks):
                 let segmentID = segmentCursor < flowSegmentTracker.count
@@ -1290,38 +1291,51 @@ public final class EditorSession {
 
     private static let softMaxBlocksPerFlowSegment = 40
     private static let hardMaxBlocksPerFlowSegment = 56
+    private static let softMaxUTF16PerFlowSegment = 2_560
 
-    private func partitionedBlocks() -> [BlockPartition] {
+    private func partitionedBlocks(reuseBoundaries: Bool) -> [BlockPartition] {
         var partitions: [BlockPartition] = []
         var currentFlow: [Block] = []
-        for stored in storedBlocks {
-            if stored.block.kind.isHeavyBlock {
-                if !currentFlow.isEmpty {
-                    partitions.append(.flow(currentFlow))
-                    currentFlow = []
-                }
-                partitions.append(.heavy(stored.block))
-            } else {
-                // Split very long contiguous flow runs into viewport-friendly chunks so TextKit 2
-                // never has to shape and retain thousands of off-screen CoreText runs at once.
-                let isNaturalSplitPoint: Bool
-                switch stored.block.kind {
-                case .heading, .paragraph:
-                    isNaturalSplitPoint = true
-                default:
-                    isNaturalSplitPoint = false
-                }
-                if currentFlow.count >= Self.hardMaxBlocksPerFlowSegment
-                    || (currentFlow.count >= Self.softMaxBlocksPerFlowSegment && isNaturalSplitPoint) {
-                    partitions.append(.flow(currentFlow))
-                    currentFlow = []
-                }
-                currentFlow.append(stored.block)
-            }
-        }
-        if !currentFlow.isEmpty {
+        var segmentIndex = 0
+        var textLength = 0
+        func flushFlow() {
+            guard !currentFlow.isEmpty else { return }
             partitions.append(.flow(currentFlow))
+            currentFlow = []
+            segmentIndex += 1
+            textLength = 0
         }
+
+        for stored in storedBlocks {
+            let block = stored.block
+            if block.kind.isHeavyBlock {
+                flushFlow()
+                partitions.append(.heavy(block))
+                continue
+            }
+
+            if reuseBoundaries && segmentIndex < flowSegmentTracker.count {
+                if currentFlow.count == flowSegmentTracker[segmentIndex].blockIDs.count {
+                    flushFlow()
+                }
+            } else {
+                // A handful of long paragraphs can cost more to shape than dozens of short ones.
+                // Prefer splitting before a paragraph or heading so lists stay together.
+                let reachedSoftLimit = currentFlow.count >= Self.softMaxBlocksPerFlowSegment
+                    || textLength >= Self.softMaxUTF16PerFlowSegment
+                let canSplit: Bool
+                switch block.kind {
+                case .heading, .paragraph: canSplit = true
+                default: canSplit = false
+                }
+                if currentFlow.count >= Self.hardMaxBlocksPerFlowSegment || (reachedSoftLimit && canSplit) {
+                    flushFlow()
+                }
+                textLength += block.runs.utf16Length
+            }
+            currentFlow.append(block)
+        }
+        flushFlow()
         return partitions
     }
 
@@ -1330,7 +1344,7 @@ public final class EditorSession {
         var claimedIDs = Set<UUID>()
         var updated: [FlowSegmentEntry] = []
 
-        for partition in partitionedBlocks() {
+        for partition in partitionedBlocks(reuseBoundaries: false) {
             guard case .flow(let flowBlocks) = partition else { continue }
             let runIDs = flowBlocks.map(\.id)
             let runSet = Set(runIDs)

@@ -2435,7 +2435,16 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         newFrames.reserveCapacity(canvasItems.count)
 
         for (idx, item) in canvasItems.enumerated() {
-            let h = resolvedHeight(for: item, contentWidth: contentWidth)
+            // Only newly mounted items changed height. Reuse the other frames so
+            // scrolling doesn't have to count text in every off-screen paragraph.
+            let h: CGFloat
+            if let cached = cachedMeasuredHeights[item.id], abs(cached.width - contentWidth) <= 0.5 {
+                h = cached.height
+            } else if let old = itemFrames[item.id], abs(old.width - contentWidth) <= 0.5 {
+                h = old.height
+            } else {
+                h = resolvedHeight(for: item, contentWidth: contentWidth)
+            }
             let newRect = NSRect(x: originX, y: y, width: contentWidth, height: h)
             if adjustingScrollAboveViewport, let oldRect = itemFrames[item.id], oldRect.maxY <= visibleTop + 0.5 {
                 aboveViewportDeltaY += (h - oldRect.height)

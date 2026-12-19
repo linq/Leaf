@@ -57,8 +57,8 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
 
     let microBar = NSView()
     private var scaleButtons: [(scale: Double, button: NSButton)] = []
-    private let editButton = NSButton()
-    private let deleteButton = NSButton()
+    private lazy var editButton = NSButton()
+    private lazy var deleteButton = NSButton()
 
     private static let verticalInset: CGFloat = 8
     private static let defaultLoadingHeight: CGFloat = 176
@@ -99,10 +99,8 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         wantsLayer = true
 
         setupSubviews()
-        setupMicroBar()
+        microBar.isHidden = true
         updateCaption()
-        updateMicroBarSelectionState()
-        updateMicroBarVisibility(animated: false)
     }
 
     @available(*, unavailable)
@@ -300,7 +298,9 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
 
         layoutStatusOverlays(in: imageFrame.size)
         layoutCaption(below: imageFrame, contentWidth: contentWidth)
-        layoutMicroBar(relativeTo: imageFrame, contentWidth: contentWidth)
+        if microBar.superview != nil {
+            layoutMicroBar(relativeTo: imageFrame, contentWidth: contentWidth)
+        }
 
         reloadImageIfNeeded(forContentWidth: contentWidth)
     }
@@ -572,6 +572,10 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         case .failed(let message):
             spinner.stopAnimation(nil)
             spinner.isHidden = true
+            statusIconView.image = NSImage(
+                systemSymbolName: "photo.badge.exclamationmark",
+                accessibilityDescription: "Image failed to load"
+            )
             statusIconView.isHidden = false
             statusTitleLabel.isHidden = false
             statusDetailLabel.isHidden = false
@@ -748,10 +752,6 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         spinner.isDisplayedWhenStopped = false
         imageFrameView.addSubview(spinner)
 
-        statusIconView.image = NSImage(
-            systemSymbolName: "photo.badge.exclamationmark",
-            accessibilityDescription: "Image failed to load"
-        )
         statusIconView.contentTintColor = .secondaryLabelColor
         statusIconView.isHidden = true
         imageFrameView.addSubview(statusIconView)
@@ -867,6 +867,12 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
 
     private func updateMicroBarVisibility(animated: Bool) {
         let shouldShow = (isSelected || isPopoverPresented) && !isCrossBlockSelected
+        // Scrolling mounts image views even if their controls are never used.
+        if microBar.superview == nil {
+            guard shouldShow else { return }
+            setupMicroBar()
+            layoutMicroBar(relativeTo: imageFrameView.frame, contentWidth: max(120, bounds.width))
+        }
         let reduceMotion = reduceMotionProvider?() ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         if shouldShow {
@@ -916,6 +922,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         statusTitleLabel.textColor = themePalette.primaryText
         statusDetailLabel.textColor = themePalette.secondaryText
         captionLabel.textColor = themePalette.secondaryText
+        guard microBar.superview != nil else { return }
         editButton.contentTintColor = themePalette.primaryText
 
         microBar.layer?.backgroundColor = themePalette.elevatedSurfaceBackground.cgColor

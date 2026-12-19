@@ -1232,7 +1232,7 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
             super.mouseEntered(with: event)
             return
         }
-        pointerDidEnter()
+        pointerDidEnter(pressedMouseButtons: NSEvent.pressedMouseButtons)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -1240,16 +1240,20 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
             super.mouseExited(with: event)
             return
         }
-        pointerDidExit()
+        pointerDidExit(pressedMouseButtons: NSEvent.pressedMouseButtons)
     }
 
-    func pointerDidEnter() {
+    func pointerDidEnter(pressedMouseButtons: Int) {
         isPointerInside = true
+        // During a drag there is no click to prepare for.
+        guard pressedMouseButtons == 0 else { return }
         onPointerEntered?(self)
     }
 
-    func pointerDidExit() {
+    func pointerDidExit(pressedMouseButtons: Int) {
         isPointerInside = false
+        // Keep the editor that owns an in-progress drag until blur.
+        guard pressedMouseButtons == 0 else { return }
         onPointerExited?(self)
     }
 
@@ -1901,13 +1905,10 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             return editor.menu(for: event)
         }
         host.onPointerEntered = { [weak self] host in
-            // Adding views mid-drag is harmless, but there is no click to prepare for.
-            guard let self, host.editor == nil, NSEvent.pressedMouseButtons == 0 else { return }
+            guard let self, host.editor == nil else { return }
             _ = self.cellView(at: host.coordinate)
         }
         host.onPointerExited = { host in
-            // Never remove the view that owns an in-progress mouse drag; blur releases it later.
-            guard NSEvent.pressedMouseButtons == 0 else { return }
             host.removeEditor()
         }
         return host

@@ -4,6 +4,41 @@ import Testing
 
 @Suite("Hybrid Canvas Split/Merge, Thematic Break, and Fenced Code Block")
 struct HybridCanvasAndCodeBlockTests {
+    @Test("long paragraphs split at block boundaries and typing keeps segment identity stable")
+    func longParagraphSegments() throws {
+        let session = EditorSession()
+        let paragraph = String(repeating: "文😀", count: 220)
+        let original = (1...12).map { "Paragraph \($0). \(paragraph)" }.joined(separator: "\n\n") + "\n"
+        session.load(markdown: original)
+
+        func segments() -> [FlowSegment] {
+            session.canvasProjection.items.compactMap {
+                guard case .flowSegment(let segment) = $0 else { return nil }
+                return segment
+            }
+        }
+        let before = segments()
+        #expect(before.count > 1)
+        #expect(before.flatMap(\.blocks) == session.blocks)
+        #expect(session.serializeMarkdown() == original)
+
+        let first = try #require(session.blocks.first)
+        let start = DocumentPosition(blockID: first.id, utf16Offset: 0)
+        let insertion = String(repeating: "x", count: 2_600)
+        let caret = session.replaceText(in: .collapsed(at: start), with: insertion)
+        #expect(segments().map(\.id) == before.map(\.id))
+        #expect(segments().map { $0.blocks.map(\.id) } == before.map { $0.blocks.map(\.id) })
+        #expect(session.serializeMarkdown() == insertion + original)
+
+        _ = session.insertParagraphBreak(at: caret)
+        #expect(segments().flatMap(\.blocks) == session.blocks)
+        #expect(segments().first?.blocks.count == 1)
+        #expect(session.undo())
+        #expect(session.undo())
+        #expect(segments() == before)
+        #expect(session.serializeMarkdown() == original)
+    }
+
     @Test("loading Markdown with thematic breaks and fenced code blocks projects interleaved Flow Segments and Heavy Blocks while preserving untouched bytes")
     func loadProjectsInterleavedFlowSegmentsAndHeavyBlocks() {
         let session = EditorSession(assetStore: InMemoryAssetStore())
