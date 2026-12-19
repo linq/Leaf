@@ -5,64 +5,74 @@ import QuartzCore
 extension EditorCanvasHost {
     // MARK: - Find & Replace Bar Setup
 
-    internal func configureFindReplaceBar() {
-        findReplaceBar.translatesAutoresizingMaskIntoConstraints = false
-        findReplaceBar.isHidden = true
-        findReplaceBar.reduceMotionProvider = { [weak self] in
+    internal func ensureFindReplaceBar() -> FindReplaceBarView {
+        if let existing = _findReplaceBar {
+            return existing
+        }
+        let bar = FindReplaceBarView()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        bar.isHidden = !isFindBarVisible
+        bar.reduceMotionProvider = { [weak self] in
             self?.shouldReduceMotion() ?? false
         }
-        findReplaceBar.onQueryChanged = { [weak self] query in
+        bar.onQueryChanged = { [weak self] query in
             self?.handleFindQueryChanged(query)
         }
-        findReplaceBar.onCaseSensitiveChanged = { [weak self] sensitive in
+        bar.onCaseSensitiveChanged = { [weak self] sensitive in
             self?.setFindCaseSensitive(sensitive)
         }
-        findReplaceBar.onReplaceExpandedChanged = { [weak self] expanded in
+        bar.onReplaceExpandedChanged = { [weak self] expanded in
             self?.isReplaceBarExpanded = expanded
         }
-        findReplaceBar.onFindNext = { [weak self] in
+        bar.onFindNext = { [weak self] in
             self?.findNext(nil)
         }
-        findReplaceBar.onFindPrevious = { [weak self] in
+        bar.onFindPrevious = { [weak self] in
             self?.findPrevious(nil)
         }
-        findReplaceBar.onReplaceCurrent = { [weak self] in
+        bar.onReplaceCurrent = { [weak self] in
             self?.replaceCurrentFindMatch()
         }
-        findReplaceBar.onReplaceAll = { [weak self] in
+        bar.onReplaceAll = { [weak self] in
             self?.replaceAllFindMatches()
         }
-        findReplaceBar.onDismiss = { [weak self] in
+        bar.onDismiss = { [weak self] in
             self?.dismissFindBar(nil)
         }
-        addSubview(findReplaceBar)
+        bar.applyAppearance(palette: themePalette)
+        addSubview(bar)
 
-        let topConstraint = findReplaceBar.topAnchor.constraint(
-            equalTo: safeAreaLayoutGuide.topAnchor,
+        let topAnchorTarget = (isExternalChangeBannerVisible ? _externalChangeBanner?.bottomAnchor : nil)
+            ?? safeAreaLayoutGuide.topAnchor
+        let topConstraint = bar.topAnchor.constraint(
+            equalTo: topAnchorTarget,
             constant: 8
         )
         findBarTopConstraint = topConstraint
 
-        let preferredWidth = findReplaceBar.widthAnchor.constraint(equalToConstant: FindReplaceBarView.barWidth)
+        let preferredWidth = bar.widthAnchor.constraint(equalToConstant: FindReplaceBarView.barWidth)
         preferredWidth.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             topConstraint,
-            findReplaceBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            findReplaceBar.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
+            bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            bar.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
             preferredWidth
         ])
+        _findReplaceBar = bar
+        return bar
     }
 
     internal func updateFindBarTopAnchorForBannerVisibility() {
+        guard let bar = _findReplaceBar else { return }
         findBarTopConstraint?.isActive = false
-        if isExternalChangeBannerVisible {
-            findBarTopConstraint = findReplaceBar.topAnchor.constraint(
-                equalTo: externalChangeBanner.bottomAnchor,
+        if isExternalChangeBannerVisible, let banner = _externalChangeBanner {
+            findBarTopConstraint = bar.topAnchor.constraint(
+                equalTo: banner.bottomAnchor,
                 constant: 8
             )
         } else {
-            findBarTopConstraint = findReplaceBar.topAnchor.constraint(
+            findBarTopConstraint = bar.topAnchor.constraint(
                 equalTo: safeAreaLayoutGuide.topAnchor,
                 constant: 8
             )
@@ -81,11 +91,12 @@ extension EditorCanvasHost {
             showFindAndReplaceBar(nil)
             return true
         }
-        if event.isCommandG, isFindBarVisible || !findReplaceBar.query.isEmpty {
+        let hasActiveQuery = _findReplaceBar.map { !$0.query.isEmpty } ?? false
+        if event.isCommandG, isFindBarVisible || hasActiveQuery {
             findNext(nil)
             return true
         }
-        if event.isCommandShiftG, isFindBarVisible || !findReplaceBar.query.isEmpty {
+        if event.isCommandShiftG, isFindBarVisible || hasActiveQuery {
             findPrevious(nil)
             return true
         }
@@ -277,7 +288,7 @@ extension EditorCanvasHost {
             return
         }
 
-        sourceEditorView.setFindHighlights(ranges: [], activeRange: nil)
+        _sourceEditorView?.setFindHighlights(ranges: [], activeRange: nil)
 
         var codeRangesByBlock: [BlockID: FindHighlightSet] = [:]
         var tableHighlightsByBlock: [BlockID: [TableCellCoordinate: FindHighlightSet]] = [:]
@@ -338,7 +349,7 @@ extension EditorCanvasHost {
             return true
         }
         if action == #selector(findNext(_:)) || action == #selector(findPrevious(_:)) {
-            return !findReplaceBar.query.isEmpty
+            return _findReplaceBar.map { !$0.query.isEmpty } ?? false
         }
         return nil
     }
@@ -524,43 +535,75 @@ extension EditorCanvasHost {
         )
     }
 
+    internal func syncFindHighlightsForMountedView(_ view: NSView, item: CanvasItem) {
+        guard isFindBarVisible, session.mode == .rendered, !findMatches.isEmpty else { return }
+        switch item {
+        case .flowSegment(let segment):
+            guard let flowView = view as? FlowTextView else { return }
+            let projected = session.flowSegmentFindRanges(
+                for: segment,
+                matches: findMatches,
+                currentMatchIndex: currentFindMatchIndex
+            )
+            flowView.setFindHighlights(ranges: projected.allRanges, activeRange: projected.activeRange)
+        case .heavyBlock(let block):
+            if let codeView = view as? CodeBlockView {
+                var entry = FindHighlightSet.empty
+                for (index, match) in findMatches.enumerated() {
+                    guard case .block(let id) = match.location, id == block.id else { continue }
+                    entry.ranges.append(match.utf16Range)
+                    if currentFindMatchIndex == index { entry.activeRange = match.utf16Range }
+                }
+                codeView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
+            } else if let htmlView = view as? HTMLBlockView {
+                var entry = FindHighlightSet.empty
+                for (index, match) in findMatches.enumerated() {
+                    guard case .block(let id) = match.location, id == block.id else { continue }
+                    entry.ranges.append(match.utf16Range)
+                    if currentFindMatchIndex == index { entry.activeRange = match.utf16Range }
+                }
+                htmlView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
+            } else if let tableView = view as? TableBlockView {
+                var cellMap: [TableCellCoordinate: FindHighlightSet] = [:]
+                for (index, match) in findMatches.enumerated() {
+                    guard case .tableCell(let id, let coord) = match.location, id == block.id else { continue }
+                    var entry = cellMap[coord] ?? .empty
+                    entry.ranges.append(match.utf16Range)
+                    if currentFindMatchIndex == index { entry.activeRange = match.utf16Range }
+                    cellMap[coord] = entry
+                }
+                tableView.setFindHighlights(cellMap)
+            }
+        }
+    }
+
     internal func documentRect(for match: FindMatch) -> NSRect? {
         switch match.location {
         case .sourceBuffer:
             return nil
 
         case .block(let blockID):
-            for item in canvasItems {
-                switch item {
-                case .flowSegment(let segment):
-                    guard segment.blocks.contains(where: { $0.id == blockID }),
-                          let flowView = mountedViews[segment.id] as? FlowTextView else {
-                        continue
-                    }
-                    let sel = DocumentSelection(
-                        anchor: DocumentPosition(blockID: blockID, utf16Offset: match.utf16Range.lowerBound),
-                        focus: DocumentPosition(blockID: blockID, utf16Offset: match.utf16Range.upperBound)
-                    )
-                    let localRect = flowView.boundingRect(for: sel)
-                    return flowView.convert(localRect, to: documentContainer)
-
-                case .heavyBlock(let block):
-                    guard block.id == blockID else { continue }
-                    if let codeView = mountedViews[item.id] as? CodeBlockView {
-                        let localRect = codeView.boundingRectInSelf(forUTF16Range: match.utf16Range)
-                        return codeView.convert(localRect, to: documentContainer)
-                    }
-                    if let htmlView = mountedViews[item.id] as? HTMLBlockView {
-                        let localRect = htmlView.boundingRectInSelf(forUTF16Range: match.utf16Range)
-                        return htmlView.convert(localRect, to: documentContainer)
-                    }
-                    continue
-                }
+            let mounted = ensureMountedView(forBlockID: blockID)
+            if let flowView = mounted as? FlowTextView {
+                let sel = DocumentSelection(
+                    anchor: DocumentPosition(blockID: blockID, utf16Offset: match.utf16Range.lowerBound),
+                    focus: DocumentPosition(blockID: blockID, utf16Offset: match.utf16Range.upperBound)
+                )
+                let localRect = flowView.boundingRect(for: sel)
+                return flowView.convert(localRect, to: documentContainer)
+            }
+            if let codeView = mounted as? CodeBlockView {
+                let localRect = codeView.boundingRectInSelf(forUTF16Range: match.utf16Range)
+                return codeView.convert(localRect, to: documentContainer)
+            }
+            if let htmlView = mounted as? HTMLBlockView {
+                let localRect = htmlView.boundingRectInSelf(forUTF16Range: match.utf16Range)
+                return htmlView.convert(localRect, to: documentContainer)
             }
             return nil
 
         case .tableCell(let blockID, let coordinate):
-            guard let tableView = mountedViews[blockID.rawValue] as? TableBlockView,
+            guard let tableView = ensureMountedView(forBlockID: blockID) as? TableBlockView,
                   let localRect = tableView.boundingRectInSelf(forCell: coordinate, utf16Range: match.utf16Range) else {
                 return nil
             }
@@ -569,7 +612,7 @@ extension EditorCanvasHost {
     }
 
     private func clearAllFindHighlights() {
-        sourceEditorView.setFindHighlights(ranges: [], activeRange: nil)
+        _sourceEditorView?.setFindHighlights(ranges: [], activeRange: nil)
         clearRenderedFindHighlights()
     }
 

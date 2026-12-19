@@ -564,6 +564,9 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     private var preMarkedSelection: DocumentSelection?
     private var verticalSelectionAnchorOffset: Int?
     private var windowKeyObservers: [NotificationToken] = []
+    private var cachedRequiredHeightWidth: CGFloat?
+    private var cachedRequiredHeight: CGFloat?
+    private var hasCompletedInitialLayout = false
 
     var isSmoothCaretActive: Bool { smoothCaret.isActive }
     var lastCaretAnimationUsedAnimation: Bool { smoothCaret.lastMoveUsedAnimation }
@@ -630,7 +633,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         selectedTextAttributes = [.backgroundColor: palette.selectionFill]
         smoothCaret.attach(to: self)
 
-        apply(segment: segment, caretPosition: nil)
+        apply(segment: segment, caretPosition: nil, deferLayout: true)
     }
 
     func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
@@ -676,7 +679,10 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
                     layoutManager.invalidateLayout(for: layoutManager.documentRange)
                     layoutManager.ensureLayout(for: layoutManager.documentRange)
                     layoutManager.textViewportLayoutController.layoutViewport()
+                    self.hasCompletedInitialLayout = true
                 }
+                self.cachedRequiredHeightWidth = nil
+                self.cachedRequiredHeight = nil
                 self.invalidateIntrinsicContentSize()
             }
             self.syncSmoothCaret(animated: false)
@@ -1011,6 +1017,29 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             return true
         }
         return rects
+    }
+
+    /// Computes top Y positions (in view coordinates) for multiple blocks in a single layout pass.
+    func blockTopOffsets(for blockIDs: Set<BlockID>) -> [BlockID: CGFloat] {
+        guard !blockIDs.isEmpty, let layoutManager = textLayoutManager else { return [:] }
+        let docRange = layoutManager.documentRange
+        layoutManager.ensureLayout(for: docRange)
+        let originY = textContainerOrigin.y
+        var result: [BlockID: CGFloat] = [:]
+        result.reserveCapacity(blockIDs.count)
+
+        for block in currentSegment.blocks where blockIDs.contains(block.id) {
+            guard let offset = currentSegment.segmentUTF16Offset(for: DocumentPosition(blockID: block.id, utf16Offset: 0)),
+                  let startLoc = layoutManager.location(docRange.location, offsetBy: offset) else {
+                continue
+            }
+            if let fragment = layoutManager.textLayoutFragment(for: startLoc) {
+                result[block.id] = fragment.layoutFragmentFrame.minY + originY
+            } else {
+                result[block.id] = originY
+            }
+        }
+        return result
     }
 
     func boundingRect(for selection: DocumentSelection) -> NSRect {
@@ -1379,13 +1408,10 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         context.restoreGState()
     }
 
-    func apply(segment: FlowSegment, caretPosition: DocumentPosition?) {
+    func apply(segment: FlowSegment, caretPosition: DocumentPosition?, deferLayout: Bool = false) {
         currentSegment = segment
-        let attributed = Self.renderAttributedString(
-            for: segment,
-            preferences: editorPreferences,
-            palette: themePalette
-        )
+        cachedRequiredHeightWidth = nil
+        cachedRequiredHeight = nil
 
         modelSyncDepth += 1
         defer { modelSyncDepth -= 1 }
@@ -1395,12 +1421,19 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             super.unmarkText()
             onComposingChanged?(false)
         }
-        if let storage = textContentStorage {
-            storage.performEditingTransaction {
-                storage.textStorage?.setAttributedString(attributed)
+        autoreleasepool {
+            let attributed = Self.renderAttributedString(
+                for: segment,
+                preferences: editorPreferences,
+                palette: themePalette
+            )
+            if let storage = textContentStorage {
+                storage.performEditingTransaction {
+                    storage.textStorage?.setAttributedString(attributed)
+                }
+            } else {
+                textStorage?.setAttributedString(attributed)
             }
-        } else {
-            textStorage?.setAttributedString(attributed)
         }
 
         if let caretPosition, let utf16Offset = segment.segmentUTF16Offset(for: caretPosition) {
@@ -1412,11 +1445,16 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
         if let layoutManager = textLayoutManager {
             layoutManager.invalidateLayout(for: layoutManager.documentRange)
-            layoutManager.ensureLayout(for: layoutManager.documentRange)
-            layoutManager.textViewportLayoutController.layoutViewport()
+            if !deferLayout {
+                layoutManager.ensureLayout(for: layoutManager.documentRange)
+                layoutManager.textViewportLayoutController.layoutViewport()
+                hasCompletedInitialLayout = true
+            } else {
+                hasCompletedInitialLayout = false
+            }
         }
         invalidateIntrinsicContentSize()
-        syncSmoothCaret(animated: true)
+        syncSmoothCaret(animated: !deferLayout)
         needsDisplay = true
     }
 
@@ -1429,32 +1467,50 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     func computeRequiredHeight(forWidth width: CGFloat) -> CGFloat {
         let targetWidth = max(120, width)
+        if let cachedWidth = cachedRequiredHeightWidth,
+           let cachedHeight = cachedRequiredHeight,
+           abs(cachedWidth - targetWidth) <= 0.5,
+           !hasMarkedText() {
+            return cachedHeight
+        }
         if let container = textContainer, abs(container.size.width - targetWidth) > 0.5 {
             container.size = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+            hasCompletedInitialLayout = false
         }
         guard let layoutManager = textLayoutManager else {
             return 40
         }
         let range = layoutManager.documentRange
-        layoutManager.ensureLayout(for: range)
-        var maxY: CGFloat = 0
-        layoutManager.enumerateTextLayoutFragments(
-            from: range.location,
-            options: [.ensuresLayout]
-        ) { fragment in
-            maxY = max(maxY, fragment.layoutFragmentFrame.maxY)
-            return true
+        let measuredHeight: CGFloat = autoreleasepool {
+            layoutManager.ensureLayout(for: range)
+            hasCompletedInitialLayout = true
+            var maxY: CGFloat = 0
+            layoutManager.enumerateTextLayoutFragments(
+                from: range.location,
+                options: [.ensuresLayout]
+            ) { fragment in
+                maxY = max(maxY, fragment.layoutFragmentFrame.maxY)
+                return true
+            }
+            let minLineHeight: CGFloat = max(
+                36.0,
+                ceil(CGFloat(editorPreferences.fontSize) * CGFloat(editorPreferences.lineHeightMultiple) * 1.4)
+            )
+            return max(minLineHeight, ceil(maxY)) + textContainerInset.height * 2
         }
-        let minLineHeight: CGFloat = max(
-            36.0,
-            ceil(CGFloat(editorPreferences.fontSize) * CGFloat(editorPreferences.lineHeightMultiple) * 1.4)
-        )
-        return max(minLineHeight, ceil(maxY)) + textContainerInset.height * 2
+        if !hasMarkedText() {
+            cachedRequiredHeightWidth = targetWidth
+            cachedRequiredHeight = measuredHeight
+        }
+        return measuredHeight
     }
 
     func refreshViewportLayout() {
         guard let layoutManager = textLayoutManager else { return }
-        layoutManager.ensureLayout(for: layoutManager.documentRange)
+        if !hasCompletedInitialLayout {
+            layoutManager.ensureLayout(for: layoutManager.documentRange)
+            hasCompletedInitialLayout = true
+        }
         layoutManager.textViewportLayoutController.layoutViewport()
         syncSmoothCaret(animated: false)
         needsDisplay = true
@@ -2138,7 +2194,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     private static let inlineCodeSideMargin: CGFloat = 2.5
 
-    private static func collapsedParagraphSpacing(from previous: BlockKind, to next: BlockKind?) -> CGFloat {
+    internal static func collapsedParagraphSpacing(from previous: BlockKind, to next: BlockKind?) -> CGFloat {
         guard let next else {
             if case .heading(let level) = previous, level == 1 || level == 2 {
                 return 8
@@ -2215,7 +2271,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
             let blockEnd = output.length
             if !codeRanges.isEmpty {
-                let nsText = output.string as NSString
+                let nsText: NSString = output.mutableString
                 for range in codeRanges {
                     if range.location > blockStart {
                         let prevCharRange = nsText.rangeOfComposedCharacterSequence(at: range.location - 1)

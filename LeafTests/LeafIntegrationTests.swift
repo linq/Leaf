@@ -4564,6 +4564,66 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertFalse(flowView.hasMarkedText())
     }
 
+    func testDormantChromeIsLazyAndLargeDocumentVirtualizesOffscreenItems() throws {
+        var sections: [String] = []
+        for idx in 1...80 {
+            sections.append("## Section \(idx)\n\nParagraph \(idx) with **bold** and `code\(idx)` content.")
+            if idx % 2 == 0 {
+                sections.append("| Key | Val |\n| --- | --- |\n| k\(idx) | v\(idx) |")
+            }
+        }
+        sections.append("## Final Target\n\nUniqueFindNeedleToken at the end.")
+        let markdown = sections.joined(separator: "\n\n") + "\n"
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+
+        let wc = LeafWindowController(
+            session: session,
+            workspaceCoordinator: WorkspaceCoordinator(),
+            onUserEdit: {}
+        )
+        defer { wc.close() }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        wc.reduceMotionOverride = true
+        let window = try XCTUnwrap(wc.window)
+        window.setFrame(NSRect(x: 0, y: 0, width: 880, height: 680), display: true)
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        // 1. Dormant chrome is not created until first used.
+        XCTAssertNil(host._sourceEditorView)
+        XCTAssertNil(host._findReplaceBar)
+        XCTAssertNil(host._externalChangeBanner)
+
+        // 2. Large document virtualizes offscreen items instead of mounting all 80+ items.
+        XCTAssertGreaterThan(host.canvasItems.count, 60)
+        XCTAssertLessThan(host.mountedViews.count, host.canvasItems.count / 2)
+
+        // 3. Outline jump mounts and focuses an off-screen heading at the bottom of the document.
+        let finalHeading = try XCTUnwrap(wc.sidebarModel.outline.items.last)
+        XCTAssertEqual(finalHeading.title, "Final Target")
+        XCTAssertTrue(host.scrollToOutlineItem(blockID: finalHeading.id, animated: false))
+        XCTAssertEqual(
+            session.selection,
+            .collapsed(at: DocumentPosition(blockID: finalHeading.id, utf16Offset: 0))
+        )
+        XCTAssertGreaterThan(host.scrollView.contentView.bounds.minY, 1000)
+
+        // 4. Scrolling back to top releases bottom off-screen views while keeping mounted count bounded.
+        host.scrollView.contentView.scroll(to: .zero)
+        host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+        XCTAssertLessThan(host.mountedViews.count, host.canvasItems.count / 2)
+
+        // 5. Find & Replace locates and scrolls to an off-screen match in a virtualized item.
+        host.showFindBar(nil)
+        host.updateFindQuery("UniqueFindNeedleToken")
+        XCTAssertEqual(host.findMatches.count, 1)
+        XCTAssertGreaterThan(host.scrollView.contentView.bounds.minY, 1000)
+    }
+
     @MainActor
     private final class MockFileDraggingInfo: NSObject, NSDraggingInfo {
         let draggingPasteboard: NSPasteboard

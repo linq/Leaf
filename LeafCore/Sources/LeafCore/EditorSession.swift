@@ -1288,6 +1288,9 @@ public final class EditorSession {
         case heavy(Block)
     }
 
+    private static let softMaxBlocksPerFlowSegment = 40
+    private static let hardMaxBlocksPerFlowSegment = 56
+
     private func partitionedBlocks() -> [BlockPartition] {
         var partitions: [BlockPartition] = []
         var currentFlow: [Block] = []
@@ -1299,6 +1302,20 @@ public final class EditorSession {
                 }
                 partitions.append(.heavy(stored.block))
             } else {
+                // Split very long contiguous flow runs into viewport-friendly chunks so TextKit 2
+                // never has to shape and retain thousands of off-screen CoreText runs at once.
+                let isNaturalSplitPoint: Bool
+                switch stored.block.kind {
+                case .heading, .paragraph:
+                    isNaturalSplitPoint = true
+                default:
+                    isNaturalSplitPoint = false
+                }
+                if currentFlow.count >= Self.hardMaxBlocksPerFlowSegment
+                    || (currentFlow.count >= Self.softMaxBlocksPerFlowSegment && isNaturalSplitPoint) {
+                    partitions.append(.flow(currentFlow))
+                    currentFlow = []
+                }
                 currentFlow.append(stored.block)
             }
         }

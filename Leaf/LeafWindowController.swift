@@ -74,7 +74,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private let sidebarContainerView = NSVisualEffectView()
     private let sidebarTintView = NSView()
     private let sidebarDividerView = NSView()
-    private let sidebarHostingView: NSHostingView<SidebarView>
+    private var sidebarHostingView: NSHostingView<SidebarView>?
     private var sidebarWidthConstraint: NSLayoutConstraint?
     private var sidebarTransitionToken: UInt64 = 0
     private var appearanceObserver: NotificationToken?
@@ -106,7 +106,6 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             appearanceStore: appearanceStore,
             activeDocumentURL: documentURL ?? session.documentURL
         )
-        self.sidebarHostingView = NSHostingView(rootView: SidebarView(model: sidebarModel))
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 880, height: 680),
@@ -190,6 +189,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         let targetWidth: CGFloat = visible ? Self.sidebarWidth : 0
         let wasHidden = sidebarContainerView.isHidden
         if visible {
+            ensureSidebarHostingView()
             sidebarContainerView.isHidden = false
             sidebarDividerView.isHidden = false
         }
@@ -417,9 +417,6 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         sidebarTintView.wantsLayer = true
         sidebarContainerView.addSubview(sidebarTintView)
 
-        sidebarHostingView.translatesAutoresizingMaskIntoConstraints = false
-        sidebarContainerView.addSubview(sidebarHostingView)
-
         sidebarDividerView.translatesAutoresizingMaskIntoConstraints = false
         sidebarDividerView.wantsLayer = true
         sidebarDividerView.isHidden = true
@@ -445,12 +442,6 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             sidebarTintView.topAnchor.constraint(equalTo: sidebarContainerView.topAnchor),
             sidebarTintView.bottomAnchor.constraint(equalTo: sidebarContainerView.bottomAnchor),
 
-            // Pin SwiftUI sidebar content at constant width to trailing edge so 150ms slide never squishes text.
-            sidebarHostingView.trailingAnchor.constraint(equalTo: sidebarContainerView.trailingAnchor),
-            sidebarHostingView.topAnchor.constraint(equalTo: sidebarContainerView.topAnchor),
-            sidebarHostingView.bottomAnchor.constraint(equalTo: sidebarContainerView.bottomAnchor),
-            sidebarHostingView.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
-
             sidebarDividerView.leadingAnchor.constraint(equalTo: sidebarContainerView.trailingAnchor),
             sidebarDividerView.topAnchor.constraint(equalTo: rootView.topAnchor),
             sidebarDividerView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
@@ -461,6 +452,21 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             canvasHost.topAnchor.constraint(equalTo: rootView.topAnchor),
             canvasHost.bottomAnchor.constraint(equalTo: rootView.bottomAnchor)
         ])
+    }
+
+    private func ensureSidebarHostingView() {
+        guard sidebarHostingView == nil else { return }
+        let hostingView = NSHostingView(rootView: SidebarView(model: sidebarModel))
+        hostingView.translatesAutoresizingMaskIntoConstraints = false
+        sidebarContainerView.addSubview(hostingView)
+        // Pin SwiftUI sidebar content at constant width to trailing edge so 150ms slide never squishes text.
+        NSLayoutConstraint.activate([
+            hostingView.trailingAnchor.constraint(equalTo: sidebarContainerView.trailingAnchor),
+            hostingView.topAnchor.constraint(equalTo: sidebarContainerView.topAnchor),
+            hostingView.bottomAnchor.constraint(equalTo: sidebarContainerView.bottomAnchor),
+            hostingView.widthAnchor.constraint(equalToConstant: Self.sidebarWidth)
+        ])
+        sidebarHostingView = hostingView
     }
 
     private func installSidebarToggleTitlebarAccessory() {

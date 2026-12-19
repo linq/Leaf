@@ -449,12 +449,10 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         guard !canvasItems.isEmpty else { return nil }
 
         var chosenItem: CanvasItem?
-        var chosenView: NSView?
         var bestDistance = CGFloat.greatestFiniteMagnitude
 
         for item in canvasItems {
-            guard let view = mountedViews[item.id] else { continue }
-            let frame = view.frame
+            guard let frame = mountedViews[item.id]?.frame ?? itemFrames[item.id] else { continue }
             let dist: CGFloat
             if docPoint.y < frame.minY {
                 dist = frame.minY - docPoint.y
@@ -466,12 +464,11 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
             if dist < bestDistance {
                 bestDistance = dist
                 chosenItem = item
-                chosenView = view
                 if dist == 0 { break }
             }
         }
 
-        guard let item = chosenItem, let view = chosenView else { return nil }
+        guard let item = chosenItem, let view = ensureMountedView(for: item) else { return nil }
         switch item {
         case .flowSegment(let segment):
             guard let flowView = view as? FlowTextView else {
@@ -500,8 +497,9 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         for item in canvasItems {
             guard case .heavyBlock(let block) = item,
                   case .table = block.kind,
-                  let tableView = mountedViews[item.id] as? TableBlockView,
-                  tableView.frame.contains(docPoint) else {
+                  let frame = mountedViews[item.id]?.frame ?? itemFrames[item.id],
+                  frame.contains(docPoint),
+                  let tableView = ensureMountedView(for: item) as? TableBlockView else {
                 continue
             }
             let tablePoint = tableView.convert(docPoint, from: documentContainer)

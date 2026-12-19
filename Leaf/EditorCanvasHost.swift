@@ -75,15 +75,26 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     let scrollView = NSScrollView()
-    let sourceEditorView = SourceModeEditorView()
-    let externalChangeBanner = ExternalChangeBannerView()
-    let findReplaceBar = FindReplaceBarView()
+    internal var _sourceEditorView: SourceModeEditorView?
+    internal var _externalChangeBanner: ExternalChangeBannerView?
+    internal var _findReplaceBar: FindReplaceBarView?
+    /// Created on first switch to Source Mode (or access) so rendered-mode windows never pay for a dormant NSTextView.
+    var sourceEditorView: SourceModeEditorView { ensureSourceEditorView() }
+    /// Created on first external conflict (or access) so normal windows never pay for hidden banner controls.
+    var externalChangeBanner: ExternalChangeBannerView { ensureExternalChangeBanner() }
+    /// Created on first Find/Replace invocation (or access) so windows never pay for 9 hidden bar controls.
+    var findReplaceBar: FindReplaceBarView { ensureFindReplaceBar() }
     internal let documentContainer = FlippedCanvasDocumentView()
     private var renderedTopConstraint: NSLayoutConstraint?
     private var sourceTopConstraint: NSLayoutConstraint?
     internal var findBarTopConstraint: NSLayoutConstraint?
     private(set) var canvasItems: [CanvasItem] = []
     internal var mountedViews: [UUID: NSView] = [:]
+    /// Document-container frame for every CanvasItem (both mounted and virtualized off-screen items).
+    internal var itemFrames: [UUID: NSRect] = [:]
+    private var cachedMeasuredHeights: [UUID: (width: CGFloat, height: CGFloat)] = [:]
+    private var isUpdatingVirtualization: Bool = false
+    private static let virtualizationItemThreshold: Int = 12
     internal var activeDragSelection: DragSelectionSession?
     internal var isRestoringResponder: Bool = false
     internal weak var preFindResponder: NSResponder?
@@ -181,17 +192,16 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
         registerForDraggedTypes([.fileURL, .png, .tiff])
         configureScrollView()
-        configureSourceModeAndBanner()
-        configureFindReplaceBar()
         observeAppearanceAndAccessibilityChanges()
         applyAppearancePreferences(relayout: false)
         reloadFromSession(caretPosition: session.selection?.focus, animated: false)
         if session.mode == .source {
-            sourceEditorView.loadSourceText(session.sourceText, preservingScrollAndSelection: false)
+            let sourceView = ensureSourceEditorView()
+            sourceView.loadSourceText(session.sourceText, preservingScrollAndSelection: false)
             scrollView.isHidden = true
             scrollView.alphaValue = 0
-            sourceEditorView.isHidden = false
-            sourceEditorView.alphaValue = 1
+            sourceView.isHidden = false
+            sourceView.alphaValue = 1
         }
     }
 
@@ -202,6 +212,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     func teardown() {
         dismissLinkPopover()
         dismissImagePopover(restoreFocus: false)
+        cachedMeasuredHeights.removeAll()
+
         for view in mountedViews.values {
             if let flowView = view as? FlowTextView {
                 flowView.teardownForRemoval()
@@ -213,9 +225,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             view.removeFromSuperview()
         }
         mountedViews.removeAll()
+        itemFrames.removeAll()
+        cachedMeasuredHeights.removeAll()
         canvasItems.removeAll()
         imagePipeline.cache.removeAll()
-        sourceEditorView.textView.textStorage?.setAttributedString(NSAttributedString())
+        _sourceEditorView?.textView.textStorage?.setAttributedString(NSAttributedString())
     }
 
     @available(*, unavailable)
@@ -227,7 +241,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let palette = appearanceStore.palette
         let preferences = appearanceStore.preferences
         let savedRenderedScroll = scrollView.contentView.bounds.origin
-        let savedSourceScroll = sourceEditorView.currentScrollOrigin
+        let savedSourceScroll = _sourceEditorView?.currentScrollOrigin
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -241,9 +255,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             self.layer?.backgroundColor = palette.canvasBackground.cgColor
         }
-        sourceEditorView.applyAppearance(palette: palette, preferences: preferences)
-        findReplaceBar.applyAppearance(palette: palette)
-        externalChangeBanner.applyAppearance(palette: palette)
+        _sourceEditorView?.applyAppearance(palette: palette, preferences: preferences)
+        _findReplaceBar?.applyAppearance(palette: palette)
+        _externalChangeBanner?.applyAppearance(palette: palette)
+
+        cachedMeasuredHeights.removeAll()
 
         for view in mountedViews.values {
             if let flowView = view as? FlowTextView {
@@ -266,8 +282,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             let clampedY = max(0, min(savedRenderedScroll.y, maxY))
             scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
             scrollView.reflectScrolledClipView(scrollView.contentView)
-            if session.mode == .source {
-                sourceEditorView.restoreScrollOrigin(savedSourceScroll)
+            if session.mode == .source, let savedSourceScroll {
+                _sourceEditorView?.restoreScrollOrigin(savedSourceScroll)
             }
         }
 
@@ -316,7 +332,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let firstResponderView = window?.firstResponder as? NSView
         let isResponderInSelf = firstResponderView?.isDescendant(of: self) == true
-        let isResponderInFindBar = firstResponderView?.isDescendant(of: findReplaceBar) == true
+        let isResponderInFindBar = _findReplaceBar.map { firstResponderView?.isDescendant(of: $0) == true } ?? false
         let isResponderInEditingCanvas = isResponderInSelf && !isResponderInFindBar
 
         if isResponderInSelf && handleFindKeyEquivalent(event) {
@@ -419,7 +435,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     internal func isAnyTextViewComposing() -> Bool {
-        if sourceEditorView.textView.hasMarkedText() {
+        if _sourceEditorView?.textView.hasMarkedText() == true {
             return true
         }
         if let firstTextView = window?.firstResponder as? NSTextView,
@@ -524,12 +540,17 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         sourceTopConstraint?.isActive = false
 
         if visible {
-            externalChangeBanner.isHidden = false
-            renderedTopConstraint = scrollView.topAnchor.constraint(equalTo: externalChangeBanner.bottomAnchor)
-            sourceTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: externalChangeBanner.bottomAnchor)
+            let banner = ensureExternalChangeBanner()
+            banner.isHidden = false
+            renderedTopConstraint = scrollView.topAnchor.constraint(equalTo: banner.bottomAnchor)
+            if let sourceView = _sourceEditorView {
+                sourceTopConstraint = sourceView.topAnchor.constraint(equalTo: banner.bottomAnchor)
+            }
         } else {
             renderedTopConstraint = scrollView.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
-            sourceTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
+            if let sourceView = _sourceEditorView {
+                sourceTopConstraint = sourceView.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
+            }
         }
         renderedTopConstraint?.isActive = true
         sourceTopConstraint?.isActive = true
@@ -537,35 +558,36 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
         let useAnimation = animated && !shouldReduceMotion()
         if visible {
+            let banner = ensureExternalChangeBanner()
             if useAnimation {
-                externalChangeBanner.alphaValue = 0
+                banner.alphaValue = 0
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = Self.transitionDuration
                     ctx.allowsImplicitAnimation = true
-                    externalChangeBanner.animator().alphaValue = 1
+                    banner.animator().alphaValue = 1
                     layoutSubtreeIfNeeded()
                 }
             } else {
-                externalChangeBanner.alphaValue = 1
+                banner.alphaValue = 1
                 layoutSubtreeIfNeeded()
             }
-        } else {
+        } else if let banner = _externalChangeBanner {
             if useAnimation {
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = Self.transitionDuration
                     ctx.allowsImplicitAnimation = true
-                    externalChangeBanner.animator().alphaValue = 0
+                    banner.animator().alphaValue = 0
                     layoutSubtreeIfNeeded()
                 }, completionHandler: { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self, !self.isExternalChangeBannerVisible else { return }
-                        self.externalChangeBanner.isHidden = true
-                        self.externalChangeBanner.alphaValue = 1
+                        self._externalChangeBanner?.isHidden = true
+                        self._externalChangeBanner?.alphaValue = 1
                     }
                 })
             } else {
-                externalChangeBanner.isHidden = true
-                externalChangeBanner.alphaValue = 1
+                banner.isHidden = true
+                banner.alphaValue = 1
                 layoutSubtreeIfNeeded()
             }
         }
@@ -622,7 +644,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         syncSelectionHighlights()
 
         if let cellSel = session.activeTableCellSelection,
-           let tableView = mountedViews[cellSel.blockID.rawValue] as? TableBlockView {
+           let tableView = ensureMountedView(forBlockID: cellSel.blockID) as? TableBlockView {
             tableView.restoreCellSelection(
                 at: cellSel.coordinate,
                 utf16Range: cellSel.utf16Range,
@@ -643,13 +665,14 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             switch item {
             case .flowSegment(let segment):
                 if segment.blocks.contains(where: { $0.id == selection.focus.blockID }),
-                   let flowView = mountedViews[segment.id] as? FlowTextView {
+                   let flowView = ensureMountedView(for: item) as? FlowTextView {
                     flowView.restoreSelection(selection, makeFirstResponder: makeFirstResponder)
                     return
                 }
             case .heavyBlock(let block):
                 guard block.id == selection.focus.blockID else { continue }
-                if let codeView = mountedViews[item.id] as? CodeBlockView {
+                let mounted = ensureMountedView(for: item)
+                if let codeView = mounted as? CodeBlockView {
                     let lower: Int
                     let upper: Int
                     if selection.anchor.blockID == block.id {
@@ -660,7 +683,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                         upper = selection.focus.utf16Offset
                     }
                     codeView.restoreSelection(utf16Range: lower..<upper, makeFirstResponder: makeFirstResponder)
-                } else if let htmlView = mountedViews[item.id] as? HTMLBlockView {
+                } else if let htmlView = mounted as? HTMLBlockView {
                     let lower: Int
                     let upper: Int
                     if selection.anchor.blockID == block.id {
@@ -671,7 +694,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                         upper = selection.focus.utf16Offset
                     }
                     htmlView.restoreSelection(utf16Range: lower..<upper, makeFirstResponder: makeFirstResponder)
-                } else if makeFirstResponder, let heavyView = mountedViews[item.id] as? HeavyBlockViewProtocol {
+                } else if makeFirstResponder, let heavyView = mounted as? HeavyBlockViewProtocol {
                     heavyView.focusFromAbove()
                 }
                 return
@@ -684,12 +707,12 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             switch item {
             case .flowSegment(let segment):
                 if segment.blocks.contains(where: { $0.id == blockID }),
-                   let flowView = mountedViews[segment.id] as? FlowTextView {
+                   let flowView = ensureMountedView(for: item) as? FlowTextView {
                     window?.makeFirstResponder(flowView)
                     return
                 }
             case .heavyBlock(let block):
-                guard block.id == blockID, let heavyView = mountedViews[item.id] as? HeavyBlockViewProtocol else {
+                guard block.id == blockID, let heavyView = ensureMountedView(for: item) as? HeavyBlockViewProtocol else {
                     continue
                 }
                 window?.makeFirstResponder(heavyView.focusableResponderView)
@@ -716,6 +739,269 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         onUserEdit?()
     }
 
+    private var shouldVirtualizeOffscreenItems: Bool {
+        canvasItems.count > Self.virtualizationItemThreshold
+    }
+
+    private func unmountView(forID id: UUID) {
+        guard let view = mountedViews.removeValue(forKey: id) else { return }
+        if let imagePopover = imagePopoverSession, imagePopover.model.blockID.rawValue == id {
+            dismissImagePopover(restoreFocus: false)
+        }
+        if let flowView = view as? FlowTextView {
+            flowView.teardownForRemoval()
+        } else if let imageView = view as? ImageBlockView {
+            imageView.teardownForRemoval()
+        } else if let htmlView = view as? HTMLBlockView {
+            htmlView.teardownForRemoval()
+        }
+        view.removeFromSuperview()
+    }
+
+    private func pinnedItemIDs(for items: [CanvasItem], caretPosition: DocumentPosition?) -> Set<UUID> {
+        var pinned: Set<UUID> = []
+        if let first = items.first {
+            pinned.insert(first.id)
+        }
+        var targetBlocks: Set<BlockID> = []
+        if let caretPosition {
+            targetBlocks.insert(caretPosition.blockID)
+        }
+        if let sel = session.selection {
+            targetBlocks.insert(sel.anchor.blockID)
+            targetBlocks.insert(sel.focus.blockID)
+        }
+        if let cellSel = session.activeTableCellSelection {
+            targetBlocks.insert(cellSel.blockID)
+        }
+        if let drag = activeDragSelection {
+            targetBlocks.insert(drag.anchorPosition.blockID)
+            if let tableCell = drag.startedInTableCell {
+                targetBlocks.insert(tableCell.blockID)
+            }
+        }
+        if let imagePopover = imagePopoverSession {
+            pinned.insert(imagePopover.model.blockID.rawValue)
+        }
+        if let linkPopover = linkPopoverSession {
+            targetBlocks.insert(linkPopover.model.targetSelection.anchor.blockID)
+            targetBlocks.insert(linkPopover.model.targetSelection.focus.blockID)
+        }
+        if let responderView = window?.firstResponder as? NSView {
+            for (id, view) in mountedViews where responderView === view || responderView.isDescendant(of: view) {
+                pinned.insert(id)
+                break
+            }
+        }
+        for item in items {
+            switch item {
+            case .flowSegment(let segment):
+                if !targetBlocks.isEmpty && segment.blocks.contains(where: { targetBlocks.contains($0.id) }) {
+                    pinned.insert(segment.id)
+                }
+            case .heavyBlock(let block):
+                if case .image = block.kind {
+                    // ImageBlockView already unloads off-screen bitmaps via setNearViewport(false).
+                    pinned.insert(item.id)
+                } else if targetBlocks.contains(block.id) {
+                    pinned.insert(item.id)
+                }
+            }
+        }
+        return pinned
+    }
+
+    private func activeViewportRect(fallbackWidth: CGFloat) -> NSRect {
+        let visible = scrollView.contentView.bounds
+        if visible.height > 1 {
+            return visible
+        }
+        return NSRect(x: 0, y: 0, width: fallbackWidth, height: max(680, bounds.height))
+    }
+
+    private func mountWindowRect(for visibleRect: NSRect) -> NSRect {
+        let preloadMargin = min(900, max(500, visibleRect.height * 0.9))
+        return visibleRect.insetBy(dx: 0, dy: -preloadMargin)
+    }
+
+    private func unmountWindowRect(for visibleRect: NSRect) -> NSRect {
+        let preloadMargin = min(900, max(500, visibleRect.height * 0.9))
+        return visibleRect.insetBy(dx: 0, dy: -(preloadMargin + 400))
+    }
+
+    private func estimatedHeight(for item: CanvasItem, contentWidth: CGFloat) -> CGFloat {
+        switch item {
+        case .heavyBlock(let block):
+            switch block.kind {
+            case .thematicBreak:
+                return 18
+            case .table(let data):
+                let colCount = max(1, data.columnCount)
+                let colWidth = max(48, (contentWidth - 2) / CGFloat(colCount) - 26)
+                let charWidth = max(6.5, CGFloat(editorPreferences.tableBodyFontSize) * 0.56)
+                let charsPerLine = max(8, floor(colWidth / charWidth))
+                let lineHeight = CGFloat(editorPreferences.tableBodyFontSize) * 1.3
+                var gridHeight: CGFloat = 0
+                for r in 0..<data.rowCount {
+                    let cells = r == 0 ? data.headers : data.rows[r - 1]
+                    var maxLines: CGFloat = 1
+                    for cell in cells {
+                        let count = CGFloat(cell.plainText.count)
+                        if count > charsPerLine {
+                            maxLines = max(maxLines, ceil(count / charsPerLine))
+                        }
+                    }
+                    gridHeight += max(36, ceil(maxLines * lineHeight) + 16)
+                }
+                return 24 + max(34, gridHeight) + 2
+            case .codeBlock:
+                let lineHeight = CGFloat(editorPreferences.codeBlockLineHeight)
+                let lineCount = max(1, block.plainText.split(separator: "\n", omittingEmptySubsequences: false).count)
+                return max(lineHeight + 20, ceil(CGFloat(lineCount) * lineHeight) + 20)
+            case .image:
+                return 192
+            case .htmlBlock:
+                let lineCount = max(1, block.plainText.split(separator: "\n", omittingEmptySubsequences: false).count)
+                return max(44, ceil(CGFloat(lineCount) * 20) + 16)
+            default:
+                return 40
+            }
+        case .flowSegment(let segment):
+            let bodyFontSize = CGFloat(editorPreferences.fontSize)
+            let bodyLineHeight = bodyFontSize * CGFloat(editorPreferences.lineHeightMultiple)
+            let headingLineMult = CGFloat(editorPreferences.headingLineHeightMultiple)
+            let charWidth = max(6.5, bodyFontSize * 0.54)
+            var totalHeight: CGFloat = 4
+            for (idx, block) in segment.blocks.enumerated() {
+                let blockLineHeight: CGFloat
+                let blockCharWidth: CGFloat
+                let indent: CGFloat
+                switch block.kind {
+                case .heading(let level):
+                    let size = CGFloat(editorPreferences.headingFontSize(level: level))
+                    blockLineHeight = size * headingLineMult
+                    blockCharWidth = max(7.0, size * 0.56)
+                    indent = 0
+                case .listItem(_, let depth):
+                    blockLineHeight = bodyLineHeight
+                    blockCharWidth = charWidth
+                    indent = CGFloat(depth + 1) * 24
+                case .blockquote(let depth):
+                    blockLineHeight = bodyLineHeight
+                    blockCharWidth = charWidth
+                    indent = CGFloat(max(1, depth)) * 18
+                default:
+                    blockLineHeight = bodyLineHeight
+                    blockCharWidth = charWidth
+                    indent = 0
+                }
+                let usableWidth = max(80, contentWidth - indent)
+                let charsPerLine = max(12, floor(usableWidth / blockCharWidth))
+                let textCount = CGFloat(block.plainText.count)
+                let lines = max(1, ceil(max(1, textCount) / charsPerLine))
+                totalHeight += lines * blockLineHeight
+                if idx + 1 < segment.blocks.count {
+                    totalHeight += 12
+                }
+            }
+            return max(36, ceil(totalHeight))
+        }
+    }
+
+    private func resolvedHeight(for item: CanvasItem, contentWidth: CGFloat) -> CGFloat {
+        if let view = mountedViews[item.id] {
+            let h = measureMountedViewHeight(view, forWidth: contentWidth)
+            cachedMeasuredHeights[item.id] = (contentWidth, h)
+            return h
+        }
+        if let cached = cachedMeasuredHeights[item.id], abs(cached.width - contentWidth) <= 0.5 {
+            return cached.height
+        }
+        return estimatedHeight(for: item, contentWidth: contentWidth)
+    }
+
+    private func measureMountedViewHeight(_ view: NSView, forWidth contentWidth: CGFloat) -> CGFloat {
+        if let flowView = view as? FlowTextView {
+            return flowView.computeRequiredHeight(forWidth: contentWidth)
+        } else if let heavyView = view as? HeavyBlockViewProtocol {
+            return heavyView.computeRequiredHeight(forWidth: contentWidth)
+        } else {
+            return max(28, view.intrinsicContentSize.height)
+        }
+    }
+
+    @discardableResult
+    internal func ensureMountedView(for item: CanvasItem, caretPosition: DocumentPosition? = nil) -> NSView? {
+        if let existing = mountedViews[item.id] {
+            return existing
+        }
+        let created: NSView?
+        switch item {
+        case .flowSegment(let segment):
+            let flowView = makeFlowTextView(for: segment)
+            if let caretPosition, segment.blocks.contains(where: { $0.id == caretPosition.blockID }) {
+                flowView.apply(segment: segment, caretPosition: caretPosition, deferLayout: true)
+            }
+            created = flowView
+        case .heavyBlock(let block):
+            created = makeHeavyBlockView(for: block)
+        }
+        guard let view = created else { return nil }
+        documentContainer.addSubview(view)
+        mountedViews[item.id] = view
+
+        let (_, contentWidth) = currentContentWidth()
+        let exactHeight = measureMountedViewHeight(view, forWidth: contentWidth)
+        cachedMeasuredHeights[item.id] = (contentWidth, exactHeight)
+
+        if let existingFrame = itemFrames[item.id] {
+            view.frame = NSRect(x: existingFrame.minX, y: existingFrame.minY, width: existingFrame.width, height: exactHeight)
+            (view as? FlowTextView)?.refreshViewportLayout()
+            if abs(exactHeight - existingFrame.height) > 0.5 {
+                reconcileFramesAfterHeightUpdate(adjustingScrollAboveViewport: false)
+            }
+        } else {
+            layoutCanvasItems(animated: false, newlyInserted: [])
+        }
+        syncSelectionHighlightsForMountedView(view, item: item)
+        syncFindHighlightsForMountedView(view, item: item)
+        return view
+    }
+
+    @discardableResult
+    internal func ensureMountedView(forBlockID blockID: BlockID) -> NSView? {
+        for item in canvasItems {
+            switch item {
+            case .flowSegment(let segment):
+                if segment.blocks.contains(where: { $0.id == blockID }) {
+                    return ensureMountedView(for: item)
+                }
+            case .heavyBlock(let block):
+                if block.id == blockID {
+                    return ensureMountedView(for: item)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func syncSelectionHighlightsForMountedView(_ view: NSView, item: CanvasItem) {
+        switch item {
+        case .flowSegment(let segment):
+            guard let flowView = view as? FlowTextView else { return }
+            let range = session.usesCanvasCrossSegmentHighlight
+                ? session.flowSegmentSelectedRange(for: segment)
+                : nil
+            flowView.setCrossBlockSelectedRange(range)
+        case .heavyBlock(let block):
+            guard let heavyView = view as? HeavyBlockViewProtocol else { return }
+            let highlight: BlockSelectionHighlight = session.usesCanvasCrossSegmentHighlight
+                ? session.selectionHighlight(forBlockID: block.id)
+                : .none
+            heavyView.setCrossBlockSelection(highlight)
+        }
+    }
+
     func reloadFromSession(
         caretPosition: DocumentPosition? = nil,
         animated: Bool = false,
@@ -726,61 +1012,104 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let newIDSet = Set(newItems.map(\.id))
 
         // Remove views whose CanvasItem no longer exists.
-        for (id, view) in mountedViews where !newIDSet.contains(id) {
-            if let imagePopover = imagePopoverSession, imagePopover.model.blockID.rawValue == id {
-                dismissImagePopover(restoreFocus: false)
-            }
-            if let flowView = view as? FlowTextView {
-                flowView.teardownForRemoval()
-            } else if let imageView = view as? ImageBlockView {
-                imageView.teardownForRemoval()
-            } else if let htmlView = view as? HTMLBlockView {
-                htmlView.teardownForRemoval()
-            }
-            view.removeFromSuperview()
-            mountedViews.removeValue(forKey: id)
+        for id in Array(mountedViews.keys) where !newIDSet.contains(id) {
+            unmountView(forID: id)
+        }
+        for id in Array(cachedMeasuredHeights.keys) where !newIDSet.contains(id) {
+            cachedMeasuredHeights.removeValue(forKey: id)
+        }
+        for id in Array(itemFrames.keys) where !newIDSet.contains(id) {
+            itemFrames.removeValue(forKey: id)
         }
 
+        let virtualize = newItems.count > Self.virtualizationItemThreshold
+        let (viewportWidth, contentWidth) = currentContentWidth()
+        let originX = floor((viewportWidth - contentWidth) / 2)
+        let visibleRect = activeViewportRect(fallbackWidth: viewportWidth)
+        let mountRect = mountWindowRect(for: visibleRect)
+        let unmountRect = unmountWindowRect(for: visibleRect)
+        let pinned = virtualize ? pinnedItemIDs(for: newItems, caretPosition: caretPosition) : []
+
         var newlyInserted: [NSView] = []
-        for item in newItems {
-            switch item {
-            case .flowSegment(let segment):
-                let targetCaret: DocumentPosition? = caretPosition.flatMap { pos in
-                    segment.blocks.contains(where: { $0.id == pos.blockID }) ? pos : nil
-                }
-                if let existing = mountedViews[segment.id] as? FlowTextView {
-                    existing.apply(segment: segment, caretPosition: targetCaret)
-                } else {
-                    let flowView = makeFlowTextView(for: segment)
-                    documentContainer.addSubview(flowView)
-                    mountedViews[segment.id] = flowView
-                    newlyInserted.append(flowView)
-                    if let targetCaret {
-                        flowView.apply(segment: segment, caretPosition: targetCaret)
+        var estimatedY = topPadding
+        var estimatedHeights: [(item: CanvasItem, height: CGFloat)] = []
+        estimatedHeights.reserveCapacity(newItems.count)
+
+        autoreleasepool {
+            for (idx, item) in newItems.enumerated() {
+                if let existing = mountedViews[item.id] {
+                    switch item {
+                    case .flowSegment(let segment):
+                        let targetCaret: DocumentPosition? = caretPosition.flatMap { pos in
+                            segment.blocks.contains(where: { $0.id == pos.blockID }) ? pos : nil
+                        }
+                        (existing as? FlowTextView)?.apply(segment: segment, caretPosition: targetCaret)
+                    case .heavyBlock(let block):
+                        (existing as? HeavyBlockViewProtocol)?.update(with: block)
                     }
+                    cachedMeasuredHeights.removeValue(forKey: item.id)
                 }
 
-            case .heavyBlock(let block):
-                if let existing = mountedViews[block.id.rawValue] as? HeavyBlockViewProtocol {
-                    existing.update(with: block)
-                } else if let heavyView = makeHeavyBlockView(for: block) {
-                    documentContainer.addSubview(heavyView)
-                    mountedViews[block.id.rawValue] = heavyView
-                    newlyInserted.append(heavyView)
+                let h: CGFloat
+                if let existing = mountedViews[item.id] {
+                    h = measureMountedViewHeight(existing, forWidth: contentWidth)
+                    cachedMeasuredHeights[item.id] = (contentWidth, h)
+                } else if let cached = cachedMeasuredHeights[item.id], abs(cached.width - contentWidth) <= 0.5 {
+                    h = cached.height
+                } else {
+                    h = estimatedHeight(for: item, contentWidth: contentWidth)
+                }
+
+                let provisionalFrame = NSRect(x: originX, y: estimatedY, width: contentWidth, height: h)
+                let shouldBeMounted = !virtualize || pinned.contains(item.id) || provisionalFrame.intersects(mountRect)
+                let shouldUnmount = virtualize && !pinned.contains(item.id) && !provisionalFrame.intersects(unmountRect)
+
+                var finalHeight = h
+                if mountedViews[item.id] == nil && shouldBeMounted {
+                    let created: NSView?
+                    switch item {
+                    case .flowSegment(let segment):
+                        let targetCaret: DocumentPosition? = caretPosition.flatMap { pos in
+                            segment.blocks.contains(where: { $0.id == pos.blockID }) ? pos : nil
+                        }
+                        let flowView = makeFlowTextView(for: segment)
+                        if let targetCaret {
+                            flowView.apply(segment: segment, caretPosition: targetCaret, deferLayout: true)
+                        }
+                        created = flowView
+                    case .heavyBlock(let block):
+                        created = makeHeavyBlockView(for: block)
+                    }
+                    if let view = created {
+                        documentContainer.addSubview(view)
+                        mountedViews[item.id] = view
+                        newlyInserted.append(view)
+                        finalHeight = measureMountedViewHeight(view, forWidth: contentWidth)
+                        cachedMeasuredHeights[item.id] = (contentWidth, finalHeight)
+                    }
+                } else if mountedViews[item.id] != nil && shouldUnmount {
+                    unmountView(forID: item.id)
+                }
+
+                estimatedHeights.append((item, finalHeight))
+                estimatedY += finalHeight
+                if idx + 1 < newItems.count {
+                    estimatedY += interItemGap(between: item, and: newItems[idx + 1])
                 }
             }
         }
 
         canvasItems = newItems
         let structureChanged = previousIDs != newItems.map(\.id)
-        let (_, contentWidth) = currentContentWidth()
-        let precomputedHeights = computeMountedItemHeights(forWidth: contentWidth)
-        let heightChanged = !previousIDs.isEmpty && precomputedHeights.contains { abs($0.view.frame.height - $0.height) > 1.0 }
+        let heightChanged = !previousIDs.isEmpty && estimatedHeights.contains { entry in
+            guard let view = mountedViews[entry.item.id] else { return false }
+            return abs(view.frame.height - entry.height) > 1.0
+        }
         let shouldAnimate = !suppressImplicitAnimation && (animated || (!previousIDs.isEmpty && (structureChanged || heightChanged)))
         layoutCanvasItems(
             animated: shouldAnimate,
             newlyInserted: newlyInserted,
-            precomputedHeights: precomputedHeights
+            precomputedHeights: estimatedHeights
         )
 
         if let caretPosition {
@@ -835,54 +1164,76 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         handleCanvasScrollDidChange()
     }
 
-    private func configureSourceModeAndBanner() {
-        sourceEditorView.translatesAutoresizingMaskIntoConstraints = false
-        sourceEditorView.isHidden = true
-        sourceEditorView.onSourceTextChanged = { [weak self] text in
+    internal func ensureSourceEditorView() -> SourceModeEditorView {
+        if let existing = _sourceEditorView {
+            return existing
+        }
+        let sourceView = SourceModeEditorView()
+        sourceView.translatesAutoresizingMaskIntoConstraints = false
+        sourceView.isHidden = session.mode != .source
+        sourceView.onSourceTextChanged = { [weak self] text in
             guard let self else { return }
             if self.session.updateSourceText(text) {
                 self.notifyOutlineDidChange()
                 self.notifyDocumentDidMutate()
             }
         }
-        sourceEditorView.onComposingChanged = { [weak self] composing in
+        sourceView.onComposingChanged = { [weak self] composing in
             self?.session.setComposing(composing)
         }
-        sourceEditorView.onViewportOrSelectionChanged = { [weak self] utf16Offset, isAtBottom in
+        sourceView.onViewportOrSelectionChanged = { [weak self] utf16Offset, isAtBottom in
             self?.handleSourceViewportOrSelectionChange(utf16Offset: utf16Offset, isAtBottom: isAtBottom)
         }
-        sourceEditorView.highlightSpansProvider = { [weak self] in
+        sourceView.highlightSpansProvider = { [weak self] in
             self?.session.sourceHighlightSpans() ?? []
         }
-        sourceEditorView.onOpenDroppedMarkdownURLs = { [weak self] urls in
+        sourceView.onOpenDroppedMarkdownURLs = { [weak self] urls in
             self?.openDroppedMarkdownURLs(urls)
         }
-        addSubview(sourceEditorView)
+        sourceView.applyAppearance(palette: themePalette, preferences: editorPreferences)
+        addSubview(sourceView, positioned: .above, relativeTo: scrollView)
 
-        let srcTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
+        let topAnchorTarget = (isExternalChangeBannerVisible ? _externalChangeBanner?.bottomAnchor : nil)
+            ?? safeAreaLayoutGuide.topAnchor
+        let srcTopConstraint = sourceView.topAnchor.constraint(equalTo: topAnchorTarget)
         sourceTopConstraint = srcTopConstraint
         NSLayoutConstraint.activate([
-            sourceEditorView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            sourceEditorView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            sourceView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            sourceView.trailingAnchor.constraint(equalTo: trailingAnchor),
             srcTopConstraint,
-            sourceEditorView.bottomAnchor.constraint(equalTo: bottomAnchor)
+            sourceView.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
+        _sourceEditorView = sourceView
+        return sourceView
+    }
 
-        externalChangeBanner.translatesAutoresizingMaskIntoConstraints = false
-        externalChangeBanner.isHidden = true
-        externalChangeBanner.onReloadDiskVersion = { [weak self] in
+    internal func ensureExternalChangeBanner() -> ExternalChangeBannerView {
+        if let existing = _externalChangeBanner {
+            return existing
+        }
+        let banner = ExternalChangeBannerView()
+        banner.translatesAutoresizingMaskIntoConstraints = false
+        banner.isHidden = !isExternalChangeBannerVisible
+        banner.onReloadDiskVersion = { [weak self] in
             self?.onReloadExternalDiskVersion?()
         }
-        externalChangeBanner.onKeepCurrentEdits = { [weak self] in
+        banner.onKeepCurrentEdits = { [weak self] in
             self?.onKeepCurrentEdits?()
         }
-        addSubview(externalChangeBanner)
+        banner.applyAppearance(palette: themePalette)
+        if let findBar = _findReplaceBar {
+            addSubview(banner, positioned: .below, relativeTo: findBar)
+        } else {
+            addSubview(banner)
+        }
 
         NSLayoutConstraint.activate([
-            externalChangeBanner.leadingAnchor.constraint(equalTo: leadingAnchor),
-            externalChangeBanner.trailingAnchor.constraint(equalTo: trailingAnchor),
-            externalChangeBanner.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
+            banner.leadingAnchor.constraint(equalTo: leadingAnchor),
+            banner.trailingAnchor.constraint(equalTo: trailingAnchor),
+            banner.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
         ])
+        _externalChangeBanner = banner
+        return banner
     }
 
     // MARK: - View Factories
@@ -1338,15 +1689,20 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     func headingVerticalOffset(for blockID: BlockID) -> CGFloat? {
         for item in canvasItems {
             guard case .flowSegment(let segment) = item,
-                  segment.blocks.contains(where: { $0.id == blockID }),
-                  let flowView = mountedViews[segment.id] as? FlowTextView else {
+                  let blockIndex = segment.blocks.firstIndex(where: { $0.id == blockID }) else {
                 continue
             }
-            let localRect = flowView.boundingRect(
-                for: .collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0))
-            )
-            let docRect = flowView.convert(localRect, to: documentContainer)
-            return docRect.minY
+            if let flowView = mountedViews[segment.id] as? FlowTextView {
+                let localRect = flowView.boundingRect(
+                    for: .collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0))
+                )
+                let docRect = flowView.convert(localRect, to: documentContainer)
+                return docRect.minY
+            }
+            if let frame = itemFrames[segment.id] {
+                let fraction = CGFloat(blockIndex) / CGFloat(max(1, segment.blocks.count))
+                return frame.minY + frame.height * fraction
+            }
         }
         return nil
     }
@@ -1404,6 +1760,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             return false
         }
 
+        _ = ensureMountedView(forBlockID: blockID)
         layoutCanvasItems(animated: false, newlyInserted: [])
         let headingY = headingVerticalOffset(for: blockID) ?? 0
         let maxY = max(0, documentContainer.frame.height - scrollView.contentSize.height)
@@ -1468,11 +1825,36 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             cachedHeadingOffsets = []
             return
         }
+        let headingIDs = Set(cachedOutline.items.map(\.id))
+        var offsetByID: [BlockID: Double] = [:]
+        offsetByID.reserveCapacity(cachedOutline.items.count)
+
+        for item in canvasItems {
+            guard case .flowSegment(let segment) = item else { continue }
+            var segmentHeadingIDs: Set<BlockID> = []
+            for block in segment.blocks where headingIDs.contains(block.id) {
+                segmentHeadingIDs.insert(block.id)
+            }
+            guard !segmentHeadingIDs.isEmpty else { continue }
+            if let flowView = mountedViews[segment.id] as? FlowTextView {
+                let baseY = flowView.frame.minY
+                for (blockID, localY) in flowView.blockTopOffsets(for: segmentHeadingIDs) {
+                    offsetByID[blockID] = Double(baseY + localY)
+                }
+            } else if let frame = itemFrames[segment.id] {
+                let count = max(1, segment.blocks.count)
+                for (idx, block) in segment.blocks.enumerated() where segmentHeadingIDs.contains(block.id) {
+                    let fraction = CGFloat(idx) / CGFloat(count)
+                    offsetByID[block.id] = Double(frame.minY + frame.height * fraction)
+                }
+            }
+        }
+
         var offsets: [(BlockID, Double)] = []
         offsets.reserveCapacity(cachedOutline.items.count)
         for item in cachedOutline.items {
-            if let y = headingVerticalOffset(for: item.id) {
-                offsets.append((item.id, Double(y)))
+            if let y = offsetByID[item.id] {
+                offsets.append((item.id, y))
             }
         }
         cachedHeadingOffsets = offsets
@@ -1488,6 +1870,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
     private func handleCanvasScrollDidChange() {
         guard session.mode == .rendered else { return }
+        updateViewportVirtualization()
         updateImageViewportVisibility()
         guard !isProgrammaticOutlineScrolling else { return }
         let currentY = scrollView.contentView.bounds.minY
@@ -1505,13 +1888,17 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     private func updateImageViewportVisibility() {
         let visibleRect = scrollView.contentView.bounds
         guard visibleRect.height > 1 else {
-            for view in mountedViews.values {
+            cachedMeasuredHeights.removeAll()
+
+        for view in mountedViews.values {
                 (view as? ImageBlockView)?.setNearViewport(true)
             }
             return
         }
         let preloadMargin = min(600, max(320, visibleRect.height))
         let activeRect = visibleRect.insetBy(dx: 0, dy: -preloadMargin)
+        cachedMeasuredHeights.removeAll()
+
         for view in mountedViews.values {
             guard let imageView = view as? ImageBlockView else { continue }
             imageView.setNearViewport(imageView.frame.intersects(activeRect))
@@ -1829,7 +2216,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     func focusCanvasItem(at index: Int, fromAbove: Bool) {
         guard index >= 0 && index < canvasItems.count else { return }
         let item = canvasItems[index]
-        guard let view = mountedViews[item.id] else { return }
+        guard let view = ensureMountedView(for: item) else { return }
 
         switch item {
         case .flowSegment(let segment):
@@ -1878,7 +2265,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             switch item {
             case .flowSegment(let segment):
                 if segment.blocks.contains(where: { $0.id == position.blockID }),
-                   let flowView = mountedViews[segment.id] as? FlowTextView {
+                   let flowView = ensureMountedView(for: item) as? FlowTextView {
                     if forceResponderTransfer || window?.firstResponder !== flowView {
                         flowView.focus(at: position)
                     }
@@ -1886,7 +2273,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 }
             case .heavyBlock(let block):
                 if block.id == position.blockID {
-                    if let tableView = mountedViews[item.id] as? TableBlockView {
+                    let mounted = ensureMountedView(for: item)
+                    if let tableView = mounted as? TableBlockView {
                         let targetCoord: TableCellCoordinate
                         let targetOffset: Int
                         if let cellSel = session.activeTableCellSelection, cellSel.blockID == block.id {
@@ -1900,20 +2288,20 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                         if forceResponderTransfer || !responderInTable {
                             tableView.focusCell(at: targetCoord, utf16Offset: targetOffset)
                         }
-                    } else if let codeView = mountedViews[item.id] as? CodeBlockView {
+                    } else if let codeView = mounted as? CodeBlockView {
                         let shouldTransfer = forceResponderTransfer || window?.firstResponder !== codeView.codeTextView
                         codeView.restoreSelection(
                             utf16Range: position.utf16Offset..<position.utf16Offset,
                             makeFirstResponder: shouldTransfer
                         )
-                    } else if let htmlView = mountedViews[item.id] as? HTMLBlockView {
+                    } else if let htmlView = mounted as? HTMLBlockView {
                         if window != nil && (forceResponderTransfer || window?.firstResponder !== htmlView.htmlTextView) {
                             htmlView.restoreSelection(
                                 utf16Range: position.utf16Offset..<position.utf16Offset,
                                 makeFirstResponder: true
                             )
                         }
-                    } else if let heavyView = mountedViews[item.id] as? HeavyBlockViewProtocol {
+                    } else if let heavyView = mounted as? HeavyBlockViewProtocol {
                         if forceResponderTransfer || window?.firstResponder !== heavyView.focusableResponderView {
                             heavyView.focusFromAbove()
                         }
@@ -1939,62 +2327,180 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         return (viewportWidth, contentWidth)
     }
 
-    private func computeMountedItemHeights(forWidth contentWidth: CGFloat) -> [(view: NSView, height: CGFloat)] {
-        var result: [(view: NSView, height: CGFloat)] = []
+    private func computeItemHeights(forWidth contentWidth: CGFloat) -> [(item: CanvasItem, height: CGFloat)] {
+        var result: [(item: CanvasItem, height: CGFloat)] = []
         result.reserveCapacity(canvasItems.count)
         for item in canvasItems {
-            guard let view = mountedViews[item.id] else { continue }
-            let height: CGFloat
-            if let flowView = view as? FlowTextView {
-                height = flowView.computeRequiredHeight(forWidth: contentWidth)
-            } else if let heavyView = view as? HeavyBlockViewProtocol {
-                height = heavyView.computeRequiredHeight(forWidth: contentWidth)
-            } else {
-                height = max(28, view.intrinsicContentSize.height)
-            }
-            result.append((view, height))
+            result.append((item, resolvedHeight(for: item, contentWidth: contentWidth)))
         }
         return result
     }
 
-    private func interItemGap(between previous: NSView, and next: NSView) -> CGFloat {
+    private func interItemGap(between previous: CanvasItem, and next: CanvasItem) -> CGFloat {
         // ThematicBreakView is 18pt tall (8pt top + 2pt bar + 8pt bottom).
         // With FlowTextView's 2pt vertical inset, a 6pt gap puts ~16pt above and below the 2pt line
         // (or ~8pt below an H1/H2 underline), matching Typora's 16px collapsed HR margin.
-        if previous is ThematicBreakView || next is ThematicBreakView {
+        if case .heavyBlock(let prevBlock) = previous, case .thematicBreak = prevBlock.kind {
+            return 6
+        }
+        if case .heavyBlock(let nextBlock) = next, case .thematicBreak = nextBlock.kind {
             return 6
         }
         // TableBlockView reserves a 24pt transparent strip above its grid for its floating toolbar.
         // Overlap above the grid so the visible table top border sits at a compact ~16pt margin
         // below preceding text (matching Typora) while hitTest passes clicks through when hidden.
-        if next is TableBlockView {
-            return previous is FlowTextView ? -18 : -8
+        if case .heavyBlock(let nextBlock) = next, case .table = nextBlock.kind {
+            if case .flowSegment = previous {
+                return -18
+            }
+            return -8
+        }
+        // Adjacent chunked FlowSegments should keep the exact same paragraph spacing as blocks inside one FlowTextView.
+        // Each FlowTextView already adds 2pt top and 2pt bottom textContainerInset (4pt total).
+        if case .flowSegment(let prevSeg) = previous,
+           case .flowSegment(let nextSeg) = next,
+           let prevLast = prevSeg.blocks.last,
+           let nextFirst = nextSeg.blocks.first {
+            let desired = FlowTextView.collapsedParagraphSpacing(from: prevLast.kind, to: nextFirst.kind)
+            return max(0, desired - 4)
         }
         return segmentGap
+    }
+
+    private func updateViewportVirtualization() {
+        guard shouldVirtualizeOffscreenItems, !isUpdatingVirtualization else { return }
+        let visibleRect = scrollView.contentView.bounds
+        guard visibleRect.height > 1 else { return }
+
+        isUpdatingVirtualization = true
+        defer { isUpdatingVirtualization = false }
+
+        let mountRect = mountWindowRect(for: visibleRect)
+        let unmountRect = unmountWindowRect(for: visibleRect)
+        let pinned = pinnedItemIDs(for: canvasItems, caretPosition: nil)
+        let (_, contentWidth) = currentContentWidth()
+
+        var didChangeHeights = false
+        var didMountOrUnmount = false
+
+        autoreleasepool {
+            for id in Array(mountedViews.keys) {
+                guard !pinned.contains(id) else { continue }
+                if let frame = itemFrames[id], !frame.intersects(unmountRect) {
+                    unmountView(forID: id)
+                    didMountOrUnmount = true
+                }
+            }
+
+            for item in canvasItems {
+                guard mountedViews[item.id] == nil else { continue }
+                guard let frame = itemFrames[item.id] else { continue }
+                guard pinned.contains(item.id) || frame.intersects(mountRect) else { continue }
+
+                let created: NSView?
+                switch item {
+                case .flowSegment(let segment):
+                    created = makeFlowTextView(for: segment)
+                case .heavyBlock(let block):
+                    created = makeHeavyBlockView(for: block)
+                }
+                guard let view = created else { continue }
+                documentContainer.addSubview(view)
+                mountedViews[item.id] = view
+                didMountOrUnmount = true
+
+                let exactHeight = measureMountedViewHeight(view, forWidth: contentWidth)
+                cachedMeasuredHeights[item.id] = (contentWidth, exactHeight)
+                view.frame = NSRect(x: frame.minX, y: frame.minY, width: frame.width, height: exactHeight)
+                view.alphaValue = 1.0
+                (view as? FlowTextView)?.refreshViewportLayout()
+                syncSelectionHighlightsForMountedView(view, item: item)
+                syncFindHighlightsForMountedView(view, item: item)
+
+                if abs(exactHeight - frame.height) > 0.5 {
+                    didChangeHeights = true
+                }
+            }
+        }
+
+        if didChangeHeights {
+            reconcileFramesAfterHeightUpdate(adjustingScrollAboveViewport: true)
+        } else if didMountOrUnmount {
+            rebuildCachedHeadingOffsets()
+        }
+    }
+
+    private func reconcileFramesAfterHeightUpdate(adjustingScrollAboveViewport: Bool) {
+        let (viewportWidth, contentWidth) = currentContentWidth()
+        let originX = floor((viewportWidth - contentWidth) / 2)
+        let visibleTop = scrollView.contentView.bounds.minY
+
+        var aboveViewportDeltaY: CGFloat = 0
+        var y = topPadding
+        var newFrames: [UUID: NSRect] = [:]
+        newFrames.reserveCapacity(canvasItems.count)
+
+        for (idx, item) in canvasItems.enumerated() {
+            let h = resolvedHeight(for: item, contentWidth: contentWidth)
+            let newRect = NSRect(x: originX, y: y, width: contentWidth, height: h)
+            if adjustingScrollAboveViewport, let oldRect = itemFrames[item.id], oldRect.maxY <= visibleTop + 0.5 {
+                aboveViewportDeltaY += (h - oldRect.height)
+            }
+            newFrames[item.id] = newRect
+            if let view = mountedViews[item.id], view.frame != newRect {
+                view.frame = newRect
+                (view as? FlowTextView)?.refreshViewportLayout()
+            }
+            y += h
+            if idx + 1 < canvasItems.count {
+                y += interItemGap(between: item, and: canvasItems[idx + 1])
+            }
+        }
+
+        itemFrames = newFrames
+        let contentBottom = canvasItems.isEmpty ? topPadding : y
+        let minHeight = scrollView.contentSize.height > 0 ? scrollView.contentSize.height : bounds.height
+        let documentHeight = max(minHeight, contentBottom + bottomPadding)
+        documentContainer.frame = NSRect(x: 0, y: 0, width: viewportWidth, height: documentHeight)
+
+        if adjustingScrollAboveViewport && abs(aboveViewportDeltaY) > 0.5 {
+            let maxY = max(0, documentHeight - scrollView.contentSize.height)
+            let adjustedY = max(0, min(visibleTop + aboveViewportDeltaY, maxY))
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: adjustedY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+        rebuildCachedHeadingOffsets()
     }
 
     internal func layoutCanvasItems(
         animated: Bool,
         newlyInserted: [NSView],
-        precomputedHeights: [(view: NSView, height: CGFloat)]? = nil
+        precomputedHeights: [(item: CanvasItem, height: CGFloat)]? = nil
     ) {
         let (viewportWidth, contentWidth) = currentContentWidth()
         let originX = floor((viewportWidth - contentWidth) / 2)
-        let measured = precomputedHeights ?? computeMountedItemHeights(forWidth: contentWidth)
+        let measured = precomputedHeights ?? computeItemHeights(forWidth: contentWidth)
 
         var y = topPadding
+        var newFrames: [UUID: NSRect] = [:]
+        newFrames.reserveCapacity(measured.count)
         var targetFrames: [(NSView, NSRect)] = []
-        targetFrames.reserveCapacity(measured.count)
+        targetFrames.reserveCapacity(mountedViews.count)
 
         for (idx, entry) in measured.enumerated() {
-            targetFrames.append((entry.view, NSRect(x: originX, y: y, width: contentWidth, height: entry.height)))
+            let rect = NSRect(x: originX, y: y, width: contentWidth, height: entry.height)
+            newFrames[entry.item.id] = rect
+            if let view = mountedViews[entry.item.id] {
+                targetFrames.append((view, rect))
+            }
             y += entry.height
             if idx + 1 < measured.count {
-                y += interItemGap(between: entry.view, and: measured[idx + 1].view)
+                y += interItemGap(between: entry.item, and: measured[idx + 1].item)
             }
         }
+        itemFrames = newFrames
 
-        let contentBottom = targetFrames.isEmpty ? topPadding : y
+        let contentBottom = measured.isEmpty ? topPadding : y
         let minHeight = scrollView.contentSize.height > 0 ? scrollView.contentSize.height : bounds.height
         let documentHeight = max(minHeight, contentBottom + bottomPadding)
 
@@ -2047,6 +2553,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     for view in self.mountedViews.values {
                         (view as? FlowTextView)?.refreshViewportLayout()
                     }
+                    self.updateViewportVirtualization()
                     self.updateImageViewportVisibility()
                     self.rebuildCachedHeadingOffsets()
                 }
@@ -2057,6 +2564,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 view.alphaValue = 1.0
                 (view as? FlowTextView)?.refreshViewportLayout()
             }
+            updateViewportVirtualization()
             updateImageViewportVisibility()
             rebuildCachedHeadingOffsets()
         }
@@ -2073,7 +2581,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         guard session.mode == .rendered else { return false }
 
         if let cellSel = session.activeTableCellSelection,
-           let tableView = mountedViews[cellSel.blockID.rawValue] as? TableBlockView,
+           let tableView = ensureMountedView(forBlockID: cellSel.blockID) as? TableBlockView,
            let cellView = tableView.cellView(at: cellSel.coordinate) {
             presentLinkPopoverForTableCellSelection(
                 cellView: cellView,
@@ -2301,9 +2809,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     private func flowTextView(containing blockID: BlockID) -> FlowTextView? {
-        flowTextViews.first { view in
-            view.currentSegment.blocks.contains { $0.id == blockID }
-        }
+        ensureMountedView(forBlockID: blockID) as? FlowTextView
     }
 
     private func presentLinkPopover(for link: InlineLink, anchorRect: NSRect, in flowView: FlowTextView) {

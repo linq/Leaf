@@ -902,8 +902,63 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
 
 // MARK: - Table Cell Host (Lightweight Display + On-Demand Editor)
 
-/// One table cell. Draws its text with a private TextKit 1 stack and only creates a
-/// `TableCellTextView` editor when the cell is focused, clicked, or otherwise needs editing.
+/// One shared scratch TextKit 1 stack used on the main thread to measure, hit-test, and draw
+/// idle `TableCellHostView`s so hundreds of tables do not retain thousands of persistent
+/// `NSTextStorage` / `NSLayoutManager` / `NSTextContainer` / `NSRecursiveLock` instances.
+@MainActor
+private final class TableCellSharedTextEngine {
+    static let shared = TableCellSharedTextEngine()
+
+    let storage = NSTextStorage()
+    let layoutManager = TableCellLayoutManager()
+    let container = NSTextContainer(size: NSSize(width: 140, height: CGFloat.greatestFiniteMagnitude))
+
+    private init() {
+        container.lineFragmentPadding = 0
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+    }
+
+    func prepare(
+        for host: TableCellHostView,
+        cellWidth: CGFloat,
+        findRanges: [Range<Int>],
+        activeFindRange: Range<Int>?
+    ) {
+        let textWidth = max(36, cellWidth - TableCellTextView.cellTextInset.width * 2)
+        if abs(container.containerSize.width - textWidth) > 0.5 {
+            container.containerSize = NSSize(width: textWidth, height: CGFloat.greatestFiniteMagnitude)
+        }
+        layoutManager.ownerCellView = host
+        let attributed = TableCellTextView.renderAttributedString(
+            for: host.currentCell,
+            isHeader: host.isHeader,
+            alignment: host.columnAlignment,
+            preferences: host.editorPreferences,
+            palette: host.themePalette
+        )
+        storage.setAttributedString(attributed)
+        if !findRanges.isEmpty || activeFindRange != nil {
+            FindHighlightStyle.applyTemporaryHighlights(
+                FindHighlightSet(ranges: findRanges, activeRange: activeFindRange),
+                to: layoutManager,
+                utf16Length: storage.length,
+                clearExisting: true,
+                matchColor: host.themePalette.findMatchFill,
+                activeColor: host.themePalette.findActiveFill
+            )
+        } else if storage.length > 0 {
+            layoutManager.removeTemporaryAttribute(
+                .backgroundColor,
+                forCharacterRange: NSRange(location: 0, length: storage.length)
+            )
+        }
+        layoutManager.ensureLayout(for: container)
+    }
+}
+
+/// One table cell. Draws its text with a shared scratch TextKit 1 stack and only creates a
+/// `TableCellTextView` editor when the cell is hovered, focused, clicked, or otherwise needs editing.
 ///
 /// Every `NSTextView` on macOS 26 installs about 15 gesture recognizers at init, roughly 70 KB per view,
 /// so giving each cell its own editor made table-heavy documents use hundreds of megabytes.
@@ -924,11 +979,8 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
 
     private var findMatchRanges: [Range<Int>] = []
     private var activeFindMatchRange: Range<Int>?
-    private var displayTextIsStale = false
-
-    private let displayStorage = NSTextStorage()
-    private let displayLayoutManager = TableCellLayoutManager()
-    private let displayContainer = NSTextContainer(size: NSSize(width: 140, height: CGFloat.greatestFiniteMagnitude))
+    private var cachedHeightWidth: CGFloat?
+    private var cachedHeight: CGFloat?
 
     var onDisplayMouseDown: ((TableCellHostView, NSEvent) -> Void)?
     var onDisplayMouseDragged: ((NSEvent) -> Void)?
@@ -964,14 +1016,9 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
         self.editorPreferences = preferences
         super.init(frame: NSRect(x: 0, y: 0, width: 140, height: 34))
 
-        displayContainer.lineFragmentPadding = 0
-        displayLayoutManager.addTextContainer(displayContainer)
-        displayStorage.addLayoutManager(displayLayoutManager)
-        displayLayoutManager.ownerCellView = self
-        renderDisplayText()
-
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
+        setAccessibilityValue(cell.plainText)
     }
 
     @available(*, unavailable)
@@ -1004,9 +1051,6 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
         }
         current.removeFromSuperview()
         editor = nil
-        if displayTextIsStale {
-            renderDisplayText()
-        }
         needsDisplay = true
         return true
     }
@@ -1028,13 +1072,17 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
         self.isHeader = isHeader
         columnAlignment = alignment
 
+        if changed {
+            cachedHeightWidth = nil
+            cachedHeight = nil
+            setAccessibilityValue(cell.plainText)
+        }
+
         if let editor {
             editor.apply(cell: cell, isHeader: isHeader, alignment: alignment, caretOffset: caretOffset, force: force)
-            if changed { displayTextIsStale = true }
             return
         }
-        if changed || displayTextIsStale {
-            renderDisplayText()
+        if changed {
             needsDisplay = true
         }
     }
@@ -1042,11 +1090,11 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
     func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
         themePalette = palette
         editorPreferences = preferences
+        cachedHeightWidth = nil
+        cachedHeight = nil
         if let editor {
             editor.applyAppearance(palette: palette, preferences: preferences)
-            displayTextIsStale = true
         } else {
-            renderDisplayText()
             needsDisplay = true
         }
     }
@@ -1063,34 +1111,8 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
         if let editor {
             editor.setFindHighlights(ranges: ranges, activeRange: activeRange)
         } else {
-            applyDisplayFindHighlights()
             needsDisplay = true
         }
-    }
-
-    private func renderDisplayText() {
-        let attributed = TableCellTextView.renderAttributedString(
-            for: currentCell,
-            isHeader: isHeader,
-            alignment: columnAlignment,
-            preferences: editorPreferences,
-            palette: themePalette
-        )
-        displayStorage.setAttributedString(attributed)
-        displayTextIsStale = false
-        applyDisplayFindHighlights()
-        setAccessibilityValue(currentCell.plainText)
-    }
-
-    private func applyDisplayFindHighlights() {
-        FindHighlightStyle.applyTemporaryHighlights(
-            FindHighlightSet(ranges: findMatchRanges, activeRange: activeFindMatchRange),
-            to: displayLayoutManager,
-            utf16Length: displayStorage.length,
-            clearExisting: true,
-            matchColor: themePalette.findMatchFill,
-            activeColor: themePalette.findActiveFill
-        )
     }
 
     // MARK: Geometry
@@ -1099,26 +1121,25 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
         NSPoint(x: TableCellTextView.cellTextInset.width, y: TableCellTextView.cellTextInset.height)
     }
 
-    private func syncDisplayContainerWidth(toCellWidth width: CGFloat) {
-        let textWidth = max(36, width - TableCellTextView.cellTextInset.width * 2)
-        if abs(displayContainer.containerSize.width - textWidth) > 0.5 {
-            displayContainer.containerSize = NSSize(width: textWidth, height: CGFloat.greatestFiniteMagnitude)
-        }
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        syncDisplayContainerWidth(toCellWidth: newSize.width)
-    }
-
     func computeRequiredHeight(forWidth width: CGFloat) -> CGFloat {
         if let editor {
             return editor.computeRequiredHeight(forWidth: width)
         }
-        syncDisplayContainerWidth(toCellWidth: width)
-        displayLayoutManager.ensureLayout(for: displayContainer)
-        let usedHeight = displayLayoutManager.usedRect(for: displayContainer).height
-        return max(34, ceil(usedHeight) + TableCellTextView.cellTextInset.height * 2)
+        if let cachedWidth = cachedHeightWidth, let cachedHeight, abs(cachedWidth - width) <= 0.5 {
+            return cachedHeight
+        }
+        guard !currentCell.plainText.isEmpty else {
+            cachedHeightWidth = width
+            cachedHeight = 34
+            return 34
+        }
+        let engine = TableCellSharedTextEngine.shared
+        engine.prepare(for: self, cellWidth: width, findRanges: [], activeFindRange: nil)
+        let usedHeight = engine.layoutManager.usedRect(for: engine.container).height
+        let height = max(34, ceil(usedHeight) + TableCellTextView.cellTextInset.height * 2)
+        cachedHeightWidth = width
+        cachedHeight = height
+        return height
     }
 
     func boundingRect(forUTF16Range range: Range<Int>) -> NSRect {
@@ -1126,10 +1147,11 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
             return convert(editor.boundingRect(forUTF16Range: range), from: editor)
         }
         let origin = textOrigin
-        let lm = displayLayoutManager
-        let tc = displayContainer
-        lm.ensureLayout(for: tc)
-        let totalLen = displayStorage.length
+        let engine = TableCellSharedTextEngine.shared
+        engine.prepare(for: self, cellWidth: max(40, bounds.width), findRanges: [], activeFindRange: nil)
+        let lm = engine.layoutManager
+        let tc = engine.container
+        let totalLen = engine.storage.length
         let start = max(0, min(range.lowerBound, totalLen))
         let end = max(start, min(range.upperBound, totalLen))
         if end == start {
@@ -1153,14 +1175,15 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
         if let editor {
             return editor.nearestUTF16Offset(atViewPoint: convert(point, to: editor))
         }
-        let totalLen = displayStorage.length
+        let totalLen = (currentCell.plainText as NSString).length
         guard totalLen > 0 else { return 0 }
-        displayLayoutManager.ensureLayout(for: displayContainer)
+        let engine = TableCellSharedTextEngine.shared
+        engine.prepare(for: self, cellWidth: max(40, bounds.width), findRanges: [], activeFindRange: nil)
         let origin = textOrigin
         var fraction: CGFloat = 0
-        let index = displayLayoutManager.characterIndex(
+        let index = engine.layoutManager.characterIndex(
             for: NSPoint(x: point.x - origin.x, y: point.y - origin.y),
-            in: displayContainer,
+            in: engine.container,
             fractionOfDistanceBetweenInsertionPoints: &fraction
         )
         let insertion = fraction > 0.5 ? index + 1 : index
@@ -1170,10 +1193,17 @@ final class TableCellHostView: NSView, TableCellPaletteProviding {
     // MARK: Drawing & events
 
     override func draw(_ dirtyRect: NSRect) {
-        guard editor == nil, displayStorage.length > 0 else { return }
-        let glyphRange = displayLayoutManager.glyphRange(for: displayContainer)
-        displayLayoutManager.drawBackground(forGlyphRange: glyphRange, at: textOrigin)
-        displayLayoutManager.drawGlyphs(forGlyphRange: glyphRange, at: textOrigin)
+        guard editor == nil, !currentCell.plainText.isEmpty else { return }
+        let engine = TableCellSharedTextEngine.shared
+        engine.prepare(
+            for: self,
+            cellWidth: max(40, bounds.width),
+            findRanges: findMatchRanges,
+            activeFindRange: activeFindMatchRange
+        )
+        let glyphRange = engine.layoutManager.glyphRange(for: engine.container)
+        engine.layoutManager.drawBackground(forGlyphRange: glyphRange, at: textOrigin)
+        engine.layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: textOrigin)
     }
 
     override func resetCursorRects() {
