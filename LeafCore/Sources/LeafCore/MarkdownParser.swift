@@ -149,7 +149,7 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
             )
         }
 
-        let document = Markdown.Document(parsing: source)
+        let document = Markdown.Document(parsing: source, options: [.disableSmartOpts])
         var ctx = ParseContext(source: source)
 
         for child in document.blockChildren {
@@ -435,6 +435,12 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
             let data = TableData(alignments: alignments, headers: headers, rows: bodyRows)
             return Block(kind: .table(data), runs: [InlineRun(text: "")], isDirty: false)
         }
+        if markup is HTMLBlock {
+            if HTMLBlockParser.isHTMLCommentOnly(rawSlice) {
+                return Block(kind: .htmlComment, runs: [InlineRun(text: rawSlice)], isDirty: false)
+            }
+            return Block(kind: .htmlBlock, runs: [InlineRun(text: rawSlice)], isDirty: false)
+        }
         return Block(kind: .rawMarkdown, runs: [InlineRun(text: rawSlice)], isDirty: false)
     }
 
@@ -448,48 +454,143 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
         return text
     }
 
+    private enum InlineHTMLFrame {
+        case link(tagName: String, destination: String)
+        case style(tagName: String, style: InlineStyle)
+
+        var tagName: String {
+            switch self {
+            case .link(let tagName, _): return tagName
+            case .style(let tagName, _): return tagName
+            }
+        }
+    }
+
     private func extractInlineRuns(
         from children: some Sequence<any InlineMarkup>,
         inheritedStyle: InlineStyle = [],
         inheritedLink: String? = nil
     ) -> [InlineRun] {
+        let items = Array(children)
         var runs: [InlineRun] = []
-        for child in children {
+        var htmlFrames: [InlineHTMLFrame] = []
+
+        func activeStyle() -> InlineStyle {
+            var style = inheritedStyle
+            for frame in htmlFrames {
+                if case .style(_, let added) = frame {
+                    style.formUnion(added)
+                }
+            }
+            return style
+        }
+
+        func activeLink() -> String? {
+            for frame in htmlFrames.reversed() {
+                if case .link(_, let dest) = frame {
+                    return dest
+                }
+            }
+            return inheritedLink
+        }
+
+        for (index, child) in items.enumerated() {
+            let currentStyle = activeStyle()
+            let currentLink = activeLink()
+
             switch child {
             case let text as Text:
-                runs.appendMerged(InlineRun(text: text.string, style: inheritedStyle, linkDestination: inheritedLink))
+                runs.appendMerged(InlineRun(text: text.string, style: currentStyle, linkDestination: currentLink))
             case is SoftBreak, is LineBreak:
-                runs.appendMerged(InlineRun(text: " ", style: inheritedStyle, linkDestination: inheritedLink))
+                runs.appendMerged(InlineRun(text: " ", style: currentStyle, linkDestination: currentLink))
             case let inlineCode as InlineCode:
-                runs.appendMerged(InlineRun(text: inlineCode.code, style: inheritedStyle.union(.code), linkDestination: inheritedLink))
+                runs.appendMerged(InlineRun(text: inlineCode.code, style: currentStyle.union(.code), linkDestination: currentLink))
             case let emphasis as Emphasis:
-                for run in extractInlineRuns(from: emphasis.inlineChildren, inheritedStyle: inheritedStyle.union(.italic), inheritedLink: inheritedLink) {
+                for run in extractInlineRuns(from: emphasis.inlineChildren, inheritedStyle: currentStyle.union(.italic), inheritedLink: currentLink) {
                     runs.appendMerged(run)
                 }
             case let strong as Strong:
-                for run in extractInlineRuns(from: strong.inlineChildren, inheritedStyle: inheritedStyle.union(.bold), inheritedLink: inheritedLink) {
+                for run in extractInlineRuns(from: strong.inlineChildren, inheritedStyle: currentStyle.union(.bold), inheritedLink: currentLink) {
                     runs.appendMerged(run)
                 }
             case let strikethrough as Strikethrough:
-                for run in extractInlineRuns(from: strikethrough.inlineChildren, inheritedStyle: inheritedStyle.union(.strikethrough), inheritedLink: inheritedLink) {
+                for run in extractInlineRuns(from: strikethrough.inlineChildren, inheritedStyle: currentStyle.union(.strikethrough), inheritedLink: currentLink) {
                     runs.appendMerged(run)
                 }
             case let link as Link:
-                for run in extractInlineRuns(from: link.inlineChildren, inheritedStyle: inheritedStyle, inheritedLink: link.destination) {
+                for run in extractInlineRuns(from: link.inlineChildren, inheritedStyle: currentStyle, inheritedLink: link.destination) {
                     runs.appendMerged(run)
                 }
             case let image as Image:
-                runs.appendMerged(InlineRun(text: image.format(), style: inheritedStyle, linkDestination: inheritedLink))
+                runs.appendMerged(InlineRun(text: image.format(), style: currentStyle, linkDestination: currentLink))
             case let html as InlineHTML:
-                runs.appendMerged(InlineRun(text: html.rawHTML, style: inheritedStyle, linkDestination: inheritedLink))
+                let raw = html.rawHTML
+                if HTMLBlockParser.isHTMLCommentOnly(raw) {
+                    runs.appendMerged(InlineRun(text: raw, style: currentStyle.union(.htmlComment), linkDestination: currentLink))
+                } else if let open = HTMLBlockParser.parseOpeningTag(raw) {
+                    if open.name == "br" {
+                        runs.appendMerged(InlineRun(text: " ", style: currentStyle, linkDestination: currentLink))
+                    } else if open.name == "a",
+                              !open.selfClosing,
+                              let href = open.attributes["href"],
+                              let safeHref = HTMLBlockParser.sanitizeURL(href),
+                              hasMatchingCloseTag(named: "a", after: index, in: items) {
+                        htmlFrames.append(.link(tagName: "a", destination: safeHref))
+                    } else if !open.selfClosing,
+                              let tagStyle = inlineStyle(forHTMLTag: open.name),
+                              hasMatchingCloseTag(named: open.name, after: index, in: items) {
+                        htmlFrames.append(.style(tagName: open.name, style: tagStyle))
+                    } else {
+                        runs.appendMerged(InlineRun(text: raw, style: currentStyle, linkDestination: currentLink))
+                    }
+                } else if let closeName = HTMLBlockParser.parseClosingTag(raw),
+                          let frameIdx = htmlFrames.lastIndex(where: { $0.tagName == closeName }) {
+                    htmlFrames.remove(at: frameIdx)
+                } else {
+                    runs.appendMerged(InlineRun(text: raw, style: currentStyle, linkDestination: currentLink))
+                }
             default:
                 let text = child.format()
                 if !text.isEmpty {
-                    runs.appendMerged(InlineRun(text: text, style: inheritedStyle, linkDestination: inheritedLink))
+                    runs.appendMerged(InlineRun(text: text, style: currentStyle, linkDestination: currentLink))
                 }
             }
         }
         return runs.isEmpty ? [InlineRun(text: "")] : runs
+    }
+
+    private func inlineStyle(forHTMLTag tagName: String) -> InlineStyle? {
+        switch tagName {
+        case "b", "strong": return .bold
+        case "i", "em": return .italic
+        case "s", "del", "strike": return .strikethrough
+        case "code", "kbd", "tt": return .code
+        default: return nil
+        }
+    }
+
+    private func hasMatchingCloseTag(
+        named targetName: String,
+        after startIndex: Int,
+        in items: [any InlineMarkup]
+    ) -> Bool {
+        guard startIndex + 1 < items.count else { return false }
+        var depth = 1
+        for idx in (startIndex + 1)..<items.count {
+            guard let html = items[idx] as? InlineHTML else { continue }
+            if let open = HTMLBlockParser.parseOpeningTag(html.rawHTML),
+               !open.selfClosing,
+               open.name == targetName {
+                depth += 1
+            } else if let closeName = HTMLBlockParser.parseClosingTag(html.rawHTML),
+                      closeName == targetName {
+                depth -= 1
+                if depth == 0 {
+                    return true
+                }
+            }
+        }
+        return false
     }
 }
 

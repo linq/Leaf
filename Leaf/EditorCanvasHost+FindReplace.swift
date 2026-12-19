@@ -321,6 +321,9 @@ extension EditorCanvasHost {
                 if let codeView = mountedViews[item.id] as? CodeBlockView {
                     let entry = codeRangesByBlock[block.id] ?? .empty
                     codeView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
+                } else if let htmlView = mountedViews[item.id] as? HTMLBlockView {
+                    let entry = codeRangesByBlock[block.id] ?? .empty
+                    htmlView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
                 } else if let tableView = mountedViews[item.id] as? TableBlockView {
                     let cellMap = tableHighlightsByBlock[block.id] ?? [:]
                     tableView.setFindHighlights(cellMap)
@@ -542,12 +545,16 @@ extension EditorCanvasHost {
                     return flowView.convert(localRect, to: documentContainer)
 
                 case .heavyBlock(let block):
-                    guard block.id == blockID,
-                          let codeView = mountedViews[item.id] as? CodeBlockView else {
-                        continue
+                    guard block.id == blockID else { continue }
+                    if let codeView = mountedViews[item.id] as? CodeBlockView {
+                        let localRect = codeView.boundingRectInSelf(forUTF16Range: match.utf16Range)
+                        return codeView.convert(localRect, to: documentContainer)
                     }
-                    let localRect = codeView.boundingRectInSelf(forUTF16Range: match.utf16Range)
-                    return codeView.convert(localRect, to: documentContainer)
+                    if let htmlView = mountedViews[item.id] as? HTMLBlockView {
+                        let localRect = htmlView.boundingRectInSelf(forUTF16Range: match.utf16Range)
+                        return htmlView.convert(localRect, to: documentContainer)
+                    }
+                    continue
                 }
             }
             return nil
@@ -572,6 +579,8 @@ extension EditorCanvasHost {
                 flowView.setFindHighlights(ranges: [], activeRange: nil)
             } else if let codeView = view as? CodeBlockView {
                 codeView.setFindHighlights(ranges: [], activeRange: nil)
+            } else if let htmlView = view as? HTMLBlockView {
+                htmlView.setFindHighlights(ranges: [], activeRange: nil)
             } else if let tableView = view as? TableBlockView {
                 tableView.setFindHighlights([:])
             }

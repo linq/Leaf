@@ -57,7 +57,7 @@ internal struct ClipboardHTMLSerializer: Sendable {
                 parts.append(serializeImage(image))
                 index += 1
 
-            case .rawMarkdown:
+            case .htmlComment, .htmlBlock, .rawMarkdown:
                 parts.append("<p>\(escapeHTMLText(block.plainText))</p>")
                 index += 1
             }

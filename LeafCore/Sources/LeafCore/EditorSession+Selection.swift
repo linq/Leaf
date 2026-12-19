@@ -35,9 +35,14 @@ extension EditorSession {
 
         for idx in range.startIndex...range.endIndex {
             if storedBlocks[idx].block.kind.isHeavyBlock {
-                // Single-code-block text range is handled natively by CodeEditorTextView.
-                if range.startIndex == range.endIndex, case .codeBlock = storedBlocks[idx].block.kind {
-                    return false
+                // Single code/HTML block text range is handled natively by its text editor.
+                if range.startIndex == range.endIndex {
+                    if case .codeBlock = storedBlocks[idx].block.kind {
+                        return false
+                    }
+                    if case .htmlBlock = storedBlocks[idx].block.kind {
+                        return false
+                    }
                 }
                 return true
             }

@@ -32,7 +32,17 @@ enum LeafTypography {
         let clampedSize = max(10, size)
         switch family {
         case .system:
-            return NSFont.systemFont(ofSize: clampedSize, weight: weight)
+            let fontName: String
+            if weight >= .bold {
+                fontName = "HelveticaNeue-Bold"
+            } else if weight >= .semibold {
+                fontName = "HelveticaNeue-Bold"
+            } else if weight >= .medium {
+                fontName = "HelveticaNeue-Medium"
+            } else {
+                fontName = "HelveticaNeue"
+            }
+            return NSFont(name: fontName, size: clampedSize) ?? NSFont.systemFont(ofSize: clampedSize, weight: weight)
         case .serif:
             let base = NSFont.systemFont(ofSize: clampedSize, weight: weight)
             if let descriptor = base.fontDescriptor.withDesign(.serif),
@@ -53,8 +63,9 @@ enum LeafTypography {
     }
 
     static func styledFont(from base: NSFont, style: InlineStyle) -> NSFont {
-        if style.contains(.code) {
-            return NSFont.monospacedSystemFont(ofSize: max(11.5, base.pointSize - 1.5), weight: .regular)
+        if style.contains(.code) || style.contains(.htmlComment) {
+            let monoSize = max(11.0, (base.pointSize * 0.85 * 2.0).rounded() / 2.0)
+            return NSFont.monospacedSystemFont(ofSize: monoSize, weight: .regular)
         }
 
         var descriptorTraits = base.fontDescriptor.symbolicTraits
@@ -105,6 +116,15 @@ struct LeafThemePalette {
 
     let border: NSColor
     let subtleBorder: NSColor
+    let headingRule: NSColor
+    let thematicBreak: NSColor
+    let codeBlockBackground: NSColor
+    let codeBlockBorder: NSColor
+    let tableBorder: NSColor
+    let tableStripeBackground: NSColor
+    let taskCheckboxCheckedFill: NSColor
+    let htmlComment: NSColor
+    let htmlPanelBackground: NSColor
     let selectionFill: NSColor
 
     let inlineCodeFill: NSColor
@@ -185,32 +205,116 @@ enum LeafTheme {
         surfaceBackground: NSColor.controlBackgroundColor.withAlphaComponent(0.68),
         elevatedSurfaceBackground: NSColor.windowBackgroundColor.withAlphaComponent(0.92),
         headerTintBackground: NSColor.quaternaryLabelColor.withAlphaComponent(0.14),
-        primaryText: .labelColor,
-        secondaryText: .secondaryLabelColor,
-        tertiaryText: .tertiaryLabelColor,
-        caretColor: .labelColor,
+        primaryText: adaptive(
+            light: srgb(0.200, 0.200, 0.200),
+            dark: .labelColor
+        ),
+        secondaryText: adaptive(
+            light: srgb(0.467, 0.467, 0.467),
+            dark: .secondaryLabelColor
+        ),
+        tertiaryText: adaptive(
+            light: srgb(0.580, 0.580, 0.580),
+            dark: .tertiaryLabelColor
+        ),
+        caretColor: adaptive(
+            light: srgb(0.000, 0.478, 1.000),
+            dark: srgb(0.039, 0.518, 1.000)
+        ),
         accent: .controlAccentColor,
-        link: .linkColor,
+        link: adaptive(
+            light: srgb(0.255, 0.514, 0.769),
+            dark: srgb(0.420, 0.675, 0.945)
+        ),
         border: NSColor.separatorColor.withAlphaComponent(0.62),
         subtleBorder: NSColor.separatorColor.withAlphaComponent(0.45),
+        headingRule: adaptive(
+            light: srgb(0.933, 0.933, 0.933),
+            dark: NSColor.separatorColor.withAlphaComponent(0.38)
+        ),
+        thematicBreak: adaptive(
+            light: srgb(0.906, 0.906, 0.906),
+            dark: NSColor.separatorColor.withAlphaComponent(0.45)
+        ),
+        codeBlockBackground: adaptive(
+            light: srgb(0.973, 0.973, 0.973),
+            dark: NSColor.controlBackgroundColor.withAlphaComponent(0.68)
+        ),
+        codeBlockBorder: adaptive(
+            light: srgb(0.906, 0.918, 0.929),
+            dark: NSColor.separatorColor.withAlphaComponent(0.52)
+        ),
+        tableBorder: adaptive(
+            light: srgb(0.875, 0.886, 0.898),
+            dark: NSColor.separatorColor.withAlphaComponent(0.45)
+        ),
+        tableStripeBackground: adaptive(
+            light: srgb(0.973, 0.973, 0.973),
+            dark: NSColor.controlBackgroundColor.withAlphaComponent(0.42)
+        ),
+        taskCheckboxCheckedFill: adaptive(
+            light: srgb(0.925, 0.929, 0.933),
+            dark: NSColor.controlBackgroundColor.withAlphaComponent(0.85)
+        ),
+        htmlComment: adaptive(
+            light: srgb(0.635, 0.498, 0.012, 0.65),
+            dark: srgb(0.855, 0.725, 0.310, 0.72)
+        ),
+        htmlPanelBackground: adaptive(
+            light: srgb(0.976, 0.976, 0.976),
+            dark: NSColor.controlBackgroundColor.withAlphaComponent(0.52)
+        ),
         selectionFill: .selectedTextBackgroundColor,
-        inlineCodeFill: NSColor.labelColor.withAlphaComponent(0.075),
-        inlineCodeBorder: NSColor.separatorColor.withAlphaComponent(0.22),
-        blockquoteBarPrimary: NSColor.controlAccentColor.withAlphaComponent(0.55),
-        blockquoteBarNested: NSColor.controlAccentColor.withAlphaComponent(0.28),
+        inlineCodeFill: adaptive(
+            light: srgb(0.953, 0.957, 0.957),
+            dark: NSColor.labelColor.withAlphaComponent(0.085)
+        ),
+        inlineCodeBorder: adaptive(
+            light: srgb(0.906, 0.918, 0.929),
+            dark: NSColor.separatorColor.withAlphaComponent(0.24)
+        ),
+        blockquoteBarPrimary: adaptive(
+            light: srgb(0.875, 0.886, 0.898),
+            dark: NSColor.controlAccentColor.withAlphaComponent(0.55)
+        ),
+        blockquoteBarNested: adaptive(
+            light: srgb(0.918, 0.925, 0.933),
+            dark: NSColor.controlAccentColor.withAlphaComponent(0.28)
+        ),
         sidebarTint: .clear,
         sidebarDivider: NSColor.separatorColor.withAlphaComponent(0.55),
         bannerBackground: NSColor.controlAccentColor.withAlphaComponent(0.08),
         findMatchFill: NSColor.systemYellow.withAlphaComponent(0.32),
         findActiveFill: NSColor.systemOrange.withAlphaComponent(0.55),
         findActiveStroke: NSColor.systemOrange.withAlphaComponent(0.92),
-        syntaxKeyword: .systemPink,
-        syntaxType: .systemTeal,
-        syntaxString: .systemRed,
-        syntaxNumber: .systemBlue,
-        syntaxComment: .tertiaryLabelColor,
-        syntaxAttribute: .systemOrange,
-        syntaxProperty: .systemIndigo
+        syntaxKeyword: adaptive(
+            light: srgb(0.467, 0.000, 0.533),
+            dark: srgb(0.847, 0.494, 0.878)
+        ),
+        syntaxType: adaptive(
+            light: srgb(0.000, 0.333, 0.667),
+            dark: srgb(0.427, 0.722, 0.969)
+        ),
+        syntaxString: adaptive(
+            light: srgb(0.667, 0.067, 0.067),
+            dark: srgb(0.945, 0.545, 0.463)
+        ),
+        syntaxNumber: adaptive(
+            light: srgb(0.067, 0.400, 0.267),
+            dark: srgb(0.518, 0.835, 0.678)
+        ),
+        syntaxComment: adaptive(
+            light: srgb(0.667, 0.333, 0.000),
+            dark: srgb(0.549, 0.600, 0.675)
+        ),
+        syntaxAttribute: adaptive(
+            light: srgb(0.000, 0.000, 0.800),
+            dark: srgb(0.957, 0.722, 0.427)
+        ),
+        syntaxProperty: adaptive(
+            light: srgb(0.000, 0.333, 0.667),
+            dark: srgb(0.569, 0.776, 0.980)
+        )
     )
 
     private static let warmPaperPalette = LeafThemePalette(
@@ -263,6 +367,42 @@ enum LeafTheme {
         subtleBorder: adaptive(
             light: srgb(0.878, 0.843, 0.784),
             dark: srgb(0.231, 0.208, 0.180)
+        ),
+        headingRule: adaptive(
+            light: srgb(0.898, 0.867, 0.816),
+            dark: srgb(0.231, 0.208, 0.180)
+        ),
+        thematicBreak: adaptive(
+            light: srgb(0.867, 0.831, 0.773),
+            dark: srgb(0.255, 0.227, 0.196)
+        ),
+        codeBlockBackground: adaptive(
+            light: srgb(0.946, 0.927, 0.888),
+            dark: srgb(0.161, 0.145, 0.129)
+        ),
+        codeBlockBorder: adaptive(
+            light: srgb(0.878, 0.843, 0.784),
+            dark: srgb(0.247, 0.220, 0.192)
+        ),
+        tableBorder: adaptive(
+            light: srgb(0.878, 0.843, 0.784),
+            dark: srgb(0.247, 0.220, 0.192)
+        ),
+        tableStripeBackground: adaptive(
+            light: srgb(0.955, 0.938, 0.902),
+            dark: srgb(0.153, 0.137, 0.122)
+        ),
+        taskCheckboxCheckedFill: adaptive(
+            light: srgb(0.910, 0.882, 0.831),
+            dark: srgb(0.220, 0.196, 0.169)
+        ),
+        htmlComment: adaptive(
+            light: srgb(0.600, 0.467, 0.040, 0.65),
+            dark: srgb(0.839, 0.710, 0.300, 0.70)
+        ),
+        htmlPanelBackground: adaptive(
+            light: srgb(0.955, 0.938, 0.902),
+            dark: srgb(0.153, 0.137, 0.122)
         ),
         selectionFill: adaptive(
             light: srgb(0.855, 0.725, 0.569, 0.42),
@@ -353,6 +493,15 @@ enum LeafTheme {
         link: srgb(0.510, 0.714, 0.996),
         border: srgb(0.192, 0.224, 0.286),
         subtleBorder: srgb(0.161, 0.188, 0.243),
+        headingRule: srgb(0.161, 0.188, 0.243),
+        thematicBreak: srgb(0.184, 0.216, 0.278),
+        codeBlockBackground: srgb(0.106, 0.122, 0.157),
+        codeBlockBorder: srgb(0.176, 0.204, 0.263),
+        tableBorder: srgb(0.192, 0.224, 0.286),
+        tableStripeBackground: srgb(0.106, 0.122, 0.157),
+        taskCheckboxCheckedFill: srgb(0.161, 0.188, 0.243),
+        htmlComment: srgb(0.839, 0.710, 0.300, 0.68),
+        htmlPanelBackground: srgb(0.098, 0.114, 0.145),
         selectionFill: srgb(0.447, 0.667, 0.988, 0.28),
         inlineCodeFill: srgb(0.902, 0.929, 0.976, 0.085),
         inlineCodeBorder: srgb(0.569, 0.643, 0.769, 0.20),

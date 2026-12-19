@@ -7,6 +7,7 @@ import LeafCore
 extension NSAttributedString.Key {
     static let leafBlockDescriptor = NSAttributedString.Key("dev.leaf.blockDescriptor")
     static let leafInlineCode = NSAttributedString.Key("dev.leaf.inlineCode")
+    static let leafInlineCodeTrailingKern = NSAttributedString.Key("dev.leaf.inlineCodeTrailingKern")
     static let leafLinkDestination = NSAttributedString.Key("dev.leaf.linkDestination")
 }
 
@@ -37,6 +38,7 @@ struct BlockDecorationGeometry {
 final class LeafTextLayoutFragment: NSTextLayoutFragment {
     private enum RenderedDecoration {
         case none
+        case headingUnderline(CGRect)
         case blockquoteBars([CGRect])
         case unorderedBullet(CGRect, depth: Int)
         case orderedNumber(rect: CGRect, text: NSAttributedString, baseline: CGPoint)
@@ -46,6 +48,8 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
             switch self {
             case .none:
                 return []
+            case .headingUnderline(let rect):
+                return [rect]
             case .blockquoteBars(let rects):
                 return rects
             case .unorderedBullet(let rect, _):
@@ -77,13 +81,86 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
 
     override var renderingSurfaceBounds: CGRect {
         var bounds = super.renderingSurfaceBounds
-        // Expand leftward so gutter decorations drawn left of layoutFragmentFrame.origin.x are never clipped,
-        // and slightly rightward so trailing inline code pill padding is never clipped.
-        let leftAllowance = max(96.0, layoutFragmentFrame.origin.x + 24.0)
-        let rightAllowance: CGFloat = 10.0
+        let needsGutter = hasGutterDecoration()
+        let hasCodePill = hasInlineCodeAttribute()
+        let needsHeadingRule = hasHeadingUnderline()
+        guard needsGutter || hasCodePill || needsHeadingRule else {
+            return bounds
+        }
+        // Only expand fragment backing surfaces for fragments that actually draw left-gutter decorations,
+        // H1/H2 full-column bottom borders, or inline code pill padding.
+        let leftAllowance: CGFloat = needsGutter
+            ? max(96.0, layoutFragmentFrame.origin.x + 24.0)
+            : (hasCodePill ? 6.0 : 0.0)
+        var rightAllowance: CGFloat = hasCodePill ? 10.0 : 0.0
+        if needsHeadingRule {
+            let containerWidth = resolvedContainerWidth()
+            let neededMaxX = max(bounds.maxX, containerWidth - layoutFragmentFrame.origin.x)
+            rightAllowance = max(rightAllowance, neededMaxX - bounds.maxX + 2.0)
+        }
+        let bottomAllowance: CGFloat = needsHeadingRule ? 10.0 : 4.0
+        let minBottom = max(bounds.maxY, layoutFragmentFrame.height) + bottomAllowance
         bounds.origin.x -= leftAllowance
         bounds.size.width += leftAllowance + rightAllowance
+        bounds.size.height = max(bounds.size.height + bottomAllowance, minBottom - bounds.origin.y)
         return bounds
+    }
+
+    private func hasHeadingUnderline() -> Bool {
+        if let kind = resolvedDescriptor()?.kind, case .heading(let level) = kind, level == 1 || level == 2 {
+            return true
+        }
+        return false
+    }
+
+    private func resolvedContainerWidth() -> CGFloat {
+        let owner = ownerTextView
+        let fallbackWidth = layoutFragmentFrame.width
+        return MainActor.assumeIsolated {
+            owner?.textContainer?.size.width ?? owner?.bounds.width ?? fallbackWidth
+        }
+    }
+
+    static func orderedMarkerFont(for preferences: EditorPreferences) -> NSFont {
+        let numberFontSize = max(12.0, CGFloat(preferences.fontSize) - 0.5)
+        return NSFont.monospacedDigitSystemFont(ofSize: numberFontSize, weight: .regular)
+    }
+
+    private func hasGutterDecoration() -> Bool {
+        if let kind = resolvedDescriptor()?.kind, Self.kindDrawsGutterDecoration(kind) {
+            return true
+        }
+        if let trailingKind = trailingExtraLineDescriptor()?.kind, Self.kindDrawsGutterDecoration(trailingKind) {
+            return true
+        }
+        return false
+    }
+
+    private static func kindDrawsGutterDecoration(_ kind: BlockKind) -> Bool {
+        switch kind {
+        case .blockquote, .listItem:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func hasInlineCodeAttribute() -> Bool {
+        guard let paragraph = textElement as? NSTextParagraph else { return false }
+        let attr = paragraph.attributedString
+        guard attr.length > 0 else { return false }
+        var found = false
+        attr.enumerateAttribute(
+            .leafInlineCode,
+            in: NSRange(location: 0, length: attr.length),
+            options: []
+        ) { value, range, stop in
+            if (value as? Bool) == true, range.length > 0 {
+                found = true
+                stop.pointee = true
+            }
+        }
+        return found
     }
 
     func resolvedDescriptor() -> FlowBlockDescriptor? {
@@ -147,9 +224,9 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
             let strokeColor = appearance.palette.inlineCodeBorder.cgColor
             context.setFillColor(fillColor)
             context.setStrokeColor(strokeColor)
-            context.setLineWidth(0.75)
+            context.setLineWidth(1.0)
             for rect in codePills {
-                let path = CGPath(roundedRect: rect, cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+                let path = CGPath(roundedRect: rect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
                 context.addPath(path)
                 context.drawPath(using: .fillStroke)
             }
@@ -180,24 +257,37 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
                 let overlapEnd = min(codeEnd, lineEnd)
                 guard overlapStart < overlapEnd else { continue }
 
-                let localStart = overlapStart - lineRange.location
-                let localEnd = overlapEnd - lineRange.location
-                let startX = line.locationForCharacter(at: localStart).x
-                var endX = line.locationForCharacter(at: localEnd).x
-                if localEnd == lineRange.length && endX <= startX + 0.5 {
-                    endX = line.typographicBounds.maxX
+                // `NSTextLineFragment.locationForCharacter(at:)` expects paragraph-relative UTF-16 indices.
+                let startX = line.locationForCharacter(at: overlapStart).x
+                var endX = line.locationForCharacter(at: overlapEnd).x
+                if overlapEnd == lineEnd && endX <= startX + 0.5 {
+                    endX = line.typographicBounds.width
+                }
+                // Exclude trailing spacing kern added after inline code so the pill hugs the code glyphs
+                // and keeps clear air between the border and adjacent prose or punctuation.
+                if overlapEnd == codeEnd, overlapEnd > overlapStart,
+                   let trailingKern = attr.attribute(.leafInlineCodeTrailingKern, at: overlapEnd - 1, effectiveRange: nil) as? CGFloat,
+                   trailingKern > 0 {
+                    endX = max(startX + 1.0, endX - trailingKern)
                 }
                 let minX = min(startX, endX)
                 let width = abs(endX - startX)
                 guard width > 0.5 else { continue }
 
                 let lineBounds = line.typographicBounds
-                let verticalInset = min(2.0, lineBounds.height * 0.1)
+                let baselineY = origin.y + lineBounds.minY + line.glyphOrigin.y
+                let codeFont = (attr.attribute(.font, at: overlapStart, effectiveRange: nil) as? NSFont)
+                    ?? NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+                // Anchor the pill to the actual glyph baseline rather than `typographicBounds` so
+                // extra `lineHeightMultiple` top leading never shifts the pill upward off-center.
+                let padY = max(2.0, (codeFont.capHeight * 0.32 * 2.0).rounded() / 2.0)
+                let pillTop = baselineY - max(codeFont.ascender + 0.5, codeFont.capHeight + padY)
+                let pillBottom = baselineY + max(-codeFont.descender + 1.0, padY)
                 let pillRect = CGRect(
-                    x: origin.x + minX - 3.0,
-                    y: origin.y + lineBounds.minY + verticalInset,
-                    width: width + 6.0,
-                    height: max(12.0, lineBounds.height - verticalInset * 2.0)
+                    x: origin.x + lineBounds.minX + minX - 2.0,
+                    y: pillTop,
+                    width: width + 4.0,
+                    height: max(12.0, pillBottom - pillTop)
                 )
                 rects.append(pillRect)
             }
@@ -292,6 +382,22 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
         }
     }
 
+    private func lineBodyFont(for line: NSTextLineFragment) -> NSFont {
+        if let paragraph = textElement as? NSTextParagraph,
+           paragraph.attributedString.length > 0 {
+            let idx = min(max(0, line.characterRange.location), paragraph.attributedString.length - 1)
+            if let font = paragraph.attributedString.attribute(.font, at: idx, effectiveRange: nil) as? NSFont {
+                return font
+            }
+        }
+        let appearance = resolvedAppearanceContext()
+        return LeafTypography.bodyFont(
+            family: appearance.preferences.bodyFontFamily,
+            size: CGFloat(appearance.preferences.fontSize),
+            weight: .regular
+        )
+    }
+
     private func computeDecoration(
         for kind: BlockKind,
         origin: CGPoint,
@@ -301,32 +407,43 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
     ) -> RenderedDecoration {
         let firstBounds = firstLine.typographicBounds
         let lastBounds = lastLine.typographicBounds
+        // Anchor decorations to the line's actual glyph baseline rather than `typographicBounds.midY`
+        // so extra top leading from `lineHeightMultiple` never lifts markers above the text.
+        let firstBaselineY = origin.y + firstBounds.minY + firstLine.glyphOrigin.y
+        let lastBaselineY = origin.y + lastBounds.minY + lastLine.glyphOrigin.y
+        let bodyFont = lineBodyFont(for: firstLine)
+        let visualCenterY = firstBaselineY - bodyFont.capHeight * 0.5
 
         switch kind {
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
+        case .paragraph, .thematicBreak, .codeBlock, .table, .image, .htmlComment, .htmlBlock, .rawMarkdown:
             return .none
+
+        case .heading(let level):
+            guard level == 1 || level == 2 else { return .none }
+            let containerZeroX = origin.x - layoutFragmentFrame.origin.x
+            let ruleWidth = max(lastBounds.width, resolvedContainerWidth())
+            let ruleY = floor(lastBaselineY - bodyFont.descender + (level == 1 ? 6.0 : 5.0))
+            return .headingUnderline(CGRect(x: containerZeroX, y: ruleY, width: ruleWidth, height: 1.0))
 
         case .blockquote(let depth):
             let clamped = max(1, min(depth, 6))
-            let barTop = origin.y + firstBounds.minY + 2
-            let barBottom = origin.y + lastBounds.maxY - 2
+            let barTop = firstBaselineY - bodyFont.ascender - 1.0
+            let barBottom = lastBaselineY - bodyFont.descender + 1.0
             let barHeight = max(14, barBottom - barTop)
             let rects = (0..<clamped).map { level -> CGRect in
                 let x = textLeftX - CGFloat(clamped - level) * 18.0 + 4.0
-                return CGRect(x: x, y: barTop, width: 3.0, height: barHeight)
+                return CGRect(x: x, y: barTop, width: 3.5, height: barHeight)
             }
             return .blockquoteBars(rects)
 
         case .listItem(let listKind, let depth):
-            let centerY = origin.y + firstBounds.midY
-
             switch listKind {
             case .unordered:
-                let radius: CGFloat = 2.8
+                let radius: CGFloat = 2.6
                 let centerX = textLeftX - 13.0
                 let dotRect = CGRect(
                     x: centerX - radius,
-                    y: centerY - radius,
+                    y: visualCenterY - radius,
                     width: radius * 2,
                     height: radius * 2
                 )
@@ -334,27 +451,27 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
 
             case .ordered(let number):
                 let appearance = resolvedAppearanceContext()
-                let numberFontSize = max(11.5, CGFloat(appearance.preferences.fontSize) - 1.5)
+                let numberFont = Self.orderedMarkerFont(for: appearance.preferences)
                 let str = NSAttributedString(
                     string: "\(number).",
                     attributes: [
-                        .font: NSFont.monospacedDigitSystemFont(ofSize: numberFontSize, weight: .regular),
-                        .foregroundColor: appearance.palette.secondaryText
+                        .font: numberFont,
+                        .foregroundColor: appearance.palette.primaryText
                     ]
                 )
                 let size = str.size()
                 let width = ceil(size.width)
-                let height = ceil(size.height)
-                let x = textLeftX - 7.0 - width
-                let rect = CGRect(x: x, y: centerY - height / 2.0, width: width, height: height)
-                let baseline = CGPoint(x: x, y: centerY + size.height * 0.30)
+                let height = ceil(numberFont.ascender - numberFont.descender)
+                let x = textLeftX - 8.0 - width
+                let rect = CGRect(x: x, y: firstBaselineY - numberFont.ascender, width: width, height: height)
+                let baseline = CGPoint(x: x, y: firstBaselineY)
                 return .orderedNumber(rect: rect, text: str, baseline: baseline)
 
             case .task(let checked):
-                let boxSize: CGFloat = 14.0
+                let boxSize: CGFloat = 13.0
                 let boxX = textLeftX - 20.0
-                let boxRect = CGRect(x: boxX, y: centerY - boxSize / 2.0, width: boxSize, height: boxSize)
-                let hitRect = CGRect(x: boxX - 2.0, y: centerY - 9.0, width: 18.0, height: 18.0)
+                let boxRect = CGRect(x: boxX, y: visualCenterY - boxSize / 2.0, width: boxSize, height: boxSize)
+                let hitRect = CGRect(x: boxX - 2.5, y: visualCenterY - 9.0, width: 18.0, height: 18.0)
                 return .taskCheckbox(box: boxRect, hitRect: hitRect, checked: checked)
             }
         }
@@ -364,6 +481,10 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
         switch decoration {
         case .none:
             break
+
+        case .headingUnderline(let rect):
+            context.setFillColor(palette.headingRule.cgColor)
+            context.fill(rect)
 
         case .blockquoteBars(let rects):
             let count = rects.count
@@ -376,8 +497,8 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
             }
 
         case .unorderedBullet(let rect, let depth):
-            context.setFillColor(palette.secondaryText.cgColor)
-            context.setStrokeColor(palette.secondaryText.cgColor)
+            context.setFillColor(palette.primaryText.cgColor)
+            context.setStrokeColor(palette.primaryText.cgColor)
             context.setLineWidth(1.2)
             switch depth % 3 {
             case 0:
@@ -399,24 +520,24 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
             context.restoreGState()
 
         case .taskCheckbox(let rect, _, let checked):
-            let path = CGPath(roundedRect: rect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+            let path = CGPath(roundedRect: rect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
             if checked {
-                context.setFillColor(palette.accent.cgColor)
+                context.setFillColor(palette.taskCheckboxCheckedFill.cgColor)
                 context.addPath(path)
                 context.fillPath()
 
-                context.setStrokeColor(NSColor.white.cgColor)
-                context.setLineWidth(1.7)
+                context.setStrokeColor(palette.primaryText.cgColor)
+                context.setLineWidth(1.45)
                 context.setLineCap(.round)
                 context.setLineJoin(.round)
                 context.beginPath()
-                context.move(to: CGPoint(x: rect.minX + 3.2, y: rect.midY + 0.2))
-                context.addLine(to: CGPoint(x: rect.minX + 5.8, y: rect.maxY - 3.4))
-                context.addLine(to: CGPoint(x: rect.maxX - 3.0, y: rect.minY + 3.6))
+                context.move(to: CGPoint(x: rect.minX + 3.0, y: rect.midY + 0.3))
+                context.addLine(to: CGPoint(x: rect.minX + 5.4, y: rect.maxY - 3.2))
+                context.addLine(to: CGPoint(x: rect.maxX - 2.8, y: rect.minY + 3.3))
                 context.strokePath()
             } else {
-                context.setStrokeColor(palette.secondaryText.withAlphaComponent(0.65).cgColor)
-                context.setLineWidth(1.3)
+                context.setStrokeColor(palette.secondaryText.withAlphaComponent(0.78).cgColor)
+                context.setLineWidth(1.15)
                 context.addPath(path)
                 context.strokePath()
             }
@@ -456,6 +577,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     var onOutdentBlock: ((BlockID) -> Bool)?
     var onToggleTaskItem: ((BlockID) -> Bool)?
     var onComposingChanged: ((Bool) -> Void)?
+    var onHeightChanged: (() -> Void)?
     var onSelectionChanged: ((DocumentSelection) -> Void)?
     var onTypingStyleQuery: (() -> TypingStyle)?
     var onResolveLinkAtPosition: ((DocumentPosition) -> InlineLink?)?
@@ -465,27 +587,30 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     var onFocusGained: ((UUID) -> Void)?
     var onPasteFromPasteboard: ((NSPasteboard) -> Bool)?
     var onHandleImageDrop: ((any NSDraggingInfo) -> Bool)?
+    var onHandleMarkdownFileDrop: ((any NSDraggingInfo) -> Bool)?
     weak var selectionCoordinator: (any CanvasSelectionCoordinating)?
 
     init(
         segment: FlowSegment,
         palette: LeafThemePalette = LeafTheme.palette(for: .system),
-        preferences: EditorPreferences = .default
+        preferences: EditorPreferences = .default,
+        initialWidth: CGFloat = 680
     ) {
         self.segmentID = segment.id
         self.currentSegment = segment
         self.themePalette = palette
         self.editorPreferences = preferences
 
+        let resolvedWidth = max(120, initialWidth)
         let contentStorage = NSTextContentStorage()
         let layoutManager = NSTextLayoutManager()
-        let container = NSTextContainer(size: NSSize(width: 680, height: CGFloat.greatestFiniteMagnitude))
+        let container = NSTextContainer(size: NSSize(width: resolvedWidth, height: CGFloat.greatestFiniteMagnitude))
         container.widthTracksTextView = true
         container.lineFragmentPadding = 0
         layoutManager.textContainer = container
         contentStorage.addTextLayoutManager(layoutManager)
 
-        super.init(frame: NSRect(x: 0, y: 0, width: 680, height: 40), textContainer: container)
+        super.init(frame: NSRect(x: 0, y: 0, width: resolvedWidth, height: 40), textContainer: container)
 
         wantsLayer = true
         layoutManager.delegate = self
@@ -500,7 +625,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         isAutomaticQuoteSubstitutionEnabled = false
         isAutomaticDashSubstitutionEnabled = false
         isAutomaticTextReplacementEnabled = false
-        textContainerInset = NSSize(width: 0, height: 4)
+        textContainerInset = NSSize(width: 0, height: 2)
         insertionPointColor = palette.caretColor
         selectedTextAttributes = [.backgroundColor: palette.selectionFill]
         smoothCaret.attach(to: self)
@@ -608,7 +733,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         let hideNative = smoothCaret.update(
             enabled: editorPreferences.smoothCaretEnabled,
             reduceMotion: reduceMotion,
-            isFocused: isFocused,
+            isFocused: isFocused && crossBlockSelectedRange == nil,
             hasMarkedText: hasMarkedText(),
             selectedRange: range,
             caretColor: resolvedCaretColor,
@@ -632,9 +757,14 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         let docRange = layoutManager.documentRange
         layoutManager.ensureLayout(for: docRange)
 
-        let totalLen = (string as NSString).length
+        let nsText = string as NSString
+        let totalLen = nsText.length
         let clamped = max(0, min(utf16Offset, totalLen))
         let origin = textContainerOrigin
+        let font = caretFont(forSegmentUTF16Offset: clamped, nsText: nsText)
+        let topAboveBaseline = min(font.ascender, font.capHeight + max(2.2, font.pointSize * 0.13))
+        let bottomBelowBaseline = max(-font.descender, font.pointSize * 0.22)
+        let tightHeight = max(14.0, topAboveBaseline + bottomBelowBaseline)
 
         if let loc = layoutManager.location(docRange.location, offsetBy: clamped),
            let textRange = NSTextRange(location: loc, end: loc) {
@@ -646,16 +776,110 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
                 }
                 return true
             }
-            if var rect = resolved {
-                rect.size.width = 2.0
-                return rect
+
+            if let segmentRect = resolved {
+                if let baselineY = resolvedLineBaselineY(
+                    for: loc,
+                    targetMidY: segmentRect.midY,
+                    layoutManager: layoutManager,
+                    textOrigin: origin
+                ) {
+                    return CGRect(
+                        x: segmentRect.minX,
+                        y: baselineY - topAboveBaseline,
+                        width: 2.0,
+                        height: tightHeight
+                    )
+                }
+                let centeredTop = segmentRect.midY - tightHeight / 2.0
+                return CGRect(x: segmentRect.minX, y: centeredTop, width: 2.0, height: tightHeight)
             }
         }
 
-        let fallbackFont = (typingAttributes[.font] as? NSFont)
+        return CGRect(x: origin.x, y: origin.y, width: 2.0, height: tightHeight)
+    }
+
+    private func caretFont(forSegmentUTF16Offset clamped: Int, nsText: NSString) -> NSFont {
+        let blockBaseFont: NSFont? = {
+            guard let pos = currentSegment.documentPosition(forSegmentUTF16Offset: clamped),
+                  let block = currentSegment.blocks.first(where: { $0.id == pos.blockID }) else {
+                return nil
+            }
+            return Self.baseAttributes(
+                for: block.kind,
+                blockID: block.id,
+                preferences: editorPreferences,
+                palette: themePalette
+            )[.font] as? NSFont
+        }()
+
+        let totalLen = nsText.length
+        var sampleIndex: Int?
+        if clamped < totalLen && nsText.character(at: clamped) != 0x0A {
+            sampleIndex = clamped
+        } else if clamped > 0 && nsText.character(at: clamped - 1) != 0x0A {
+            sampleIndex = clamped - 1
+        }
+
+        let attrFont: NSFont? = sampleIndex.flatMap { idx in
+            let attr = attributedString()
+            guard idx >= 0 && idx < attr.length else { return nil }
+            return attr.attribute(.font, at: idx, effectiveRange: nil) as? NSFont
+        }
+
+        if let blockBaseFont, let attrFont {
+            return attrFont.pointSize >= blockBaseFont.pointSize ? attrFont : blockBaseFont
+        }
+        return blockBaseFont
+            ?? attrFont
+            ?? (typingAttributes[.font] as? NSFont)
             ?? LeafTypography.bodyFont(family: editorPreferences.bodyFontFamily, size: CGFloat(editorPreferences.fontSize))
-        let fallbackHeight = max(18, ceil(fallbackFont.ascender - fallbackFont.descender + fallbackFont.leading))
-        return CGRect(x: origin.x, y: origin.y, width: 2.0, height: fallbackHeight)
+    }
+
+    private func resolvedLineBaselineY(
+        for location: NSTextLocation,
+        targetMidY: CGFloat,
+        layoutManager: NSTextLayoutManager,
+        textOrigin: NSPoint
+    ) -> CGFloat? {
+        var fragment = layoutManager.textLayoutFragment(for: location)
+        if fragment == nil {
+            layoutManager.enumerateTextLayoutFragments(
+                from: layoutManager.documentRange.location,
+                options: [.ensuresLayout]
+            ) { frag in
+                fragment = frag
+                return true
+            }
+        }
+        guard let fragment, !fragment.textLineFragments.isEmpty else {
+            return nil
+        }
+
+        let fragOrigin = fragment.layoutFragmentFrame.origin
+        var chosenLine = fragment.textLineFragments[0]
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for line in fragment.textLineFragments {
+            let lineBounds = line.typographicBounds.offsetBy(
+                dx: textOrigin.x + fragOrigin.x,
+                dy: textOrigin.y + fragOrigin.y
+            )
+            let dist: CGFloat
+            if targetMidY < lineBounds.minY {
+                dist = lineBounds.minY - targetMidY
+            } else if targetMidY > lineBounds.maxY {
+                dist = targetMidY - lineBounds.maxY
+            } else {
+                dist = 0
+            }
+            if dist < bestDistance {
+                bestDistance = dist
+                chosenLine = line
+                if dist == 0 { break }
+            }
+        }
+
+        return textOrigin.y + fragOrigin.y + chosenLine.typographicBounds.minY + chosenLine.glyphOrigin.y
     }
 
     @available(*, unavailable)
@@ -689,6 +913,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         onOutdentBlock = nil
         onToggleTaskItem = nil
         onComposingChanged = nil
+        onHeightChanged = nil
         onSelectionChanged = nil
         onTypingStyleQuery = nil
         onResolveLinkAtPosition = nil
@@ -698,6 +923,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         onFocusGained = nil
         onPasteFromPasteboard = nil
         onHandleImageDrop = nil
+        onHandleMarkdownFileDrop = nil
         reduceMotionProvider = nil
         selectionCoordinator = nil
 
@@ -723,7 +949,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     nonisolated static func headIndent(for kind: BlockKind) -> CGFloat {
         switch kind {
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .htmlComment, .htmlBlock, .rawMarkdown:
             return 0
         case .blockquote(let depth):
             let visualDepth = max(1, min(depth, 6))
@@ -736,7 +962,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             } else {
                 extraOrderedIndent = 0.0
             }
-            return CGFloat(visualDepth + 1) * 24.0 + extraOrderedIndent
+            return CGFloat(visualDepth + 1) * 30.0 + extraOrderedIndent
         }
     }
 
@@ -848,11 +1074,18 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         for line in fragment.textLineFragments {
             guard line.characterRange.length > 0 else { continue }
             guard line.typographicBounds.contains(localPoint) else { continue }
-            let localCharIdx = line.characterIndex(for: localPoint)
-            guard localCharIdx >= 0 && localCharIdx < line.characterRange.length else { continue }
+            let pointInLine = CGPoint(
+                x: localPoint.x - line.typographicBounds.minX,
+                y: localPoint.y - line.typographicBounds.minY
+            )
+            let charIdxInFragment = line.characterIndex(for: pointInLine)
+            let lineRange = line.characterRange
+            guard charIdxInFragment >= lineRange.location && charIdxInFragment < NSMaxRange(lineRange) else {
+                continue
+            }
 
             let fragmentStart = layoutManager.offset(from: docRange.location, to: fragment.rangeInElement.location)
-            let segmentOffset = fragmentStart + line.characterRange.location + localCharIdx
+            let segmentOffset = fragmentStart + charIdxInFragment
             return currentSegment.documentPosition(forSegmentUTF16Offset: segmentOffset)
         }
         return nil
@@ -874,6 +1107,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         let totalLen = nsText.length
 
         struct LineCandidate {
+            let fragmentStart: Int
+            let fragmentEnd: Int
             let globalStart: Int
             let globalEnd: Int
             let line: NSTextLineFragment
@@ -887,6 +1122,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             options: [.ensuresLayout]
         ) { fragment in
             let fragmentStart = layoutManager.offset(from: docRange.location, to: fragment.rangeInElement.location)
+            let fragmentEnd = layoutManager.offset(from: docRange.location, to: fragment.rangeInElement.endLocation)
             let fragOrigin = fragment.layoutFragmentFrame.origin
             for line in fragment.textLineFragments {
                 let globalStart = fragmentStart + line.characterRange.location
@@ -894,6 +1130,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
                 let boundsInContainer = line.typographicBounds.offsetBy(dx: fragOrigin.x, dy: fragOrigin.y)
                 candidates.append(
                     LineCandidate(
+                        fragmentStart: fragmentStart,
+                        fragmentEnd: fragmentEnd,
                         globalStart: globalStart,
                         globalEnd: globalEnd,
                         line: line,
@@ -936,7 +1174,18 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             && nsText.character(at: lineContentEnd - 1) == 0x0A {
             lineContentEnd -= 1
         }
-        let lineContentLength = max(0, lineContentEnd - chosen.globalStart)
+        // On soft-wrapped lines ending with a space before the next visual line, keep end-of-line
+        // clicks on the clicked visual line instead of jumping down to the next line's start.
+        let isSoftWrappedLine = chosen.globalEnd < min(chosen.fragmentEnd, totalLen)
+        let visualLineEnd: Int
+        if isSoftWrappedLine,
+           lineContentEnd > chosen.globalStart,
+           nsText.character(at: lineContentEnd - 1) == 0x20 {
+            visualLineEnd = lineContentEnd - 1
+        } else {
+            visualLineEnd = lineContentEnd
+        }
+        let lineContentLength = max(0, visualLineEnd - chosen.globalStart)
 
         if lineContentLength == 0 {
             return currentSegment.documentPosition(forSegmentUTF16Offset: chosen.globalStart)
@@ -948,27 +1197,31 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             return currentSegment.documentPosition(forSegmentUTF16Offset: chosen.globalStart)
         }
         if localX >= lineBounds.maxX {
-            return currentSegment.documentPosition(forSegmentUTF16Offset: lineContentEnd)
+            return currentSegment.documentPosition(forSegmentUTF16Offset: visualLineEnd)
         }
 
-        let localPoint = CGPoint(x: localX, y: lineBounds.midY)
-        let rawCharIdx = chosen.line.characterIndex(for: localPoint)
-        var resolvedLocal = max(0, min(rawCharIdx, lineContentLength))
-        if resolvedLocal < lineContentLength {
-            let charOriginX = chosen.line.locationForCharacter(at: resolvedLocal).x
-            let nextOriginX: CGFloat
-            if resolvedLocal + 1 < chosen.line.characterRange.length {
-                nextOriginX = chosen.line.locationForCharacter(at: resolvedLocal + 1).x
-            } else {
-                nextOriginX = lineBounds.maxX
-            }
-            let midpoint = (charOriginX + nextOriginX) / 2.0
-            if localX > midpoint {
-                resolvedLocal += 1
+        let pointInLine = CGPoint(
+            x: localX - lineBounds.minX,
+            y: lineBounds.height / 2.0
+        )
+        // NSTextLineFragment.characterIndex(for:) returns a paragraph-relative UTF-16 index
+        // inside `chosen.line.characterRange`.
+        let lineRange = chosen.line.characterRange
+        let rawCharIdx = chosen.line.characterIndex(for: pointInLine)
+        let clampedInLineRange = max(
+            lineRange.location,
+            min(rawCharIdx, lineRange.location + lineContentLength)
+        )
+        var segmentOffset = chosen.fragmentStart + clampedInLineRange
+        if segmentOffset < visualLineEnd {
+            let fraction = chosen.line.fractionOfDistanceThroughGlyph(for: pointInLine)
+            if fraction > 0.5 {
+                let composed = nsText.rangeOfComposedCharacterSequence(at: segmentOffset)
+                segmentOffset = min(visualLineEnd, NSMaxRange(composed))
             }
         }
 
-        let segmentOffset = max(0, min(chosen.globalStart + resolvedLocal, totalLen))
+        segmentOffset = max(0, min(segmentOffset, totalLen))
         return currentSegment.documentPosition(forSegmentUTF16Offset: segmentOffset)
     }
 
@@ -994,6 +1247,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             setSelectedRange(NSRange(location: selectedRange().location, length: 0))
             modelSyncDepth -= 1
         }
+        syncSmoothCaret(animated: false)
         needsDisplay = true
     }
 
@@ -1191,7 +1445,10 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             maxY = max(maxY, fragment.layoutFragmentFrame.maxY)
             return true
         }
-        let minLineHeight: CGFloat = 28
+        let minLineHeight: CGFloat = max(
+            36.0,
+            ceil(CGFloat(editorPreferences.fontSize) * CGFloat(editorPreferences.lineHeightMultiple) * 1.4)
+        )
         return max(minLineHeight, ceil(maxY)) + textContainerInset.height * 2
     }
 
@@ -1255,13 +1512,14 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         }
 
         modelSyncDepth += 1
-        defer { modelSyncDepth -= 1 }
         verticalSelectionAnchorOffset = nil
         if makeFirstResponder {
             window?.makeFirstResponder(self)
         }
         setSelectedRange(targetRange)
         updateTypingAttributes(for: selection.focus.blockID, in: currentSegment)
+        modelSyncDepth -= 1
+        syncSmoothCaret(animated: false)
     }
 
     override func selectAll(_ sender: Any?) {
@@ -1549,7 +1807,14 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         let composing = hasMarkedText()
         onComposingChanged?(composing)
         if composing {
+            if let layoutManager = textLayoutManager {
+                layoutManager.ensureLayout(for: layoutManager.documentRange)
+                layoutManager.textViewportLayoutController.layoutViewport()
+            }
+            invalidateIntrinsicContentSize()
+            onHeightChanged?()
             syncSmoothCaret(animated: false)
+            needsDisplay = true
         } else {
             let cancelledSelection = preMarkedSelection
             preMarkedSelection = nil
@@ -1560,6 +1825,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             } else {
                 syncSmoothCaret(animated: false)
             }
+            onHeightChanged?()
         }
     }
 
@@ -1597,6 +1863,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             }
         } else {
             syncSmoothCaret(animated: false)
+            onHeightChanged?()
         }
     }
 
@@ -1676,6 +1943,9 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return .copy
+        }
         if ImagePasteboard.containsImage(sender.draggingPasteboard) {
             return .copy
         }
@@ -1683,6 +1953,9 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return .copy
+        }
         if ImagePasteboard.containsImage(sender.draggingPasteboard) {
             return .copy
         }
@@ -1690,6 +1963,9 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return onHandleMarkdownFileDrop?(sender) ?? false
+        }
         if ImagePasteboard.containsImage(sender.draggingPasteboard) {
             return onHandleImageDrop?(sender) ?? false
         }
@@ -1849,10 +2125,45 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         if style.contains(.code) {
             attrs[.leafInlineCode] = true
         }
+        if style.contains(.htmlComment) {
+            attrs[.foregroundColor] = palette.htmlComment
+        }
         if let destination = linkDestination {
             attrs[.leafLinkDestination] = destination
             attrs[.foregroundColor] = palette.link
             attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            attrs[.underlineColor] = palette.link.withAlphaComponent(0.55)
+        }
+    }
+
+    private static let inlineCodeSideMargin: CGFloat = 2.5
+
+    private static func collapsedParagraphSpacing(from previous: BlockKind, to next: BlockKind?) -> CGFloat {
+        guard let next else {
+            if case .heading(let level) = previous, level == 1 || level == 2 {
+                return 8
+            }
+            return 0
+        }
+        switch (previous, next) {
+        case (.listItem, .listItem):
+            return 2
+        case (.blockquote, .blockquote):
+            return 6
+        case (.heading(let level), _):
+            if level == 1 { return 14 }
+            if level == 2 { return 13 }
+            return 10
+        case (_, .heading):
+            return 16
+        case (.listItem, _):
+            return 12
+        case (.blockquote, _):
+            return 12
+        case (.paragraph, _):
+            return 12
+        default:
+            return 10
         }
     }
 
@@ -1863,11 +2174,14 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     ) -> NSAttributedString {
         let output = NSMutableAttributedString()
         for (index, block) in segment.blocks.enumerated() {
+            let nextKind: BlockKind? = index + 1 < segment.blocks.count ? segment.blocks[index + 1].kind : nil
             let base = baseAttributes(
                 for: block.kind,
                 blockID: block.id,
                 preferences: preferences,
-                palette: palette
+                palette: palette,
+                spacingBeforeOverride: 0,
+                spacingAfterOverride: collapsedParagraphSpacing(from: block.kind, to: nextKind)
             )
             if block.runs.isEmpty || (block.runs.count == 1 && block.runs[0].text.isEmpty) {
                 if index < segment.blocks.count - 1 {
@@ -1875,6 +2189,9 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
                 }
                 continue
             }
+
+            let blockStart = output.length
+            var codeRanges: [NSRange] = []
 
             for run in block.runs {
                 var attrs = base
@@ -1884,7 +2201,33 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
                     palette: palette,
                     to: &attrs
                 )
+                let runStart = output.length
                 output.append(NSAttributedString(string: run.text, attributes: attrs))
+                let runLength = output.length - runStart
+                if run.style.contains(.code), runLength > 0 {
+                    if let last = codeRanges.last, NSMaxRange(last) == runStart {
+                        codeRanges[codeRanges.count - 1] = NSRange(location: last.location, length: last.length + runLength)
+                    } else {
+                        codeRanges.append(NSRange(location: runStart, length: runLength))
+                    }
+                }
+            }
+
+            let blockEnd = output.length
+            if !codeRanges.isEmpty {
+                let nsText = output.string as NSString
+                for range in codeRanges {
+                    if range.location > blockStart {
+                        let prevCharRange = nsText.rangeOfComposedCharacterSequence(at: range.location - 1)
+                        output.addAttribute(.kern, value: inlineCodeSideMargin, range: prevCharRange)
+                    }
+                    let rangeEnd = NSMaxRange(range)
+                    if rangeEnd < blockEnd {
+                        let lastCodeCharRange = nsText.rangeOfComposedCharacterSequence(at: rangeEnd - 1)
+                        output.addAttribute(.kern, value: inlineCodeSideMargin, range: lastCodeCharRange)
+                        output.addAttribute(.leafInlineCodeTrailingKern, value: inlineCodeSideMargin, range: lastCodeCharRange)
+                    }
+                }
             }
 
             if index < segment.blocks.count - 1 {
@@ -1898,7 +2241,9 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         for kind: BlockKind,
         blockID: BlockID,
         preferences: EditorPreferences = .default,
-        palette: LeafThemePalette = LeafTheme.palette(for: .system)
+        palette: LeafThemePalette = LeafTheme.palette(for: .system),
+        spacingBeforeOverride: CGFloat? = nil,
+        spacingAfterOverride: CGFloat? = nil
     ) -> [NSAttributedString.Key: Any] {
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.lineHeightMultiple = CGFloat(preferences.lineHeightMultiple)
@@ -1909,9 +2254,14 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         let bodySize = CGFloat(preferences.fontSize)
         let bodyFont = LeafTypography.bodyFont(family: preferences.bodyFontFamily, size: bodySize, weight: .regular)
 
+        func applySpacing(defaultBefore: CGFloat, defaultAfter: CGFloat) {
+            paragraphStyle.paragraphSpacingBefore = spacingBeforeOverride ?? defaultBefore
+            paragraphStyle.paragraphSpacing = spacingAfterOverride ?? defaultAfter
+        }
+
         switch kind {
-        case .paragraph, .thematicBreak, .codeBlock, .table, .image:
-            paragraphStyle.paragraphSpacing = 12
+        case .paragraph, .thematicBreak, .codeBlock, .table, .image, .htmlBlock:
+            applySpacing(defaultBefore: 0, defaultAfter: 12)
             return [
                 .font: bodyFont,
                 .foregroundColor: palette.primaryText,
@@ -1921,50 +2271,51 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         case .heading(let level):
             let spec: (weight: NSFont.Weight, spacingBefore: CGFloat, spacingAfter: CGFloat)
             switch level {
-            case 1: spec = (.bold, 20, 12)
-            case 2: spec = (.bold, 18, 10)
-            case 3: spec = (.semibold, 16, 8)
-            case 4: spec = (.semibold, 14, 6)
-            case 5: spec = (.semibold, 12, 6)
-            default: spec = (.medium, 10, 6)
+            case 1: spec = (.bold, 16, 14)
+            case 2: spec = (.bold, 16, 13)
+            case 3: spec = (.bold, 16, 10)
+            case 4: spec = (.bold, 14, 10)
+            case 5: spec = (.semibold, 12, 8)
+            default: spec = (.semibold, 12, 8)
             }
             let headingSize = CGFloat(preferences.headingFontSize(level: level))
             paragraphStyle.lineHeightMultiple = CGFloat(preferences.headingLineHeightMultiple)
-            paragraphStyle.paragraphSpacingBefore = spec.spacingBefore
-            paragraphStyle.paragraphSpacing = spec.spacingAfter
+            applySpacing(defaultBefore: spec.spacingBefore, defaultAfter: spec.spacingAfter)
             return [
                 .font: LeafTypography.bodyFont(family: preferences.bodyFontFamily, size: headingSize, weight: spec.weight),
-                .foregroundColor: palette.primaryText,
+                .foregroundColor: level >= 6 ? palette.secondaryText : palette.primaryText,
                 .paragraphStyle: paragraphStyle,
                 .leafBlockDescriptor: descriptor
             ]
         case .blockquote:
-            paragraphStyle.paragraphSpacingBefore = 3
-            paragraphStyle.paragraphSpacing = 8
+            applySpacing(defaultBefore: 0, defaultAfter: 8)
             return [
                 .font: bodyFont,
                 .foregroundColor: palette.secondaryText,
                 .paragraphStyle: paragraphStyle,
                 .leafBlockDescriptor: descriptor
             ]
-        case .listItem(let listKind, _):
-            paragraphStyle.paragraphSpacingBefore = 2
-            paragraphStyle.paragraphSpacing = 6
+        case .listItem:
+            applySpacing(defaultBefore: 0, defaultAfter: 2)
 
-            var attrs: [NSAttributedString.Key: Any] = [
+            return [
                 .font: bodyFont,
                 .foregroundColor: palette.primaryText,
                 .paragraphStyle: paragraphStyle,
                 .leafBlockDescriptor: descriptor
             ]
-            if case .task(let checked) = listKind, checked {
-                attrs[.foregroundColor] = palette.tertiaryText
-                attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-            }
-            return attrs
+        case .htmlComment:
+            paragraphStyle.lineHeightMultiple = 1.35
+            applySpacing(defaultBefore: 0, defaultAfter: 10)
+            return [
+                .font: NSFont.monospacedSystemFont(ofSize: CGFloat(preferences.codeBlockFontSize), weight: .regular),
+                .foregroundColor: palette.htmlComment,
+                .paragraphStyle: paragraphStyle,
+                .leafBlockDescriptor: descriptor
+            ]
         case .rawMarkdown:
             paragraphStyle.lineHeightMultiple = 1.35
-            paragraphStyle.paragraphSpacing = 12
+            applySpacing(defaultBefore: 0, defaultAfter: 10)
             return [
                 .font: NSFont.monospacedSystemFont(ofSize: CGFloat(preferences.codeBlockFontSize), weight: .regular),
                 .foregroundColor: palette.secondaryText,

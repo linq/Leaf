@@ -96,6 +96,9 @@ final class SmoothCaretController {
 
         guard moved else {
             caretLayer.isHidden = false
+            if !animated {
+                scheduleIdleBlink()
+            }
             return true
         }
 

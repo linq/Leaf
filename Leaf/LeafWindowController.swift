@@ -6,6 +6,17 @@ import SwiftUI
 private final class LeafWindowRootView: NSView {
     var onKeyEquivalent: ((NSEvent) -> Bool)?
     var onEffectiveAppearanceChanged: (() -> Void)?
+    var onOpenDroppedMarkdownURLs: (([URL]) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if onKeyEquivalent?(event) == true {
@@ -17,6 +28,21 @@ private final class LeafWindowRootView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         onEffectiveAppearanceChanged?()
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) ? .copy : []
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let urls = MarkdownFileDrop.extractMarkdownFileURLs(from: sender.draggingPasteboard)
+        guard !urls.isEmpty else { return false }
+        onOpenDroppedMarkdownURLs?(urls)
+        return true
     }
 }
 
@@ -44,6 +70,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private(set) var lastSidebarTransitionDuration: TimeInterval = 0
 
     private let rootView = LeafWindowRootView()
+    private let sidebarToggleAccessory = NSTitlebarAccessoryViewController()
     private let sidebarContainerView = NSVisualEffectView()
     private let sidebarTintView = NSView()
     private let sidebarDividerView = NSView()
@@ -402,7 +429,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         rootView.addSubview(canvasHost)
 
         configureSidebarToggleButton()
-        rootView.addSubview(sidebarToggleButton)
+        installSidebarToggleTitlebarAccessory()
 
         let widthConstraint = sidebarContainerView.widthAnchor.constraint(equalToConstant: 0)
         sidebarWidthConstraint = widthConstraint
@@ -432,14 +459,25 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             canvasHost.leadingAnchor.constraint(equalTo: sidebarContainerView.trailingAnchor),
             canvasHost.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
             canvasHost.topAnchor.constraint(equalTo: rootView.topAnchor),
-            canvasHost.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            canvasHost.bottomAnchor.constraint(equalTo: rootView.bottomAnchor)
+        ])
+    }
 
-            // Minimal sidebar toggle sits unobtrusively beside the macOS traffic lights (no NSToolbar).
-            sidebarToggleButton.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 78),
-            sidebarToggleButton.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 6),
+    private func installSidebarToggleTitlebarAccessory() {
+        // Host the minimal sidebar toggle in a leading titlebar accessory so AppKit automatically
+        // keeps window titles and document proxy icons clear on macOS 26/27 without adding an NSToolbar.
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 34, height: 32))
+        container.addSubview(sidebarToggleButton)
+        NSLayoutConstraint.activate([
+            sidebarToggleButton.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
+            sidebarToggleButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+            sidebarToggleButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
             sidebarToggleButton.widthAnchor.constraint(equalToConstant: 26),
             sidebarToggleButton.heightAnchor.constraint(equalToConstant: 24)
         ])
+        sidebarToggleAccessory.view = container
+        sidebarToggleAccessory.layoutAttribute = .leading
+        window?.addTitlebarAccessoryViewController(sidebarToggleAccessory)
     }
 
     private func configureSidebarToggleButton() {
@@ -501,11 +539,17 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         canvasHost.onActiveOutlineHeadingChanged = { [weak self] activeHeadingID in
             self?.sidebarModel.setActiveOutlineHeadingID(activeHeadingID)
         }
+        canvasHost.onOpenDroppedMarkdownURLs = { [weak self] urls in
+            self?.openDroppedMarkdownFiles(urls)
+        }
         rootView.onKeyEquivalent = { [weak self] event in
             self?.handleWindowKeyEquivalent(event) ?? false
         }
         rootView.onEffectiveAppearanceChanged = { [weak self] in
             self?.applyWindowTheme()
+        }
+        rootView.onOpenDroppedMarkdownURLs = { [weak self] urls in
+            self?.openDroppedMarkdownFiles(urls)
         }
     }
 
@@ -544,6 +588,70 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private func syncCoordinatorPresentation() {
         if let state = currentWorkspacePresentation() {
             workspaceCoordinator.activePresentation = state
+        }
+    }
+
+    func openDroppedMarkdownFiles(_ urls: [URL]) {
+        let validURLs = urls.compactMap { url -> URL? in
+            guard WorkspaceDirectoryScanner.isExistingMarkdownFile(url) else { return nil }
+            return WorkspaceDirectoryScanner.canonicalURL(url)
+        }
+        guard !validURLs.isEmpty else { return }
+
+        if validURLs.count == 1, let single = validURLs.first {
+            openDocumentFromWorkspace(at: single)
+            return
+        }
+
+        if let onOpenDocumentURL {
+            for url in validURLs {
+                onOpenDocumentURL(url)
+            }
+            return
+        }
+
+        let presentation = currentWorkspacePresentation()
+        if let presentation {
+            workspaceCoordinator.activePresentation = presentation
+        }
+
+        let currentDocument = document as? LeafDocument
+        let shouldCloseCleanUntitledPlaceholder = currentDocument?.isCleanUntitledPlaceholder ?? false
+        var anchorWindow: NSWindow? = shouldCloseCleanUntitledPlaceholder ? nil : window
+
+        Task { @MainActor in
+            var openedAny = false
+            for canonical in validURLs {
+                let wasAlreadyOpen = (NSDocumentController.shared.document(for: canonical) != nil)
+                guard let (openedDocument, documentWasAlreadyOpen) = try? await NSDocumentController.shared.openDocument(
+                    withContentsOf: canonical,
+                    display: true
+                ),
+                let leafDoc = openedDocument as? LeafDocument,
+                let openedController = leafDoc.windowControllers.first as? LeafWindowController else {
+                    continue
+                }
+                openedAny = true
+                let alreadyOpen = wasAlreadyOpen || documentWasAlreadyOpen
+                if let presentation, (!alreadyOpen || openedController.sidebarModel.workspaceStore.rootURL == nil) {
+                    openedController.applyWorkspacePresentation(presentation)
+                }
+                if !alreadyOpen, let openedWindow = openedController.window {
+                    if let targetAnchor = anchorWindow,
+                       openedWindow !== targetAnchor,
+                       openedWindow.tabGroup !== targetAnchor.tabGroup {
+                        targetAnchor.addTabbedWindow(openedWindow, ordered: .above)
+                        openedWindow.makeKeyAndOrderFront(nil)
+                    } else if anchorWindow == nil {
+                        anchorWindow = openedWindow
+                    }
+                }
+            }
+            if openedAny,
+               shouldCloseCleanUntitledPlaceholder,
+               let currentDocument {
+                currentDocument.close()
+            }
         }
     }
 

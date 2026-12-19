@@ -451,9 +451,56 @@ public enum SyntaxHighlighter {
         var spans: [SyntaxHighlightSpan] = []
         var i = 0
         let n = u.count
+        var expectDeclaredIdent = false
+        var expectParamList = false
+        var inParamList = false
+        var paramParenDepth = 0
+        var expectParamName = false
+        var declaredIdentifiers: Set<String> = []
+        let declarationKeywords: Set<String> = ["function", "class", "var", "let", "const", "def", "func", "struct", "enum", "protocol"]
 
         while i < n {
             let c = u[i]
+
+            if isWhitespace(c) {
+                i += 1
+                continue
+            }
+
+            // Track parameter lists after `function foo(...)` or `function(...)`
+            if expectParamList && c == ascii("(") {
+                expectParamList = false
+                inParamList = true
+                paramParenDepth = 1
+                expectParamName = true
+                expectDeclaredIdent = false
+                i += 1
+                continue
+            }
+            if inParamList {
+                if c == ascii("(") {
+                    paramParenDepth += 1
+                    expectParamName = false
+                    i += 1
+                    continue
+                } else if c == ascii(")") {
+                    paramParenDepth -= 1
+                    if paramParenDepth <= 0 {
+                        inParamList = false
+                        expectParamName = false
+                    }
+                    i += 1
+                    continue
+                } else if c == ascii(",") && paramParenDepth == 1 {
+                    expectParamName = true
+                    i += 1
+                    continue
+                } else if c == ascii("=") || c == ascii(":") {
+                    expectParamName = false
+                    i += 1
+                    continue
+                }
+            }
 
             // Line comments: //, #, --
             if profile.slashSlashComment && c == ascii("/") && i + 1 < n && u[i + 1] == ascii("/") {
@@ -533,6 +580,8 @@ public enum SyntaxHighlighter {
                 i + 2 < n && u[i + 1] == c && u[i + 2] == c {
                 let end = scanTripleQuotedString(u, from: i, quote: c)
                 spans.append(SyntaxHighlightSpan(utf16Range: i..<end, kind: .string))
+                expectDeclaredIdent = false
+                expectParamList = false
                 i = end
                 continue
             }
@@ -542,6 +591,8 @@ public enum SyntaxHighlighter {
                 let allowMultiline = (c == ascii("`"))
                 let end = scanQuotedString(u, from: i, quote: c, allowMultiline: allowMultiline)
                 spans.append(SyntaxHighlightSpan(utf16Range: i..<end, kind: .string))
+                expectDeclaredIdent = false
+                expectParamList = false
                 i = end
                 continue
             }
@@ -550,27 +601,51 @@ public enum SyntaxHighlighter {
             if isDigit(c) {
                 let end = scanNumber(u, from: i)
                 spans.append(SyntaxHighlightSpan(utf16Range: i..<end, kind: .number))
+                expectDeclaredIdent = false
+                expectParamList = false
                 i = end
                 continue
             }
 
-            // Identifiers / keywords / types
+            // Identifiers / keywords / types / declared symbols
             if isIdentStart(c) {
                 var j = i + 1
                 while j < n && isIdentContinue(u[j]) { j += 1 }
                 let word = asciiWord(u, start: i, end: j)
                 let lookup = profile.caseInsensitiveKeywords ? word.uppercased() : word
+                let precededByDot = i > 0 && u[i - 1] == ascii(".")
                 if profile.keywords.contains(lookup) {
                     spans.append(SyntaxHighlightSpan(utf16Range: i..<j, kind: .keyword))
+                    expectDeclaredIdent = declarationKeywords.contains(word)
+                    expectParamList = (word == "function" || word == "def" || word == "func")
+                } else if expectDeclaredIdent {
+                    spans.append(SyntaxHighlightSpan(utf16Range: i..<j, kind: .type))
+                    declaredIdentifiers.insert(word)
+                    expectDeclaredIdent = false
+                } else if inParamList && expectParamName && paramParenDepth == 1 {
+                    spans.append(SyntaxHighlightSpan(utf16Range: i..<j, kind: .type))
+                    declaredIdentifiers.insert(word)
+                    expectParamName = false
                 } else if profile.types.contains(lookup) {
                     spans.append(SyntaxHighlightSpan(utf16Range: i..<j, kind: .type))
+                    expectParamList = false
                 } else if profile.highlightPascalCaseTypes && isPascalCase(u, start: i, end: j) {
                     spans.append(SyntaxHighlightSpan(utf16Range: i..<j, kind: .type))
+                    expectParamList = false
+                } else if !precededByDot && declaredIdentifiers.contains(word) {
+                    spans.append(SyntaxHighlightSpan(utf16Range: i..<j, kind: .property))
+                    expectParamList = false
+                } else {
+                    expectParamList = false
                 }
                 i = j
                 continue
             }
 
+            if c != ascii("*") {
+                expectDeclaredIdent = false
+                expectParamList = false
+            }
             i += 1
         }
 

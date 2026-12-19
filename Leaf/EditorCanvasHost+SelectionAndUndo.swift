@@ -487,6 +487,11 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
                 let offset = codeView.nearestUTF16Offset(atViewPoint: localPoint)
                 return DocumentPosition(blockID: block.id, utf16Offset: offset)
             }
+            if let htmlView = view as? HTMLBlockView {
+                let localPoint = htmlView.convert(docPoint, from: documentContainer)
+                let offset = htmlView.nearestUTF16Offset(atViewPoint: localPoint)
+                return DocumentPosition(blockID: block.id, utf16Offset: offset)
+            }
             return DocumentPosition(blockID: block.id, utf16Offset: 0)
         }
     }

@@ -29,6 +29,64 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
+    func application(_ application: NSApplication, open urls: [URL]) {
+        var markdownURLs: [URL] = []
+        var folderURLs: [URL] = []
+        var seenPaths: Set<String> = []
+
+        for url in urls where url.isFileURL {
+            let canonical = WorkspaceDirectoryScanner.canonicalURL(url)
+            guard seenPaths.insert(canonical.path).inserted else { continue }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: canonical.path, isDirectory: &isDir) else {
+                continue
+            }
+            if isDir.boolValue {
+                folderURLs.append(canonical)
+            } else if WorkspaceDirectoryScanner.isMarkdownDocument(canonical) {
+                markdownURLs.append(canonical)
+            }
+        }
+
+        if let folderURL = folderURLs.first {
+            if let existingController = NSApplication.shared.keyWindow?.windowController as? LeafWindowController {
+                existingController.openWorkspace(url: folderURL, revealSidebar: true, animated: true)
+            } else if let document = (try? NSDocumentController.shared.openUntitledDocumentAndDisplay(true)) as? LeafDocument,
+                      let controller = document.windowControllers.first as? LeafWindowController {
+                controller.openWorkspace(url: folderURL, revealSidebar: true, animated: true)
+            }
+        }
+
+        guard !markdownURLs.isEmpty else { return }
+
+        if let activeController = (NSApplication.shared.keyWindow?.windowController as? LeafWindowController)
+            ?? (NSApplication.shared.mainWindow?.windowController as? LeafWindowController) {
+            activeController.openDroppedMarkdownFiles(markdownURLs)
+            return
+        }
+
+        let cleanPlaceholders = NSDocumentController.shared.documents.compactMap { doc -> LeafDocument? in
+            guard let leafDoc = doc as? LeafDocument, leafDoc.isCleanUntitledPlaceholder else {
+                return nil
+            }
+            return leafDoc
+        }
+        Task { @MainActor in
+            var openedAny = false
+            for fileURL in markdownURLs {
+                if (try? await NSDocumentController.shared.openDocument(withContentsOf: fileURL, display: true)) != nil {
+                    openedAny = true
+                }
+            }
+            if openedAny {
+                for placeholder in cleanPlaceholders {
+                    placeholder.close()
+                }
+            }
+        }
+    }
+
+    @MainActor
     @objc func openSettings(_ sender: Any?) {
         if preferencesWindowController == nil {
             preferencesWindowController = PreferencesWindowController(store: .shared)

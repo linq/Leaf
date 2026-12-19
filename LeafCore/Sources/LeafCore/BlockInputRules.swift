@@ -34,7 +34,7 @@ internal enum BlockInputRuleMatcher {
                 newKind: .listItem(kind: .task(checked: checked), depth: depth),
                 listFormatting: currentFormatting
             )
-        case .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
+        case .heading, .thematicBreak, .codeBlock, .table, .image, .htmlComment, .htmlBlock, .rawMarkdown:
             return nil
         }
     }

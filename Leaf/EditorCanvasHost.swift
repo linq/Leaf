@@ -45,6 +45,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     var onKeepCurrentEdits: (() -> Void)?
     var onOutlineChanged: ((DocumentOutline, BlockID?) -> Void)?
     var onActiveOutlineHeadingChanged: ((BlockID?) -> Void)?
+    var onOpenDroppedMarkdownURLs: (([URL]) -> Void)?
     var urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     /// Test hook to force Reduce Motion on or off; when `nil`, follows macOS accessibility setting.
     var reduceMotionOverride: Bool? {
@@ -119,6 +120,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
     var flowTextViews: [FlowTextView] { mountedViewsInOrder(as: FlowTextView.self) }
     var codeBlockViews: [CodeBlockView] { mountedViewsInOrder(as: CodeBlockView.self) }
+    var htmlBlockViews: [HTMLBlockView] { mountedViewsInOrder(as: HTMLBlockView.self) }
     var thematicBreakViews: [ThematicBreakView] { mountedViewsInOrder(as: ThematicBreakView.self) }
     var tableBlockViews: [TableBlockView] { mountedViewsInOrder(as: TableBlockView.self) }
     var imageBlockViews: [ImageBlockView] { mountedViewsInOrder(as: ImageBlockView.self) }
@@ -130,6 +132,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     var initialFocusView: NSView? {
         if session.mode == .source {
             return sourceEditorView.textView
+        }
+        // Prefer the first Flow Segment when the document opens with a rendered HTML header block
+        // so opening a document with a top HTML header keeps the header in preview mode.
+        if let firstItem = canvasItems.first,
+           mountedViews[firstItem.id] is HTMLBlockView,
+           let firstFlow = flowTextViews.first {
+            return firstFlow
         }
         guard let firstItem = canvasItems.first, let view = mountedViews[firstItem.id] else {
             return nil
@@ -151,8 +160,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
     private let horizontalMargin: CGFloat = 56
     private var maxReadingWidth: CGFloat { CGFloat(appearanceStore.preferences.maxReadingWidth) }
-    private let verticalPadding: CGFloat = 48
-    private let segmentGap: CGFloat = 14
+    private let topPadding: CGFloat = 24
+    private let bottomPadding: CGFloat = 48
+    private let segmentGap: CGFloat = 12
     static let transitionDuration: TimeInterval = LeafMotion.standardDuration
 
     init(
@@ -196,12 +206,16 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             if let flowView = view as? FlowTextView {
                 flowView.teardownForRemoval()
             } else if let imageView = view as? ImageBlockView {
-                imageView.cancelPendingLoad()
+                imageView.teardownForRemoval()
+            } else if let htmlView = view as? HTMLBlockView {
+                htmlView.teardownForRemoval()
             }
             view.removeFromSuperview()
         }
         mountedViews.removeAll()
         canvasItems.removeAll()
+        imagePipeline.cache.removeAll()
+        sourceEditorView.textView.textStorage?.setAttributedString(NSAttributedString())
     }
 
     @available(*, unavailable)
@@ -291,7 +305,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     override func layout() {
         super.layout()
         let (viewportWidth, contentWidth) = currentContentWidth()
-        let minHeight = max(scrollView.contentSize.height, bounds.height)
+        let minHeight = scrollView.contentSize.height > 0 ? scrollView.contentSize.height : bounds.height
         if abs(viewportWidth - lastLaidOutViewportWidth) > 0.5
             || abs(contentWidth - lastLaidOutContentWidth) > 0.5
             || abs(minHeight - lastLaidOutMinHeight) > 0.5 {
@@ -514,8 +528,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             renderedTopConstraint = scrollView.topAnchor.constraint(equalTo: externalChangeBanner.bottomAnchor)
             sourceTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: externalChangeBanner.bottomAnchor)
         } else {
-            renderedTopConstraint = scrollView.topAnchor.constraint(equalTo: topAnchor)
-            sourceTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: topAnchor)
+            renderedTopConstraint = scrollView.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
+            sourceTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
         }
         renderedTopConstraint?.isActive = true
         sourceTopConstraint?.isActive = true
@@ -646,6 +660,17 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                         upper = selection.focus.utf16Offset
                     }
                     codeView.restoreSelection(utf16Range: lower..<upper, makeFirstResponder: makeFirstResponder)
+                } else if let htmlView = mountedViews[item.id] as? HTMLBlockView {
+                    let lower: Int
+                    let upper: Int
+                    if selection.anchor.blockID == block.id {
+                        lower = min(selection.anchor.utf16Offset, selection.focus.utf16Offset)
+                        upper = max(selection.anchor.utf16Offset, selection.focus.utf16Offset)
+                    } else {
+                        lower = selection.focus.utf16Offset
+                        upper = selection.focus.utf16Offset
+                    }
+                    htmlView.restoreSelection(utf16Range: lower..<upper, makeFirstResponder: makeFirstResponder)
                 } else if makeFirstResponder, let heavyView = mountedViews[item.id] as? HeavyBlockViewProtocol {
                     heavyView.focusFromAbove()
                 }
@@ -707,6 +732,10 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             }
             if let flowView = view as? FlowTextView {
                 flowView.teardownForRemoval()
+            } else if let imageView = view as? ImageBlockView {
+                imageView.teardownForRemoval()
+            } else if let htmlView = view as? HTMLBlockView {
+                htmlView.teardownForRemoval()
             }
             view.removeFromSuperview()
             mountedViews.removeValue(forKey: id)
@@ -774,7 +803,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         scrollView.borderType = .noBorder
         addSubview(scrollView)
 
-        let topConstraint = scrollView.topAnchor.constraint(equalTo: topAnchor)
+        let topConstraint = scrollView.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
         renderedTopConstraint = topConstraint
         NSLayoutConstraint.activate([
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -825,9 +854,12 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         sourceEditorView.highlightSpansProvider = { [weak self] in
             self?.session.sourceHighlightSpans() ?? []
         }
+        sourceEditorView.onOpenDroppedMarkdownURLs = { [weak self] urls in
+            self?.openDroppedMarkdownURLs(urls)
+        }
         addSubview(sourceEditorView)
 
-        let srcTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: topAnchor)
+        let srcTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
         sourceTopConstraint = srcTopConstraint
         NSLayoutConstraint.activate([
             sourceEditorView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -856,10 +888,12 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     // MARK: - View Factories
 
     private func makeFlowTextView(for segment: FlowSegment) -> FlowTextView {
+        let (_, contentWidth) = currentContentWidth()
         let view = FlowTextView(
             segment: segment,
             palette: themePalette,
-            preferences: editorPreferences
+            preferences: editorPreferences,
+            initialWidth: contentWidth
         )
         view.translatesAutoresizingMaskIntoConstraints = true
         view.reduceMotionProvider = { [weak self] in
@@ -913,6 +947,14 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         view.onComposingChanged = { [weak self] composing in
             self?.session.setComposing(composing)
         }
+        view.onHeightChanged = { [weak self, weak view] in
+            guard let self, let view else { return }
+            let (_, contentWidth) = self.currentContentWidth()
+            let neededHeight = view.computeRequiredHeight(forWidth: contentWidth)
+            if abs(view.frame.height - neededHeight) > 0.5 {
+                self.layoutCanvasItems(animated: false, newlyInserted: [])
+            }
+        }
         view.onIndentBlock = { [weak self] blockID in
             self?.performBlockAction { $0.indentBlock(at: blockID) } ?? false
         }
@@ -944,6 +986,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
         view.onHandleImageDrop = { [weak self] draggingInfo in
             self?.handleImageDrop(from: draggingInfo) ?? false
+        }
+        view.onHandleMarkdownFileDrop = { [weak self] draggingInfo in
+            self?.handleMarkdownFileDrop(from: draggingInfo) ?? false
         }
         view.selectionCoordinator = self
         return view
@@ -1191,7 +1236,65 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             imageView.applyAppearance(palette: themePalette, preferences: editorPreferences)
             return imageView
 
-        case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
+        case .htmlBlock:
+            let htmlView = HTMLBlockView(
+                block: block,
+                pipeline: imagePipeline,
+                assetStore: session.assetStore,
+                documentURLProvider: { [weak self] in self?.session.documentURL }
+            )
+            htmlView.backingScaleProvider = { [weak self] in
+                if let override = self?.imageBackingScaleOverride {
+                    return override
+                }
+                return self?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            }
+            htmlView.onHTMLChanged = { [weak self] blockID, html in
+                guard let self else { return }
+                self.session.updateHTMLBlock(at: blockID, html: html)
+                self.notifyDocumentDidMutate()
+            }
+            htmlView.onDeleteBlock = { [weak self] blockID in
+                self?.deleteHeavyBlock(blockID)
+            }
+            htmlView.onExitBelow = { [weak self] blockID in
+                self?.exitHeavyBlockBelow(blockID)
+            }
+            htmlView.onNavigateOut = { [weak self] blockID, direction in
+                self?.navigate(fromItemID: blockID.rawValue, direction: direction) ?? false
+            }
+            htmlView.onFocusGained = { [weak self] blockID in
+                guard let self, !self.isRestoringResponder else { return }
+                let range = (self.mountedViews[blockID.rawValue] as? HTMLBlockView)?.htmlTextView.selectedRange() ?? NSRange(location: 0, length: 0)
+                self.syncCodeBlockSelection(blockID: blockID, range: range)
+            }
+            htmlView.onSelectionChanged = { [weak self] blockID, range in
+                guard let self, !self.isRestoringResponder else { return }
+                self.syncCodeBlockSelection(blockID: blockID, range: range)
+            }
+            htmlView.onComposingChanged = { [weak self] composing in
+                self?.session.setComposing(composing)
+            }
+            htmlView.onHeightChanged = { [weak self] animated in
+                self?.layoutCanvasItems(animated: animated, newlyInserted: [])
+            }
+            htmlView.onOpenURL = { [weak self] url in
+                _ = self?.urlOpener(url)
+            }
+            htmlView.htmlTextView.onDirectionalSelectionSync = { [weak self] anchor, focus in
+                guard let self, !self.isRestoringResponder else { return }
+                self.session.setSelection(
+                    DocumentSelection(
+                        anchor: DocumentPosition(blockID: block.id, utf16Offset: anchor),
+                        focus: DocumentPosition(blockID: block.id, utf16Offset: focus)
+                    )
+                )
+            }
+            htmlView.selectionCoordinator = self
+            htmlView.applyAppearance(palette: themePalette, preferences: editorPreferences)
+            return htmlView
+
+        case .paragraph, .heading, .blockquote, .listItem, .htmlComment, .rawMarkdown:
             return nil
         }
     }
@@ -1384,7 +1487,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     private func handleCanvasScrollDidChange() {
-        guard session.mode == .rendered, !isProgrammaticOutlineScrolling else { return }
+        guard session.mode == .rendered else { return }
+        updateImageViewportVisibility()
+        guard !isProgrammaticOutlineScrolling else { return }
         let currentY = scrollView.contentView.bounds.minY
         if let pinned = pinnedActiveOutlineHeadingID, let targetY = lastProgrammaticScrollTargetY {
             if abs(currentY - targetY) <= 2.0 {
@@ -1395,6 +1500,22 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             lastProgrammaticScrollTargetY = nil
         }
         updateActiveOutlineHeading(activeOutlineHeadingIDForCurrentScroll())
+    }
+
+    private func updateImageViewportVisibility() {
+        let visibleRect = scrollView.contentView.bounds
+        guard visibleRect.height > 1 else {
+            for view in mountedViews.values {
+                (view as? ImageBlockView)?.setNearViewport(true)
+            }
+            return
+        }
+        let preloadMargin = min(600, max(320, visibleRect.height))
+        let activeRect = visibleRect.insetBy(dx: 0, dy: -preloadMargin)
+        for view in mountedViews.values {
+            guard let imageView = view as? ImageBlockView else { continue }
+            imageView.setNearViewport(imageView.frame.intersects(activeRect))
+        }
     }
 
     private func handleSourceViewportOrSelectionChange(utf16Offset: Int, isAtBottom: Bool) {
@@ -1529,9 +1650,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
         if let sel = session.selection,
            sel.anchor.blockID == sel.focus.blockID,
-           let block = session.blocks.first(where: { $0.id == sel.focus.blockID }),
-           case .codeBlock = block.kind {
-            return true
+           let block = session.blocks.first(where: { $0.id == sel.focus.blockID }) {
+            switch block.kind {
+            case .codeBlock, .htmlBlock:
+                return true
+            default:
+                break
+            }
         }
         return false
     }
@@ -1606,15 +1731,43 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        ImagePasteboard.containsImage(sender.draggingPasteboard) ? .copy : []
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return .copy
+        }
+        return ImagePasteboard.containsImage(sender.draggingPasteboard) ? .copy : []
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        ImagePasteboard.containsImage(sender.draggingPasteboard) ? .copy : []
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return .copy
+        }
+        return ImagePasteboard.containsImage(sender.draggingPasteboard) ? .copy : []
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        handleImageDrop(from: sender)
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return handleMarkdownFileDrop(from: sender)
+        }
+        return handleImageDrop(from: sender)
+    }
+
+    @discardableResult
+    func handleMarkdownFileDrop(from draggingInfo: any NSDraggingInfo) -> Bool {
+        let urls = MarkdownFileDrop.extractMarkdownFileURLs(from: draggingInfo.draggingPasteboard)
+        guard !urls.isEmpty else { return false }
+        openDroppedMarkdownURLs(urls)
+        return true
+    }
+
+    private func openDroppedMarkdownURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if let onOpenDroppedMarkdownURLs {
+            onOpenDroppedMarkdownURLs(urls)
+            return
+        }
+        for url in urls {
+            NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, _ in }
+        }
     }
 
     @discardableResult
@@ -1753,6 +1906,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                             utf16Range: position.utf16Offset..<position.utf16Offset,
                             makeFirstResponder: shouldTransfer
                         )
+                    } else if let htmlView = mountedViews[item.id] as? HTMLBlockView {
+                        if window != nil && (forceResponderTransfer || window?.firstResponder !== htmlView.htmlTextView) {
+                            htmlView.restoreSelection(
+                                utf16Range: position.utf16Offset..<position.utf16Offset,
+                                makeFirstResponder: true
+                            )
+                        }
                     } else if let heavyView = mountedViews[item.id] as? HeavyBlockViewProtocol {
                         if forceResponderTransfer || window?.firstResponder !== heavyView.focusableResponderView {
                             heavyView.focusFromAbove()
@@ -1797,6 +1957,22 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         return result
     }
 
+    private func interItemGap(between previous: NSView, and next: NSView) -> CGFloat {
+        // ThematicBreakView is 18pt tall (8pt top + 2pt bar + 8pt bottom).
+        // With FlowTextView's 2pt vertical inset, a 6pt gap puts ~16pt above and below the 2pt line
+        // (or ~8pt below an H1/H2 underline), matching Typora's 16px collapsed HR margin.
+        if previous is ThematicBreakView || next is ThematicBreakView {
+            return 6
+        }
+        // TableBlockView reserves a 24pt transparent strip above its grid for its floating toolbar.
+        // Overlap above the grid so the visible table top border sits at a compact ~16pt margin
+        // below preceding text (matching Typora) while hitTest passes clicks through when hidden.
+        if next is TableBlockView {
+            return previous is FlowTextView ? -18 : -8
+        }
+        return segmentGap
+    }
+
     internal func layoutCanvasItems(
         animated: Bool,
         newlyInserted: [NSView],
@@ -1806,18 +1982,21 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let originX = floor((viewportWidth - contentWidth) / 2)
         let measured = precomputedHeights ?? computeMountedItemHeights(forWidth: contentWidth)
 
-        var y = verticalPadding
+        var y = topPadding
         var targetFrames: [(NSView, NSRect)] = []
         targetFrames.reserveCapacity(measured.count)
 
-        for entry in measured {
+        for (idx, entry) in measured.enumerated() {
             targetFrames.append((entry.view, NSRect(x: originX, y: y, width: contentWidth, height: entry.height)))
-            y += entry.height + segmentGap
+            y += entry.height
+            if idx + 1 < measured.count {
+                y += interItemGap(between: entry.view, and: measured[idx + 1].view)
+            }
         }
 
-        let contentBottom = targetFrames.isEmpty ? verticalPadding : (y - segmentGap)
-        let minHeight = max(scrollView.contentSize.height, bounds.height)
-        let documentHeight = max(minHeight, contentBottom + verticalPadding)
+        let contentBottom = targetFrames.isEmpty ? topPadding : y
+        let minHeight = scrollView.contentSize.height > 0 ? scrollView.contentSize.height : bounds.height
+        let documentHeight = max(minHeight, contentBottom + bottomPadding)
 
         lastLaidOutViewportWidth = viewportWidth
         lastLaidOutContentWidth = contentWidth
@@ -1868,6 +2047,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     for view in self.mountedViews.values {
                         (view as? FlowTextView)?.refreshViewportLayout()
                     }
+                    self.updateImageViewportVisibility()
                     self.rebuildCachedHeadingOffsets()
                 }
             })
@@ -1877,6 +2057,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 view.alphaValue = 1.0
                 (view as? FlowTextView)?.refreshViewportLayout()
             }
+            updateImageViewportVisibility()
             rebuildCachedHeadingOffsets()
         }
     }
@@ -2203,5 +2384,18 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             notifyDocumentDidMutate()
         }
         return handled
+    }
+}
+
+extension NSView {
+    func enclosingEditorCanvasHost() -> EditorCanvasHost? {
+        var cursor: NSView? = superview
+        while let view = cursor {
+            if let host = view as? EditorCanvasHost {
+                return host
+            }
+            cursor = view.superview
+        }
+        return nil
     }
 }

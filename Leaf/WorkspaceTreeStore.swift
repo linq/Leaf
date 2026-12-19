@@ -1,3 +1,4 @@
+import AppKit
 import CoreServices
 import Foundation
 import Observation
@@ -30,7 +31,7 @@ struct WorkspaceNode: Identifiable, Equatable, Hashable, Sendable {
 /// Scans a local folder into a sorted, Markdown-only tree while skipping hidden entries,
 /// symlink directory cycles, and directories that contain no Markdown Documents (such as `./assets/`).
 enum WorkspaceDirectoryScanner {
-    static let markdownExtensions: Set<String> = ["md", "markdown", "mdown", "mkd"]
+    static let markdownExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "mkdn", "mdwn"]
 
     static func canonicalURL(_ url: URL) -> URL {
         url.standardizedFileURL.resolvingSymlinksInPath()
@@ -38,6 +39,15 @@ enum WorkspaceDirectoryScanner {
 
     static func isMarkdownDocument(_ url: URL) -> Bool {
         markdownExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func isExistingMarkdownFile(_ url: URL) -> Bool {
+        guard url.isFileURL, isMarkdownDocument(url) else { return false }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            return false
+        }
+        return !isDir.boolValue
     }
 
     static func contains(documentURL: URL, in workspaceURL: URL) -> Bool {
@@ -104,6 +114,30 @@ enum WorkspaceDirectoryScanner {
         folders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         documents.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         return folders + documents
+    }
+}
+
+enum MarkdownFileDrop {
+    static func extractMarkdownFileURLs(from pasteboard: NSPasteboard) -> [URL] {
+        guard let objects = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] else {
+            return []
+        }
+        var seen: Set<String> = []
+        var result: [URL] = []
+        for url in objects where WorkspaceDirectoryScanner.isExistingMarkdownFile(url) {
+            let canonical = WorkspaceDirectoryScanner.canonicalURL(url)
+            if seen.insert(canonical.path).inserted {
+                result.append(canonical)
+            }
+        }
+        return result
+    }
+
+    static func containsMarkdownFile(_ pasteboard: NSPasteboard) -> Bool {
+        !extractMarkdownFileURLs(from: pasteboard).isEmpty
     }
 }
 

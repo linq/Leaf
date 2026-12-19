@@ -37,19 +37,31 @@ private final class TableCellLayoutManager: NSLayoutManager {
             let glyphRange = self.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             guard glyphRange.length > 0 else { return }
 
+            let codeFont = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)
+                ?? NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
             self.enumerateEnclosingRects(
                 forGlyphRange: glyphRange,
                 withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
                 in: container
             ) { rect, _ in
-                let verticalInset = min(1.5, rect.height * 0.1)
-                let pillRect = CGRect(
-                    x: origin.x + rect.minX - 2.5,
-                    y: origin.y + rect.minY + verticalInset,
-                    width: rect.width + 5.0,
-                    height: max(12.0, rect.height - verticalInset * 2.0)
+                let probedGlyph = self.glyphIndex(
+                    for: NSPoint(x: rect.minX + 1.0, y: rect.midY),
+                    in: container
                 )
-                let path = CGPath(roundedRect: pillRect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+                let clampedGlyph = max(glyphRange.location, min(probedGlyph, NSMaxRange(glyphRange) - 1))
+                let lineFrag = self.lineFragmentRect(forGlyphAt: clampedGlyph, effectiveRange: nil)
+                let baseOff = self.typesetter.baselineOffset(in: self, glyphIndex: clampedGlyph)
+                let baselineY = origin.y + lineFrag.maxY - baseOff
+                let padY = max(2.0, (codeFont.capHeight * 0.36 * 2.0).rounded() / 2.0)
+                let pillTop = baselineY - max(codeFont.ascender + 0.5, codeFont.capHeight + padY)
+                let pillBottom = baselineY + max(-codeFont.descender + 1.0, padY)
+                let pillRect = CGRect(
+                    x: origin.x + rect.minX - 2.0,
+                    y: pillTop,
+                    width: rect.width + 4.0,
+                    height: max(12.0, pillBottom - pillTop)
+                )
+                let path = CGPath(roundedRect: pillRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
                 context.addPath(path)
                 context.drawPath(using: .fillStroke)
             }
@@ -62,7 +74,13 @@ private final class TableCellLayoutManager: NSLayoutManager {
 // MARK: - Table Cell Text View (Rich Inline Runs + IME Protection)
 
 final class TableCellTextView: NSTextView {
-    var rowIndex: Int
+    var rowIndex: Int {
+        didSet {
+            if rowIndex != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
     var columnIndex: Int
     private(set) var isHeader: Bool
     private(set) var columnAlignment: TableColumnAlignment
@@ -136,7 +154,7 @@ final class TableCellTextView: NSTextView {
         isAutomaticQuoteSubstitutionEnabled = false
         isAutomaticDashSubstitutionEnabled = false
         isAutomaticTextReplacementEnabled = false
-        textContainerInset = NSSize(width: 8, height: 7)
+        textContainerInset = NSSize(width: 13, height: 8)
         insertionPointColor = palette.caretColor
         selectedTextAttributes = [.backgroundColor: palette.selectionFill]
 
@@ -393,6 +411,27 @@ final class TableCellTextView: NSTextView {
     @objc func editLink(_ sender: Any?) {
         guard !hasMarkedText() else { return }
         onRequestLinkPopover?(self)
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return enclosingEditorCanvasHost()?.handleMarkdownFileDrop(from: sender) ?? false
+        }
+        return super.performDragOperation(sender)
     }
 
     private func utf16Offset(atViewPoint point: NSPoint) -> Int? {
@@ -781,9 +820,9 @@ final class TableCellTextView: NSTextView {
     ) -> [NSAttributedString.Key: Any] {
         let style = NSMutableParagraphStyle()
         style.alignment = nsTextAlignment(for: alignment)
-        style.lineHeightMultiple = 1.32
+        style.lineHeightMultiple = 1.15
         let font = isHeader
-            ? LeafTypography.bodyFont(family: preferences.bodyFontFamily, size: CGFloat(preferences.tableHeaderFontSize), weight: .semibold)
+            ? LeafTypography.bodyFont(family: preferences.bodyFontFamily, size: CGFloat(preferences.tableHeaderFontSize), weight: .bold)
             : LeafTypography.bodyFont(family: preferences.bodyFontFamily, size: CGFloat(preferences.tableBodyFontSize), weight: .regular)
         return [
             .font: font,
@@ -824,7 +863,13 @@ final class TableCellTextView: NSTextView {
 // MARK: - Table Row View (Incremental Reuse Container)
 
 final class TableRowView: NSView {
-    var rowIndex: Int
+    var rowIndex: Int {
+        didSet {
+            if rowIndex != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
     var isHeader: Bool {
         didSet {
             if isHeader != oldValue {
@@ -895,7 +940,7 @@ final class TableRowView: NSView {
     func computeRequiredHeight(forWidth width: CGFloat) -> CGFloat {
         let count = max(1, cellViews.count)
         let colWidth = width / CGFloat(count)
-        var maxHeight: CGFloat = 34
+        var maxHeight: CGFloat = 36
         for cellView in cellViews {
             maxHeight = max(maxHeight, cellView.computeRequiredHeight(forWidth: colWidth))
         }
@@ -920,18 +965,17 @@ final class TableRowView: NSView {
         super.draw(dirtyRect)
         guard let context = NSGraphicsContext.current?.cgContext else { return }
 
-        if isHeader {
-            context.setFillColor(themePalette.headerTintBackground.cgColor)
+        if isHeader || (rowIndex > 0 && rowIndex % 2 == 0) {
+            context.setFillColor(themePalette.tableStripeBackground.cgColor)
             context.fill(bounds)
         }
 
-        let dividerColor = themePalette.border.cgColor
+        let dividerColor = themePalette.tableBorder.cgColor
         context.setFillColor(dividerColor)
 
-        // Horizontal bottom divider (slightly stronger under header row)
+        // Uniform crisp 1px horizontal bottom divider matching Typora GitHub table style
         if !isLastRow {
-            let lineHeight: CGFloat = isHeader ? 1.5 : 1.0
-            context.fill(CGRect(x: 0, y: bounds.height - lineHeight, width: bounds.width, height: lineHeight))
+            context.fill(CGRect(x: 0, y: bounds.height - 1.0, width: bounds.width, height: 1.0))
         }
 
         // Vertical dividers between columns
@@ -964,8 +1008,13 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     let deleteRowButton = NSButton()
     let addColumnButton = NSButton()
     let deleteColumnButton = NSButton()
+    let alignLeftButton = NSButton()
+    let alignCenterButton = NSButton()
+    let alignRightButton = NSButton()
     let alignmentControl = NSSegmentedControl()
     let deleteTableButton = NSButton()
+    private let toolbarDividerLeft = NSView()
+    private let toolbarDividerRight = NSView()
 
     private var hoverTrackingArea: NSTrackingArea?
 
@@ -1009,7 +1058,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         isHovered || isFocused
     }
 
-    private let toolbarStripHeight: CGFloat = 30
+    let toolbarStripHeight: CGFloat = 24
     private let gridInset: CGFloat = 1
     private var themePalette: LeafThemePalette = LeafTheme.palette(for: .system)
     private var editorPreferences: EditorPreferences = .default
@@ -1032,6 +1081,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         setupGridContainer()
         setupToolbar()
         syncRowsIncrementally(to: tableData)
+        updateToolbarControls()
         updateToolbarState(animated: false)
     }
 
@@ -1228,14 +1278,25 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         onHeightChanged?(false)
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPoint = convert(point, from: superview)
+        if localPoint.y < toolbarStripHeight {
+            if !toolbarView.isHidden && toolbarView.alphaValue > 0.01 && toolbarView.frame.contains(localPoint) {
+                return super.hitTest(point)
+            }
+            return nil
+        }
+        return super.hitTest(point)
+    }
+
     override func layout() {
         super.layout()
         let w = bounds.width
 
         // Floating minimalist top micro-bar aligned top-right
-        let barHeight: CGFloat = 24
-        let barWidth = min(w, 256)
-        toolbarView.frame = NSRect(x: max(0, w - barWidth), y: 2, width: barWidth, height: barHeight)
+        let barHeight: CGFloat = 22
+        let barWidth = min(w, 236)
+        toolbarView.frame = NSRect(x: max(0, w - barWidth), y: 0, width: barWidth, height: barHeight)
         layoutToolbarButtons()
 
         // Flipped grid container below the reserved top strip (row 0 header at top, body rows downward)
@@ -1604,6 +1665,18 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         setActiveColumnAlignment(selected)
     }
 
+    @objc func alignLeftAction(_ sender: Any? = nil) {
+        setActiveColumnAlignment(.left)
+    }
+
+    @objc func alignCenterAction(_ sender: Any? = nil) {
+        setActiveColumnAlignment(.center)
+    }
+
+    @objc func alignRightAction(_ sender: Any? = nil) {
+        setActiveColumnAlignment(.right)
+    }
+
     func setActiveColumnAlignment(_ alignment: TableColumnAlignment) {
         let col = max(0, min(activeCell.column, tableData.columnCount - 1))
         guard let updatedTable = onSetColumnAlignment?(blockID, col, alignment) else { return }
@@ -1629,7 +1702,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
 
     private func setupGridContainer() {
         gridContainer.wantsLayer = true
-        gridContainer.layer?.cornerRadius = 8
+        gridContainer.layer?.cornerRadius = 0
         gridContainer.layer?.borderWidth = 1
         gridContainer.layer?.masksToBounds = true
         addSubview(gridContainer)
@@ -1641,7 +1714,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
 
     private func setupToolbar() {
         toolbarView.wantsLayer = true
-        toolbarView.layer?.cornerRadius = 7
+        toolbarView.layer?.cornerRadius = 5
         toolbarView.layer?.borderWidth = 0.75
         addSubview(toolbarView)
 
@@ -1674,23 +1747,41 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             action: #selector(deleteColumnAction(_:))
         )
 
+        toolbarDividerLeft.wantsLayer = true
+        toolbarView.addSubview(toolbarDividerLeft)
+
+        configureAlignmentButton(
+            alignLeftButton,
+            symbol: "text.alignleft",
+            fallbackTitle: "L",
+            toolTip: "Align Left",
+            action: #selector(alignLeftAction(_:))
+        )
+        configureAlignmentButton(
+            alignCenterButton,
+            symbol: "text.aligncenter",
+            fallbackTitle: "C",
+            toolTip: "Align Center",
+            action: #selector(alignCenterAction(_:))
+        )
+        configureAlignmentButton(
+            alignRightButton,
+            symbol: "text.alignright",
+            fallbackTitle: "R",
+            toolTip: "Align Right",
+            action: #selector(alignRightAction(_:))
+        )
+
         alignmentControl.segmentCount = 3
         alignmentControl.trackingMode = .selectOne
-        alignmentControl.segmentStyle = .texturedRounded
         alignmentControl.controlSize = .small
-        let symbols = ["text.alignleft", "text.aligncenter", "text.alignright"]
-        let labels = ["L", "C", "R"]
-        for (idx, sym) in symbols.enumerated() {
-            if let img = NSImage(systemSymbolName: sym, accessibilityDescription: labels[idx]) {
-                alignmentControl.setImage(img, forSegment: idx)
-            } else {
-                alignmentControl.setLabel(labels[idx], forSegment: idx)
-            }
-            alignmentControl.setWidth(24, forSegment: idx)
-        }
         alignmentControl.target = self
         alignmentControl.action = #selector(alignmentChangedAction(_:))
+        alignmentControl.isHidden = true
         toolbarView.addSubview(alignmentControl)
+
+        toolbarDividerRight.wantsLayer = true
+        toolbarView.addSubview(toolbarDividerRight)
 
         configureIconButton(
             deleteTableButton,
@@ -1699,9 +1790,27 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             toolTip: "Delete Table",
             action: #selector(deleteTableAction(_:))
         )
-        deleteTableButton.contentTintColor = .systemRed
 
         applyAppearanceColors()
+    }
+
+    private func configureAlignmentButton(
+        _ button: NSButton,
+        symbol: String,
+        fallbackTitle: String,
+        toolTip: String,
+        action: Selector
+    ) {
+        configureIconButton(
+            button,
+            symbol: symbol,
+            fallbackTitle: fallbackTitle,
+            toolTip: toolTip,
+            action: action
+        )
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 4
+        button.layer?.masksToBounds = true
     }
 
     private func configureIconButton(
@@ -1715,7 +1824,9 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         button.isBordered = false
         button.controlSize = .small
         button.toolTip = toolTip
-        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip) {
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?
+            .withSymbolConfiguration(symbolConfig) {
             button.image = image
             button.imagePosition = .imageOnly
         } else {
@@ -1729,36 +1840,83 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
 
     private func layoutToolbarButtons() {
         let h = toolbarView.bounds.height
-        var x: CGFloat = 6
+        let btnY: CGFloat = 1
+        let btnH = h - 2
         let btnW: CGFloat = 24
-        let gap: CGFloat = 4
+        let tightGap: CGFloat = 2
+        let dividerGap: CGFloat = 5
+        let dividerH: CGFloat = 12
+        let dividerY = floor((h - dividerH) / 2.0)
 
+        var x: CGFloat = 6
         for button in [addRowButton, deleteRowButton, addColumnButton, deleteColumnButton] {
-            button.frame = NSRect(x: x, y: 2, width: btnW, height: h - 4)
-            x += btnW + gap
+            button.frame = NSRect(x: x, y: btnY, width: btnW, height: btnH)
+            x += btnW + tightGap
         }
-        x += 4
-        alignmentControl.frame = NSRect(x: x, y: 2, width: 78, height: h - 4)
-        x += 78 + 8
-        deleteTableButton.frame = NSRect(x: x, y: 2, width: btnW, height: h - 4)
+        x -= tightGap
+
+        x += dividerGap
+        toolbarDividerLeft.frame = NSRect(x: x, y: dividerY, width: 1, height: dividerH)
+        x += 1 + dividerGap
+
+        let alignStartX = x
+        for button in [alignLeftButton, alignCenterButton, alignRightButton] {
+            button.frame = NSRect(x: x, y: btnY, width: btnW, height: btnH)
+            x += btnW + tightGap
+        }
+        x -= tightGap
+        alignmentControl.frame = NSRect(x: alignStartX, y: btnY, width: x - alignStartX, height: btnH)
+
+        x += dividerGap
+        toolbarDividerRight.frame = NSRect(x: x, y: dividerY, width: 1, height: dividerH)
+        x += 1 + dividerGap
+
+        deleteTableButton.frame = NSRect(x: x, y: btnY, width: btnW, height: btnH)
     }
 
     private func applyAppearanceColors() {
         gridContainer.layer?.borderWidth = isCrossBlockSelected ? 2.0 : 1.0
         gridContainer.layer?.borderColor = isCrossBlockSelected
             ? themePalette.accent.cgColor
-            : themePalette.border.cgColor
+            : themePalette.tableBorder.cgColor
         gridContainer.layer?.backgroundColor = themePalette.canvasBackground.cgColor
         crossBlockSelectionOverlay.isHidden = !isCrossBlockSelected
         crossBlockSelectionOverlay.backgroundColor = themePalette.selectionFill.withAlphaComponent(0.32).cgColor
-        toolbarView.layer?.backgroundColor = themePalette.elevatedSurfaceBackground.cgColor
-        toolbarView.layer?.borderColor = themePalette.border.cgColor
+        toolbarView.layer?.backgroundColor = themePalette.canvasBackground.withAlphaComponent(0.96).cgColor
+        toolbarView.layer?.borderColor = themePalette.tableBorder.cgColor
+        toolbarDividerLeft.layer?.backgroundColor = themePalette.tableBorder.cgColor
+        toolbarDividerRight.layer?.backgroundColor = themePalette.tableBorder.cgColor
         for button in [addRowButton, deleteRowButton, addColumnButton, deleteColumnButton] {
             button.contentTintColor = themePalette.secondaryText
         }
+        deleteTableButton.contentTintColor = NSColor.systemRed.withAlphaComponent(0.72)
+        updateAlignmentButtonAppearance()
         for rowView in rowViews {
             rowView.themePalette = themePalette
             rowView.needsDisplay = true
+        }
+    }
+
+    private func updateAlignmentButtonAppearance() {
+        let activeAlignment: TableColumnAlignment
+        if activeCell.column >= 0 && activeCell.column < tableData.alignments.count {
+            activeAlignment = tableData.alignments[activeCell.column]
+        } else {
+            activeAlignment = .left
+        }
+        let buttons: [(NSButton, TableColumnAlignment)] = [
+            (alignLeftButton, .left),
+            (alignCenterButton, .center),
+            (alignRightButton, .right)
+        ]
+        for (button, alignment) in buttons {
+            let isSelected = (alignment == activeAlignment)
+            button.layer?.backgroundColor = isSelected
+                ? themePalette.taskCheckboxCheckedFill.cgColor
+                : NSColor.clear.cgColor
+            button.contentTintColor = isSelected
+                ? themePalette.primaryText
+                : themePalette.secondaryText
         }
     }
 
@@ -1775,6 +1933,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         case .right:
             alignmentControl.selectedSegment = 2
         }
+        updateAlignmentButtonAppearance()
     }
 
     private func updateToolbarState(animated: Bool) {

@@ -54,8 +54,11 @@ final class LeafDocument: NSDocument {
     private var pendingExternalCheckWorkItem: DispatchWorkItem?
     private var windowObservers: [NSObjectProtocol] = []
 
-    override class var autosavesInPlace: Bool { true }
-    override class var preservesVersions: Bool { true }
+    nonisolated override class var autosavesInPlace: Bool { true }
+    // Do not override `preservesVersions`: NSDocument's default implementation returns
+    // `autosavesInPlace` (true) without a Swift @MainActor executor check, whereas AppKit's
+    // header omits NS_SWIFT_NONISOLATED on `preservesVersions` even though AppKit queries it
+    // on a background GCD queue during version preservation after saving.
 
     override var fileURL: URL? {
         didSet {

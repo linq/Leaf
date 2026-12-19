@@ -70,7 +70,7 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
         bodyFontFamily: BodyFontFamily = .system,
         fontSize: Double = 16.0,
         lineHeightMultiple: Double = 1.45,
-        maxReadingWidth: Double = 720.0,
+        maxReadingWidth: Double = 800.0,
         smoothCaretEnabled: Bool = true
     ) {
         self.themePreset = themePreset
@@ -87,7 +87,7 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
         let bodyFontFamily = try container.decodeIfPresent(BodyFontFamily.self, forKey: .bodyFontFamily) ?? .system
         let fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 16.0
         let lineHeightMultiple = try container.decodeIfPresent(Double.self, forKey: .lineHeightMultiple) ?? 1.45
-        let maxReadingWidth = try container.decodeIfPresent(Double.self, forKey: .maxReadingWidth) ?? 720.0
+        let maxReadingWidth = try container.decodeIfPresent(Double.self, forKey: .maxReadingWidth) ?? 800.0
         let smoothCaretEnabled = try container.decodeIfPresent(Bool.self, forKey: .smoothCaretEnabled) ?? true
 
         self.init(
@@ -109,19 +109,19 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
     public func headingFontSize(level: Int) -> Double {
         let baseSize: Double
         switch level {
-        case 1: baseSize = 30.0
-        case 2: baseSize = 24.0
-        case 3: baseSize = 20.0
-        case 4: baseSize = 18.0
+        case 1: baseSize = 36.0
+        case 2: baseSize = 28.0
+        case 3: baseSize = 24.0
+        case 4: baseSize = 20.0
         case 5: baseSize = 16.0
-        default: baseSize = 15.0
+        default: baseSize = 16.0
         }
         return (baseSize * fontScale * 2.0).rounded() / 2.0
     }
 
     public var headingLineHeightMultiple: Double {
-        let scaled = 1.25 + (lineHeightMultiple - 1.45) * 0.45
-        return max(1.12, min(1.55, (scaled * 100.0).rounded() / 100.0))
+        let scaled = 1.12 + (lineHeightMultiple - 1.45) * 0.45
+        return max(1.05, min(1.45, (scaled * 100.0).rounded() / 100.0))
     }
 
     public var codeBlockFontSize: Double {
@@ -129,7 +129,7 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
     }
 
     public var codeBlockLineHeight: Double {
-        max(17.0, (codeBlockFontSize * 1.48).rounded())
+        max(19.0, (codeBlockFontSize * 1.60).rounded())
     }
 
     public var sourceModeFontSize: Double {
@@ -141,11 +141,11 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
     }
 
     public var tableHeaderFontSize: Double {
-        max(12.0, ((14.0 * fontScale) * 2.0).rounded() / 2.0)
+        max(12.0, ((16.0 * fontScale) * 2.0).rounded() / 2.0)
     }
 
     public var tableBodyFontSize: Double {
-        max(12.0, ((14.5 * fontScale) * 2.0).rounded() / 2.0)
+        max(12.0, ((16.0 * fontScale) * 2.0).rounded() / 2.0)
     }
 
     // MARK: - Clamping
@@ -162,7 +162,7 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
     }
 
     public static func clampMaxReadingWidth(_ value: Double) -> Double {
-        guard value.isFinite else { return 720.0 }
+        guard value.isFinite else { return 800.0 }
         return min(maxReadingWidthRange.upperBound, max(maxReadingWidthRange.lowerBound, value.rounded()))
     }
 }

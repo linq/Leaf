@@ -84,7 +84,7 @@ extension EditorSession {
         for stored in storedBlocks {
             let block = stored.block
             switch block.kind {
-            case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown, .codeBlock:
+            case .paragraph, .heading, .blockquote, .listItem, .htmlComment, .htmlBlock, .rawMarkdown, .codeBlock:
                 for range in Self.utf16MatchRanges(in: block.plainText, query: query, options: options) {
                     results.append(FindMatch(location: .block(block.id), utf16Range: range))
                 }
@@ -340,7 +340,7 @@ extension EditorSession {
         for index in storedBlocks.indices {
             let block = storedBlocks[index].block
             switch block.kind {
-            case .codeBlock:
+            case .codeBlock, .htmlBlock:
                 let ranges = Self.utf16MatchRanges(in: block.plainText, query: query, options: options)
                 guard !ranges.isEmpty else { continue }
                 let updated = Self.replacingUTF16Ranges(ranges, in: block.plainText, with: codeNormalized)
@@ -348,7 +348,7 @@ extension EditorSession {
                 storedBlocks[index].markDirty(runs: [InlineRun(text: updated)])
                 totalReplaced += Self.changedRangeCount(ranges, in: block.plainText, replacement: codeNormalized)
 
-            case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
+            case .paragraph, .heading, .blockquote, .listItem, .htmlComment, .rawMarkdown:
                 let ranges = Self.utf16MatchRanges(in: block.plainText, query: query, options: options)
                 guard !ranges.isEmpty else { continue }
                 let updatedRuns = Self.replacingUTF16Ranges(ranges, in: block.runs, with: flattened)
@@ -508,7 +508,7 @@ extension EditorSession {
             guard let index = blockIndex(for: blockID) else { return nil }
             let block = storedBlocks[index].block
             switch block.kind {
-            case .codeBlock:
+            case .codeBlock, .htmlBlock:
                 let nsText = block.plainText as NSString
                 let totalLen = nsText.length
                 guard match.utf16Range.lowerBound >= 0,
@@ -532,7 +532,7 @@ extension EditorSession {
                     didMutate: didMutate
                 )
 
-            case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
+            case .paragraph, .heading, .blockquote, .listItem, .htmlComment, .rawMarkdown:
                 let totalLen = block.runs.utf16Length
                 guard match.utf16Range.lowerBound >= 0,
                       match.utf16Range.upperBound <= totalLen,

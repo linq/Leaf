@@ -25,14 +25,14 @@ internal extension Array where Element == InlineRun {
 
             if utf16Offset < runEnd {
                 if !isReplacingRange && utf16Offset == runStart && runStart == 0 {
-                    if run.style.contains(.code) || run.linkDestination != nil {
+                    if run.style.contains(.code) || run.style.contains(.htmlComment) || run.linkDestination != nil {
                         return .plain
                     }
                 }
                 return TypingStyle(style: run.style, linkDestination: run.linkDestination)
             }
             if utf16Offset == runEnd {
-                if !isReplacingRange && (run.style.contains(.code) || run.linkDestination != nil) {
+                if !isReplacingRange && (run.style.contains(.code) || run.style.contains(.htmlComment) || run.linkDestination != nil) {
                     return .plain
                 }
                 return TypingStyle(style: run.style, linkDestination: run.linkDestination)

@@ -111,7 +111,7 @@ internal struct DirtyBlockSerializer: Sendable {
             return serializeTable(table, lineEnding: lineEnding)
         case .image(let image):
             return serializeImage(image)
-        case .rawMarkdown:
+        case .htmlComment, .htmlBlock, .rawMarkdown:
             return block.plainText
         }
     }

@@ -785,7 +785,7 @@ extension EditorSession {
                 if !flat.isEmpty {
                     result.appendMerged(InlineRun(text: flat, style: .code))
                 }
-            case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
+            case .paragraph, .heading, .blockquote, .listItem, .htmlComment, .htmlBlock, .rawMarkdown:
                 for run in block.runs {
                     result.appendMerged(run)
                 }

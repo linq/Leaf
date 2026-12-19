@@ -17,6 +17,8 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     private(set) var imageData: ImageData
     private(set) var loadState: ImageLoadState = .idle
     private(set) var decodedImage: DecodedImage?
+    private(set) var intrinsicPixelSize: CGSize?
+    private(set) var isNearViewport: Bool = true
     private(set) var isSelected: Bool = false
     private(set) var isCrossBlockSelected: Bool = false
     private(set) var isPopoverPresented: Bool = false
@@ -161,6 +163,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         }
         if sourceChanged {
             decodedImage = nil
+            intrinsicPixelSize = nil
             imageLayer.contents = nil
             loadState = .idle
             lastRequestedPixelWidth = 0
@@ -233,11 +236,42 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     func retryLoad() {
         pipeline.cache.removeEntries(forSource: imageData.source)
         decodedImage = nil
+        intrinsicPixelSize = nil
         imageLayer.contents = nil
         loadState = .idle
         lastRequestedPixelWidth = 0
         lastRequestedPixelHeight = 0
         reloadImageIfNeeded(forContentWidth: bounds.width > 0 ? bounds.width : lastContentWidth, force: true)
+    }
+
+    /// Attaches or releases the Core Animation bitmap contents based on viewport proximity so off-screen
+    /// images never force Core Animation backing uploads or pin bitmaps evicted from the LRU cache.
+    func setNearViewport(_ near: Bool) {
+        guard isNearViewport != near else { return }
+        isNearViewport = near
+        if near {
+            restoreImageLayerIfLoaded()
+        } else {
+            decodedImage = nil
+            imageLayer.contents = nil
+        }
+    }
+
+    func teardownForRemoval() {
+        cancelPendingLoad()
+        decodedImage = nil
+        intrinsicPixelSize = nil
+        imageLayer.contents = nil
+        onUpdateImage = nil
+        onDeleteBlock = nil
+        onExitBelow = nil
+        onNavigateOut = nil
+        onFocusGained = nil
+        onHeightChanged = nil
+        onRequestEditPopover = nil
+        backingScaleProvider = nil
+        reduceMotionProvider = nil
+        selectionCoordinator = nil
     }
 
     func cancelPendingLoad() {
@@ -275,9 +309,8 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         let scale = CGFloat(ImageData.clampedScale(imageData.scale))
         let maxScaledWidth = max(80, floor(contentWidth * scale))
 
-        if let decoded = decodedImage {
+        if let intrinsic = decodedImage?.intrinsicPixelSize ?? intrinsicPixelSize {
             let backingScale = resolvedBackingScale()
-            let intrinsic = decoded.intrinsicPixelSize
             if intrinsic.width > 0 && intrinsic.height > 0 {
                 let naturalPointsWidth = intrinsic.width / max(1.0, backingScale)
                 let targetWidth = min(maxScaledWidth, max(80, floor(naturalPointsWidth * scale)))
@@ -397,6 +430,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
             lastRequestedPixelWidth = pixelBounds.width
             lastRequestedPixelHeight = pixelBounds.height
             decodedImage = nil
+            intrinsicPixelSize = nil
             imageLayer.contents = nil
             transitionLoadState(to: .failed(ImageAssetError.emptySource.localizedDescription))
             return
@@ -458,6 +492,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
                 guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
                 self.loadTask = nil
                 self.decodedImage = nil
+                self.intrinsicPixelSize = nil
                 self.imageLayer.contents = nil
                 self.transitionLoadState(to: .failed(error.localizedDescription))
                 self.needsLayout = true
@@ -466,10 +501,36 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         }
     }
 
+    private func restoreImageLayerIfLoaded() {
+        guard case .loaded = loadState, imageLayer.contents == nil else { return }
+        let source = imageData.source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty else { return }
+        let width = bounds.width > 0 ? bounds.width : lastContentWidth
+        let pixelBounds = targetPixelBounds(forContentWidth: width)
+        if let cached = pipeline.cachedImage(
+            source: source,
+            documentURL: documentURLProvider(),
+            targetPixelWidth: pixelBounds.width,
+            maxPixelHeight: pixelBounds.height
+        ) {
+            decodedImage = cached
+            imageLayer.contents = cached.cgImage
+        } else {
+            loadState = .idle
+            reloadImageIfNeeded(forContentWidth: width, force: true)
+        }
+    }
+
     private func applyLoadedImage(_ decoded: DecodedImage) {
         let previousHeight = bounds.height
-        decodedImage = decoded
-        imageLayer.contents = decoded.cgImage
+        intrinsicPixelSize = decoded.intrinsicPixelSize
+        if isNearViewport {
+            decodedImage = decoded
+            imageLayer.contents = decoded.cgImage
+        } else {
+            decodedImage = nil
+            imageLayer.contents = nil
+        }
         transitionLoadState(to: .loaded(
             decodedPixelSize: decoded.decodedPixelSize,
             intrinsicPixelSize: decoded.intrinsicPixelSize
@@ -477,7 +538,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         needsLayout = true
         let nextHeight = computeRequiredHeight(forWidth: lastContentWidth)
         if abs(nextHeight - previousHeight) > 1.0 {
-            onHeightChanged?(true)
+            onHeightChanged?(isNearViewport)
         }
     }
 

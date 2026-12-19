@@ -271,7 +271,7 @@ public final class EditorSession {
                 let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: 0)
                 self.selection = .collapsed(at: caret)
                 return caret
-            case .codeBlock:
+            case .codeBlock, .htmlBlock:
                 pendingTypingStyle = nil
                 let existing = storedBlocks[range.startIndex].block.plainText as NSString
                 let replaceRange = NSRange(location: range.startOffset, length: range.endOffset - range.startOffset)
@@ -281,7 +281,7 @@ public final class EditorSession {
                 let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: newOffset)
                 self.selection = .collapsed(at: caret)
                 return caret
-            case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
+            case .paragraph, .heading, .blockquote, .listItem, .htmlComment, .rawMarkdown:
                 break
             }
         } else {
@@ -480,6 +480,12 @@ public final class EditorSession {
                 with: "\n"
             )
         }
+        if case .htmlBlock = currentKind {
+            return replaceText(
+                in: .collapsed(at: DocumentPosition(blockID: position.blockID, utf16Offset: clampedOffset)),
+                with: "\n"
+            )
+        }
 
         // Enter-triggered Heavy Block Input Rules (`---`, ```lang, `| Col 1 | Col 2 |`).
         if mode == .rendered && !isComposing && clampedOffset == blockLen,
@@ -521,7 +527,7 @@ public final class EditorSession {
                 let caret = DocumentPosition(blockID: storedBlocks[index].block.id, utf16Offset: 0)
                 self.selection = .collapsed(at: caret)
                 return caret
-            case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
+            case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .htmlComment, .htmlBlock, .rawMarkdown:
                 break
             }
         }
@@ -638,6 +644,15 @@ public final class EditorSession {
             return caret
         }
 
+        if case .htmlBlock = currentKind {
+            if plainText.length == 0 {
+                return deleteHeavyBlock(at: position.blockID)
+            }
+            let caret = DocumentPosition(blockID: position.blockID, utf16Offset: 0)
+            self.selection = .collapsed(at: caret)
+            return caret
+        }
+
         // At offset 0, downgrade or exit structured blocks before merging across blocks.
         let downgradedKind: BlockKind?
         switch currentKind {
@@ -653,7 +668,7 @@ public final class EditorSession {
                 return caret
             }
             downgradedKind = .paragraph
-        case .paragraph, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
+        case .paragraph, .thematicBreak, .codeBlock, .table, .image, .htmlComment, .htmlBlock, .rawMarkdown:
             downgradedKind = nil
         }
 
@@ -708,6 +723,13 @@ public final class EditorSession {
             return caret
         }
 
+        if case .htmlBlock = previousKind {
+            let previousLen = storedBlocks[previousIndex].block.runs.utf16Length
+            let caret = DocumentPosition(blockID: storedBlocks[previousIndex].block.id, utf16Offset: previousLen)
+            self.selection = .collapsed(at: caret)
+            return caret
+        }
+
         if case .image = previousKind {
             let caret = DocumentPosition(blockID: storedBlocks[previousIndex].block.id, utf16Offset: 0)
             self.selection = .collapsed(at: caret)
@@ -746,6 +768,18 @@ public final class EditorSession {
                 return
             }
             let normalized = code.replacingOccurrences(of: "\r\n", with: "\n")
+            guard storedBlocks[index].block.plainText != normalized else { return }
+            storedBlocks[index].markDirty(runs: [InlineRun(text: normalized)])
+        }
+    }
+
+    public func updateHTMLBlock(at blockID: BlockID, html: String) {
+        recordUndoMutation {
+            guard let index = blockIndex(for: blockID),
+                  case .htmlBlock = storedBlocks[index].block.kind else {
+                return
+            }
+            let normalized = html.replacingOccurrences(of: "\r\n", with: "\n")
             guard storedBlocks[index].block.plainText != normalized else { return }
             storedBlocks[index].markDirty(runs: [InlineRun(text: normalized)])
         }
@@ -1140,7 +1174,7 @@ public final class EditorSession {
             return .blockquote
         case .listItem:
             return .listItem
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .htmlComment, .htmlBlock, .rawMarkdown:
             return .standard
         }
     }
@@ -1154,7 +1188,7 @@ public final class EditorSession {
                 return .listItem(kind: .task(checked: false), depth: depth)
             }
             return kind
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .htmlComment, .htmlBlock, .rawMarkdown:
             return .paragraph
         }
     }
@@ -1172,7 +1206,7 @@ public final class EditorSession {
             case .task:
                 return .listItem(kind: .task(checked: false), depth: depth)
             }
-        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .rawMarkdown:
+        case .paragraph, .heading, .thematicBreak, .codeBlock, .table, .image, .htmlComment, .htmlBlock, .rawMarkdown:
             return .paragraph
         }
     }

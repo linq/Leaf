@@ -243,6 +243,16 @@ final class DownsampledImageLRUCache: @unchecked Sendable {
         }
     }
 
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        entries.removeAll()
+        head = nil
+        tail = nil
+        _currentMemoryBytes = 0
+    }
+
     private func insertAtHead(_ node: Node) {
         node.prev = nil
         node.next = head
@@ -406,11 +416,12 @@ final class ImageAssetPipeline: @unchecked Sendable {
             return cached
         }
 
-        let rawData: Data
+        let decoded: DecodedImage
         if ImageData.isRemoteSource(trimmed) {
             guard let url = URL(string: trimmed) else {
                 throw ImageAssetError.invalidURL(trimmed)
             }
+            let rawData: Data
             do {
                 rawData = try await remoteFetcher(url)
             } catch is CancellationError {
@@ -423,43 +434,62 @@ final class ImageAssetPipeline: @unchecked Sendable {
                 }
                 throw ImageAssetError.networkFailure(error.localizedDescription)
             }
-        } else {
-            rawData = try await runCancellableDetached {
+
+            try Task.checkCancellation()
+
+            try await decodeGate.acquire()
+            do {
                 try Task.checkCancellation()
-                if trimmed.lowercased().hasPrefix("file://"),
-                   let fileURL = URL(string: trimmed) {
-                    do {
-                        return try assetStore.readExternalFile(at: fileURL)
-                    } catch {
-                        throw ImageAssetError.assetNotFound(trimmed)
+                decoded = try await runCancellableDetached {
+                    try Task.checkCancellation()
+                    return try ImageIODownsampler.downsample(
+                        data: rawData,
+                        targetPixelWidth: clampedWidth,
+                        maxPixelHeight: clampedHeight
+                    )
+                }
+                await decodeGate.release()
+            } catch {
+                await decodeGate.release()
+                throw error
+            }
+        } else {
+            // Serialize local file read + ImageIO downsample inside `decodeGate` so concurrent loads
+            // never hold multiple uncompressed/compressed image buffers in memory simultaneously.
+            try await decodeGate.acquire()
+            do {
+                try Task.checkCancellation()
+                decoded = try await runCancellableDetached {
+                    try autoreleasepool {
+                        try Task.checkCancellation()
+                        let rawData: Data
+                        if trimmed.lowercased().hasPrefix("file://"),
+                           let fileURL = URL(string: trimmed) {
+                            do {
+                                rawData = try assetStore.readExternalFile(at: fileURL)
+                            } catch {
+                                throw ImageAssetError.assetNotFound(trimmed)
+                            }
+                        } else {
+                            do {
+                                rawData = try assetStore.readAsset(relativePath: trimmed, relativeTo: documentURL)
+                            } catch {
+                                throw ImageAssetError.assetNotFound(trimmed)
+                            }
+                        }
+                        try Task.checkCancellation()
+                        return try ImageIODownsampler.downsample(
+                            data: rawData,
+                            targetPixelWidth: clampedWidth,
+                            maxPixelHeight: clampedHeight
+                        )
                     }
                 }
-                do {
-                    return try assetStore.readAsset(relativePath: trimmed, relativeTo: documentURL)
-                } catch {
-                    throw ImageAssetError.assetNotFound(trimmed)
-                }
+                await decodeGate.release()
+            } catch {
+                await decodeGate.release()
+                throw error
             }
-        }
-
-        try Task.checkCancellation()
-
-        try await decodeGate.acquire()
-        let decoded: DecodedImage
-        do {
-            try Task.checkCancellation()
-            decoded = try await runCancellableDetached {
-                try Task.checkCancellation()
-                return try ImageIODownsampler.downsample(
-                    data: rawData,
-                    targetPixelWidth: clampedWidth,
-                    maxPixelHeight: clampedHeight
-                )
-            }
-            await decodeGate.release()
-        } catch {
-            await decodeGate.release()
-            throw error
         }
 
         try Task.checkCancellation()

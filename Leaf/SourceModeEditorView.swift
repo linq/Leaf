@@ -4,6 +4,7 @@ import LeafCore
 final class SourceModeTextView: NSTextView {
     var onComposingChanged: ((Bool) -> Void)?
     var onCompositionCommitted: (() -> Void)?
+    var onHandleMarkdownFileDrop: ((any NSDraggingInfo) -> Bool)?
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
@@ -18,6 +19,27 @@ final class SourceModeTextView: NSTextView {
             onCompositionCommitted?()
         }
     }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
+            return onHandleMarkdownFileDrop?(sender) ?? false
+        }
+        return super.performDragOperation(sender)
+    }
 }
 
 /// Plain-text Markdown source editor for Source Mode with lightweight pure-Swift lexical coloring.
@@ -28,6 +50,7 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
     var onSourceTextChanged: ((String) -> Void)?
     var onComposingChanged: ((Bool) -> Void)?
     var onViewportOrSelectionChanged: ((Int, Bool) -> Void)?
+    var onOpenDroppedMarkdownURLs: (([URL]) -> Void)?
     var highlightSpansProvider: (() -> [SyntaxHighlightSpan])?
 
     private var themePalette: LeafThemePalette = LeafTheme.palette(for: .system)
@@ -46,7 +69,7 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
     private var maxReadingWidth: CGFloat {
         CGFloat(editorPreferences.maxReadingWidth)
     }
-    private let verticalPadding: CGFloat = 48
+    private let verticalPadding: CGFloat = 24
 
     private var isApplyingProgrammaticUpdate = false
     private var isProgrammaticScrolling = false
@@ -69,8 +92,24 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+        registerForDraggedTypes([.fileURL])
 
         configureScrollViewAndTextView()
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) ? .copy : []
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let urls = MarkdownFileDrop.extractMarkdownFileURLs(from: sender.draggingPasteboard)
+        guard !urls.isEmpty else { return false }
+        onOpenDroppedMarkdownURLs?(urls)
+        return true
     }
 
     @available(*, unavailable)
@@ -436,6 +475,12 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         textView.onCompositionCommitted = { [weak self] in
             guard let self, !self.isApplyingProgrammaticUpdate else { return }
             self.commitCurrentTextIfChanged()
+        }
+        textView.onHandleMarkdownFileDrop = { [weak self] draggingInfo in
+            let urls = MarkdownFileDrop.extractMarkdownFileURLs(from: draggingInfo.draggingPasteboard)
+            guard !urls.isEmpty else { return false }
+            self?.onOpenDroppedMarkdownURLs?(urls)
+            return true
         }
 
         scrollView.documentView = textView

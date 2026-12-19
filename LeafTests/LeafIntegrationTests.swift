@@ -450,17 +450,18 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(codePills[0].width, 16)
         XCTAssertGreaterThan(codePills[0].height, 12)
 
-        // Link renders in linkColor with underline
+        // Link renders in theme link color with underline
+        let systemPalette = LeafTheme.palette(for: .system)
         let linkOffset = ("粗体 斜体 删除 code " as NSString).length
         let linkColor = attributed.attribute(.foregroundColor, at: linkOffset, effectiveRange: nil) as? NSColor
         let linkUnderline = attributed.attribute(.underlineStyle, at: linkOffset, effectiveRange: nil) as? Int
-        XCTAssertEqual(linkColor, .linkColor)
+        XCTAssertEqual(linkColor, systemPalette.link)
         XCTAssertEqual(linkUnderline, NSUnderlineStyle.single.rawValue)
 
         // Subsequent text after link resets to plain styling
         let plainOffset = ("粗体 斜体 删除 code Leaf " as NSString).length
         let plainColor = attributed.attribute(.foregroundColor, at: plainOffset, effectiveRange: nil) as? NSColor
-        XCTAssertEqual(plainColor, .labelColor)
+        XCTAssertEqual(plainColor, systemPalette.primaryText)
         XCTAssertNil(attributed.attribute(.underlineStyle, at: plainOffset, effectiveRange: nil))
 
         // Moving caret back inside rendered bold and link edits in place without revealing markers
@@ -833,12 +834,12 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(codeView.languagePopup.frame.minX, codeView.bounds.midX)
         XCTAssertEqual(codeView.languagePopup.selectedItem?.title, "Swift")
 
-        // Line numbers toggle works
-        XCTAssertTrue(codeView.showLineNumbers)
-        codeView.setShowLineNumbers(false)
+        // Line numbers default off in clean reading state and toggle cleanly
         XCTAssertFalse(codeView.showLineNumbers)
         codeView.setShowLineNumbers(true)
         XCTAssertTrue(codeView.showLineNumbers)
+        codeView.setShowLineNumbers(false)
+        XCTAssertFalse(codeView.showLineNumbers)
 
         // Type code + Tab indentation inside code block
         codeView.codeTextView.insertText("let count = 42", replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -1154,7 +1155,7 @@ final class LeafIntegrationTests: XCTestCase {
         let codeFont = attrA.attribute(.font, at: codeOffset, effectiveRange: nil) as? NSFont
         XCTAssertTrue(codeFont?.isFixedPitch == true)
         let linkOffset = ("粗体 斜体 code " as NSString).length
-        XCTAssertEqual(attrA.attribute(.foregroundColor, at: linkOffset, effectiveRange: nil) as? NSColor, .linkColor)
+        XCTAssertEqual(attrA.attribute(.foregroundColor, at: linkOffset, effectiveRange: nil) as? NSColor, LeafTheme.palette(for: .system).link)
 
         // Exercise offscreen drawing of TableBlockView including TableCellLayoutManager inline code pills
         if let rep = tableView.bitmapImageRepForCachingDisplay(in: tableView.bounds) {
@@ -3354,7 +3355,7 @@ final class LeafIntegrationTests: XCTestCase {
 
         let flowView = try XCTUnwrap(host.flowTextViews.first)
         let initialWidth = flowView.frame.width
-        XCTAssertEqual(initialWidth, 720, accuracy: 1.0)
+        XCTAssertEqual(initialWidth, 800, accuracy: 1.0)
 
         // Scroll partway down and place caret in the middle to verify live updates preserve scroll & selection.
         host.scrollView.contentView.scroll(to: NSPoint(x: 0, y: 180))
@@ -3400,7 +3401,7 @@ final class LeafIntegrationTests: XCTestCase {
         store.resetToDefaults()
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         XCTAssertEqual(store.preferences, .default)
-        XCTAssertEqual(flowView.frame.width, 720, accuracy: 1.0)
+        XCTAssertEqual(flowView.frame.width, 800, accuracy: 1.0)
         prefsController.close()
     }
 
@@ -3761,6 +3762,694 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertLessThan(p95Ms, 8.33, "Scroll P95 step duration must stay within the 8.33 ms 120Hz frame budget")
 
         controller.close()
+    }
+
+    func testSaveCommandPathPreservesVersionsOffMainThreadWithoutCrashing() async throws {
+        // 1. Verify AppKit's background version-preservation queue can query +preservesVersions
+        //    and +autosavesInPlace on LeafDocument without triggering a Swift @MainActor executor trap.
+        let backgroundFlags: (autosaves: Bool, preserves: Bool) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .default).async {
+                let docClass: AnyClass = LeafDocument.self
+                let autosavesSel = NSSelectorFromString("autosavesInPlace")
+                let preservesSel = NSSelectorFromString("preservesVersions")
+                typealias BoolClassMethod = @convention(c) (AnyClass, Selector) -> ObjCBool
+                let autosavesIMP = class_getMethodImplementation(object_getClass(docClass), autosavesSel)
+                let preservesIMP = class_getMethodImplementation(object_getClass(docClass), preservesSel)
+                let autosaves = autosavesIMP.map { unsafeBitCast($0, to: BoolClassMethod.self)(docClass, autosavesSel).boolValue } ?? false
+                let preserves = preservesIMP.map { unsafeBitCast($0, to: BoolClassMethod.self)(docClass, preservesSel).boolValue } ?? false
+                continuation.resume(returning: (autosaves, preserves))
+            }
+        }
+        XCTAssertTrue(backgroundFlags.autosaves)
+        XCTAssertTrue(backgroundFlags.preserves)
+
+        // 2. Exercise the full AppKit NSDocument save path (⌘S -> save(to:ofType:for:completionHandler:))
+        //    so AppKit dispatches background version preservation after writing to disk.
+        let fileURL = tempDirectory.appendingPathComponent("cmd-s-versions.md")
+        try "# Save Test\n\nInitial body.\n".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+        defer { document.close() }
+
+        let wc = try XCTUnwrap(document.windowControllers.first as? LeafWindowController)
+        let window = try XCTUnwrap(wc.window)
+        window.layoutIfNeeded()
+
+        let flowView = try XCTUnwrap(wc.canvasHost.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+
+        for editIndex in 1...2 {
+            let endLoc = (flowView.string as NSString).length
+            flowView.setSelectedRange(NSRange(location: endLoc, length: 0))
+            flowView.insertText(" Edit\(editIndex)", replacementRange: NSRange(location: NSNotFound, length: 0))
+            XCTAssertTrue(document.session.hasDirtyBlocks)
+
+            let saveError: (any Error)? = await withCheckedContinuation { continuation in
+                document.save(
+                    to: fileURL,
+                    ofType: "net.daringfireball.markdown",
+                    for: .saveOperation
+                ) { error in
+                    continuation.resume(returning: error)
+                }
+            }
+            XCTAssertNil(saveError, "Expected native NSDocument save #\(editIndex) to succeed")
+            // Allow AppKit's background version-preservation block on com.apple.root.default-qos to finish.
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+
+        let diskText = try String(contentsOf: fileURL, encoding: .utf8)
+        XCTAssertEqual(diskText, "# Save Test\n\nInitial body. Edit1 Edit2\n")
+        XCTAssertFalse(document.session.hasDirtyBlocks)
+    }
+
+    func testTitlebarKeepsScrolledContentAndSidebarToggleClearOfWindowTitle() throws {
+        let longBody = (1...60).map { "Paragraph \($0): Enough content to scroll well past the top of the viewport." }
+            .joined(separator: "\n\n")
+        let markdown = "# Long Document\n\n\(longBody)\n"
+
+        func findTitlebarTitleViews(in root: NSView, matching title: String) -> [NSView] {
+            var matches: [NSView] = []
+            if let field = root as? NSTextField, field.stringValue == title {
+                matches.append(field)
+            }
+            if String(describing: type(of: root)).contains("DocumentButton") {
+                matches.append(root)
+            }
+            for child in root.subviews {
+                matches.append(contentsOf: findTitlebarTitleViews(in: child, matching: title))
+            }
+            return matches
+        }
+
+        // Check both an Untitled window and a saved document window at default and minimum widths.
+        let fileURL = tempDirectory.appendingPathComponent("long-title-check.md")
+        try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let cases: [(title: String, url: URL?)] = [
+            ("Untitled", nil),
+            ("long-title-check.md", fileURL)
+        ]
+
+        for testCase in cases {
+            let session = EditorSession(assetStore: InMemoryAssetStore(), documentURL: testCase.url)
+            session.load(markdown: markdown, documentURL: testCase.url)
+            let wc = LeafWindowController(session: session, documentURL: testCase.url, onUserEdit: {})
+            defer { wc.close() }
+
+            let window = try XCTUnwrap(wc.window)
+            window.title = testCase.title
+            window.representedURL = testCase.url
+            XCTAssertNil(window.toolbar)
+
+            for width in [CGFloat(880), CGFloat(480)] {
+                window.setContentSize(NSSize(width: width, height: 600))
+                window.layoutIfNeeded()
+
+                let contentView = try XCTUnwrap(window.contentView)
+                let titlebarSafeTop = contentView.safeAreaInsets.top
+                XCTAssertGreaterThan(titlebarSafeTop, 20, "Expected non-zero titlebar safe area inset")
+
+                // 1. Sidebar toggle button must never overlap the window title or document proxy icon.
+                let toggleRectInWindow = wc.sidebarToggleButton.convert(wc.sidebarToggleButton.bounds, to: nil)
+                let themeFrame = try XCTUnwrap(contentView.superview)
+                let titleViews = findTitlebarTitleViews(in: themeFrame, matching: testCase.title)
+                XCTAssertFalse(titleViews.isEmpty, "Expected system title view for \(testCase.title)")
+                for titleView in titleViews {
+                    let titleRectInWindow = titleView.convert(titleView.bounds, to: nil)
+                    XCTAssertFalse(
+                        toggleRectInWindow.intersects(titleRectInWindow),
+                        "Sidebar toggle \(toggleRectInWindow) overlapped title view \(titleRectInWindow) for \(testCase.title) at width \(width)"
+                    )
+                }
+
+                // 2. Rendered scrollView and SourceModeEditorView must stay strictly below the titlebar.
+                let host = wc.canvasHost
+                let contentLayoutMaxY = window.contentLayoutRect.maxY
+                let scrollRectInWindow = host.scrollView.convert(host.scrollView.bounds, to: nil)
+                let sourceRectInWindow = host.sourceEditorView.convert(host.sourceEditorView.bounds, to: nil)
+                XCTAssertLessThanOrEqual(
+                    scrollRectInWindow.maxY,
+                    contentLayoutMaxY + 0.5,
+                    "Rendered scrollView extended into titlebar region"
+                )
+                XCTAssertLessThanOrEqual(
+                    sourceRectInWindow.maxY,
+                    contentLayoutMaxY + 0.5,
+                    "Source editor extended into titlebar region"
+                )
+
+                // 3. Scrolling down keeps the visible clip rect strictly below the titlebar, even after banner toggle.
+                host.scrollView.contentView.scroll(to: NSPoint(x: 0, y: 400))
+                host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+                let scrolledRectInWindow = host.scrollView.contentView.convert(host.scrollView.contentView.bounds, to: nil)
+                XCTAssertLessThanOrEqual(scrolledRectInWindow.maxY, contentLayoutMaxY + 0.5)
+
+                host.setExternalChangeBannerVisible(true, animated: false)
+                window.layoutIfNeeded()
+                host.setExternalChangeBannerVisible(false, animated: false)
+                window.layoutIfNeeded()
+                let restoredScrollRect = host.scrollView.convert(host.scrollView.bounds, to: nil)
+                XCTAssertLessThanOrEqual(restoredScrollRect.maxY, contentLayoutMaxY + 0.5)
+            }
+        }
+    }
+
+    func testListMarkersAndInlineCodePillsAlignWithTextBaselineAndVisualCenter() throws {
+        let markdown = """
+        1. Download the latest `MiaoYan.dmg` installation package from GitHub Releases and double-click `MiaoYan.app` to install it.
+        2. You can create a `MiaoYan` folder in iCloud.
+
+        - Bullet item with `code()`
+        - [ ] Task item
+        """ + "\n"
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+        let host = EditorCanvasHost(session: session)
+        host.frame = NSRect(x: 0, y: 0, width: 620, height: 480)
+        host.layoutSubtreeIfNeeded()
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        let layoutManager = try XCTUnwrap(flowView.textLayoutManager)
+        let textOrigin = flowView.textContainerOrigin
+
+        var firstLineBaselines: [BlockID: CGFloat] = [:]
+        var codePillsAndBaselines: [(pill: CGRect, baselineY: CGFloat, font: NSFont)] = []
+
+        layoutManager.enumerateTextLayoutFragments(
+            from: layoutManager.documentRange.location,
+            options: [.ensuresLayout]
+        ) { fragment in
+            guard let leafFrag = fragment as? LeafTextLayoutFragment,
+                  let descriptor = leafFrag.resolvedDescriptor(),
+                  let firstLine = leafFrag.textLineFragments.first else {
+                return true
+            }
+            let viewOrigin = CGPoint(
+                x: leafFrag.layoutFragmentFrame.origin.x + textOrigin.x,
+                y: leafFrag.layoutFragmentFrame.origin.y + textOrigin.y
+            )
+            firstLineBaselines[descriptor.blockID] = viewOrigin.y + firstLine.typographicBounds.minY + firstLine.glyphOrigin.y
+
+            let pills = leafFrag.inlineCodePillRects(origin: viewOrigin)
+            if !pills.isEmpty, let paragraph = leafFrag.textElement as? NSTextParagraph {
+                let attr = paragraph.attributedString
+                var pillIdx = 0
+                attr.enumerateAttribute(.leafInlineCode, in: NSRange(location: 0, length: attr.length), options: []) { value, range, _ in
+                    guard (value as? Bool) == true, range.length > 0 else { return }
+                    let font = (attr.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)
+                        ?? NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+                    for line in leafFrag.textLineFragments {
+                        let overlapStart = max(range.location, line.characterRange.location)
+                        let overlapEnd = min(NSMaxRange(range), NSMaxRange(line.characterRange))
+                        guard overlapStart < overlapEnd, pillIdx < pills.count else { continue }
+                        let lineBaseline = viewOrigin.y + line.typographicBounds.minY + line.glyphOrigin.y
+                        codePillsAndBaselines.append((pills[pillIdx], lineBaseline, font))
+                        pillIdx += 1
+                    }
+                }
+            }
+            return true
+        }
+
+        let geoms = flowView.blockDecorationGeometries()
+        let bodyFont = LeafTypography.bodyFont(
+            family: host.editorPreferences.bodyFontFamily,
+            size: CGFloat(host.editorPreferences.fontSize),
+            weight: .regular
+        )
+        let numberFont = LeafTextLayoutFragment.orderedMarkerFont(for: host.editorPreferences)
+
+        // 1. Ordered list markers align their typographic baseline with the item's first text line.
+        let orderedGeoms = geoms.filter {
+            if case .listItem(.ordered, _) = $0.kind { return true }
+            return false
+        }
+        XCTAssertEqual(orderedGeoms.count, 2)
+        for geom in orderedGeoms {
+            let lineBaseline = try XCTUnwrap(firstLineBaselines[geom.blockID])
+            let markerRect = try XCTUnwrap(geom.decorationRects.first)
+            let markerBaseline = markerRect.minY + numberFont.ascender
+            XCTAssertEqual(markerBaseline, lineBaseline, accuracy: 0.5, "Ordered list number baseline must match item text baseline")
+        }
+
+        // 2. Unordered bullets and task checkboxes are optically centered on the text cap height (not shifted up into line leading).
+        let bulletGeom = try XCTUnwrap(geoms.first {
+            if case .listItem(.unordered, _) = $0.kind { return true }
+            return false
+        })
+        let bulletBaseline = try XCTUnwrap(firstLineBaselines[bulletGeom.blockID])
+        let expectedVisualCenterY = bulletBaseline - bodyFont.capHeight * 0.5
+        XCTAssertEqual(bulletGeom.decorationRects[0].midY, expectedVisualCenterY, accuracy: 0.5)
+
+        let taskGeom = try XCTUnwrap(geoms.first {
+            if case .listItem(.task, _) = $0.kind { return true }
+            return false
+        })
+        let taskBaseline = try XCTUnwrap(firstLineBaselines[taskGeom.blockID])
+        XCTAssertEqual(taskGeom.decorationRects[0].midY, taskBaseline - bodyFont.capHeight * 0.5, accuracy: 0.5)
+
+        // 3. Inline code pills are vertically centered around the monospace glyphs and enclose descenders on both line 1 and wrapped lines.
+        XCTAssertGreaterThanOrEqual(codePillsAndBaselines.count, 4)
+        for entry in codePillsAndBaselines {
+            let capTop = entry.baselineY - entry.font.capHeight
+            let descenderBottom = entry.baselineY - entry.font.descender
+            let topPadAboveCap = capTop - entry.pill.minY
+            let bottomPadBelowBaseline = entry.pill.maxY - entry.baselineY
+            XCTAssertGreaterThan(entry.pill.maxY, descenderBottom + 0.5, "Inline code pill must clear glyph descenders")
+            XCTAssertEqual(topPadAboveCap, bottomPadBelowBaseline, accuracy: 1.0, "Inline code pill should be vertically balanced around text")
+            XCTAssertLessThan(entry.pill.height, entry.font.capHeight + 10.5, "Inline code pill must not inflate into extra line-height leading")
+        }
+    }
+
+    func testTyporaBodyParityLayoutDecorationsHTMLBlocksAndCodeBlocks() throws {
+        let markdown = """
+        <p align="center">
+            <img src="https://example.com/logo.png" width="138" />
+            <h2 align="center">MiaoYan</h2>
+            <p align="center"><a href="https://miaoyan.app">English</a> | <a href="https://miaoyan.app/cn">简体中文</a></p>
+        </p>
+
+        # First Slide
+
+        ---
+
+        # Second Slide
+
+        - Use `command + 1`: quick toggle and <a href="https://github.com/tw93/MiaoYan/releases">GitHub Releases</a> <!-- .element: class="fragment" -->
+
+        <!-- .slide: data-background="#ff0000" -->
+
+        <p class="fragment">Fade in</p>
+        <p class="fragment fade-out">Fade out</p>
+
+        ```javascript
+        function hello(name) {
+          const msg = "hi";
+          return msg;
+        }
+        ```
+        """ + "\n"
+
+        let suiteName = "dev.leaf.tests.typora-parity.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppearanceSettingsStore(userDefaults: defaults)
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+        let host = EditorCanvasHost(session: session, appearanceStore: store)
+        host.frame = NSRect(x: 0, y: 0, width: 960, height: 1050)
+        host.layoutSubtreeIfNeeded()
+
+        // 01: Reading column width matches 800pt in a 960pt window.
+        let firstFlow = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertEqual(firstFlow.frame.width, 800, accuracy: 1.0)
+
+        // 03: H1 renders at 36pt and draws a full-width bottom rule.
+        let h1Font = firstFlow.attributedString().attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(Double(h1Font?.pointSize ?? 0), 36.0, accuracy: 0.5)
+        let firstFlowGeoms = firstFlow.blockDecorationGeometries()
+        let h1Geom = try XCTUnwrap(firstFlowGeoms.first)
+        XCTAssertEqual(h1Geom.decorationRects.count, 1)
+        XCTAssertEqual(h1Geom.decorationRects[0].height, 1.0, accuracy: 0.1)
+        XCTAssertGreaterThanOrEqual(h1Geom.decorationRects[0].width, 795.0)
+
+        // 04 & 05: Thematic break uses compact 18pt height and keeps consecutive H1 top spacing close to Typora (~156pt).
+        let hrView = try XCTUnwrap(host.thematicBreakViews.first)
+        XCTAssertEqual(hrView.frame.height, 18.0, accuracy: 0.5)
+        let secondFlow = host.flowTextViews[1]
+        let headingTopDistance = secondFlow.frame.minY - firstFlow.frame.minY
+        XCTAssertLessThan(headingTopDistance, 140.0)
+
+        // 06: List text indents 30pt from the body left edge.
+        let listGeom = try XCTUnwrap(secondFlow.blockDecorationGeometries().first {
+            if case .listItem = $0.kind { return true }
+            return false
+        })
+        XCTAssertEqual(listGeom.firstLineTextMinX, 30.0, accuracy: 1.0)
+
+        // 09, 12, 13: Inline HTML link, inline comment, and standalone comment render with expected attributes.
+        let secondAttr = secondFlow.attributedString()
+        let secondStr = secondFlow.string as NSString
+        let linkLoc = secondStr.range(of: "GitHub Releases").location
+        XCTAssertNotEqual(linkLoc, NSNotFound)
+        XCTAssertEqual(
+            secondAttr.attribute(.leafLinkDestination, at: linkLoc, effectiveRange: nil) as? String,
+            "https://github.com/tw93/MiaoYan/releases"
+        )
+        let inlineCommentLoc = secondStr.range(of: "<!-- .element").location
+        XCTAssertNotEqual(inlineCommentLoc, NSNotFound)
+        let inlineCommentFont = secondAttr.attribute(.font, at: inlineCommentLoc, effectiveRange: nil) as? NSFont
+        XCTAssertTrue(inlineCommentFont?.fontDescriptor.symbolicTraits.contains(.monoSpace) == true)
+
+        // 11 & 14: Both HTML header and fragment HTML block mount as HTMLBlockView previews and toggle to HTML editing.
+        XCTAssertEqual(host.htmlBlockViews.count, 2)
+        let headerHTMLView = host.htmlBlockViews[0]
+        let fragmentHTMLView = host.htmlBlockViews[1]
+        XCTAssertFalse(headerHTMLView.isEditingSource)
+        XCTAssertFalse(headerHTMLView.usesSubtlePanelFrame)
+        let headerImgSize = try XCTUnwrap(headerHTMLView.resolvedImageDisplaySize(forWidth: 800, atImageIndex: 0))
+        XCTAssertEqual(headerImgSize.width, 138, accuracy: 1.0)
+        XCTAssertFalse(fragmentHTMLView.isEditingSource)
+        XCTAssertTrue(fragmentHTMLView.usesSubtlePanelFrame)
+        fragmentHTMLView.setEditingSource(true, focusEditor: false, notifyHeight: false)
+        XCTAssertTrue(fragmentHTMLView.isEditingSource)
+
+        // Percentage width in HTML header resolves proportionally to reading width (e.g. 20% of 800pt = 160pt).
+        let pctSession = EditorSession(assetStore: InMemoryAssetStore())
+        pctSession.load(markdown: "<p align=\"center\"><img src=\"https://example.com/logo.png\" width=\"20%\" /></p>\n")
+        let pctHost = EditorCanvasHost(session: pctSession, appearanceStore: store)
+        pctHost.frame = NSRect(x: 0, y: 0, width: 960, height: 400)
+        pctHost.layoutSubtreeIfNeeded()
+        let pctHTMLView = try XCTUnwrap(pctHost.htmlBlockViews.first)
+        let pctImgSize = try XCTUnwrap(pctHTMLView.resolvedImageDisplaySize(forWidth: 800, atImageIndex: 0))
+        XCTAssertEqual(pctImgSize.width, 160, accuracy: 1.0)
+
+        // 15: Fenced JS code block defaults to clean reading state (3px radius, no line numbers, hidden controls).
+        let codeView = try XCTUnwrap(host.codeBlockViews.first)
+        XCTAssertEqual(codeView.layer?.cornerRadius ?? 0, 3.0, accuracy: 0.1)
+        XCTAssertFalse(codeView.showLineNumbers)
+        XCTAssertFalse(codeView.isControlsVisible)
+
+        // Untouched document round-trips byte-for-byte.
+        XCTAssertEqual(session.serializeMarkdown(), markdown)
+    }
+
+    func testTableToolbarAlignmentButtonsSyncSelectionAndStyle() throws {
+        let markdown = """
+        A small table:
+
+        | Key | Action |
+        | --- | --- |
+        | ⌘N | New note |
+        """ + "\n"
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+        let host = EditorCanvasHost(session: session)
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        host.layoutSubtreeIfNeeded()
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        let tableView = try XCTUnwrap(host.tableBlockViews.first)
+
+        // Visible table top border sits compactly below the preceding paragraph (~6pt past FlowTextView.maxY,
+        // i.e. ~16-22pt below the preceding line's text rather than an extra 42pt gap).
+        let visibleTableTopY = tableView.frame.minY + tableView.toolbarStripHeight
+        XCTAssertEqual(visibleTableTopY - flowView.frame.maxY, 6.0, accuracy: 0.5)
+
+        // Transparent toolbar strip above the table passes clicks through when toolbar is hidden.
+        let leftStripPoint = NSPoint(x: tableView.frame.minX + 12, y: tableView.frame.minY + 8)
+        XCTAssertNil(tableView.hitTest(leftStripPoint))
+
+        XCTAssertTrue(tableView.alignmentControl.isHidden)
+        XCTAssertFalse(tableView.alignLeftButton.isHidden)
+        XCTAssertFalse(tableView.alignCenterButton.isHidden)
+        XCTAssertFalse(tableView.alignRightButton.isHidden)
+        XCTAssertEqual(tableView.alignmentControl.selectedSegment, 0)
+
+        tableView.alignCenterAction(nil)
+        XCTAssertEqual(tableView.alignmentControl.selectedSegment, 1)
+        XCTAssertEqual(tableView.tableData.alignments[0], .center)
+        XCTAssertNotEqual(tableView.alignCenterButton.layer?.backgroundColor, NSColor.clear.cgColor)
+        XCTAssertEqual(tableView.alignLeftButton.layer?.backgroundColor, NSColor.clear.cgColor)
+
+        tableView.alignRightAction(nil)
+        XCTAssertEqual(tableView.alignmentControl.selectedSegment, 2)
+        XCTAssertEqual(tableView.tableData.alignments[0], .right)
+        XCTAssertNotEqual(tableView.alignRightButton.layer?.backgroundColor, NSColor.clear.cgColor)
+        XCTAssertEqual(tableView.alignCenterButton.layer?.backgroundColor, NSColor.clear.cgColor)
+    }
+
+    func testDraggingMarkdownFileOntoWindowAndCanvasOpensDocumentInsteadOfInsertingText() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("leaf-drop-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let droppedMD = tempDir.appendingPathComponent("dropped-note.md")
+        try "# Dropped Note\n".write(to: droppedMD, atomically: true, encoding: .utf8)
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: "Original content\n")
+
+        let controller = LeafWindowController(
+            session: session,
+            documentURL: nil,
+            onUserEdit: {}
+        )
+        defer { controller.close() }
+
+        var openedURLs: [URL] = []
+        controller.onOpenDocumentURL = { url in
+            openedURLs.append(url)
+        }
+
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("dev.leaf.test.mddrop.\(UUID().uuidString)"))
+        pasteboard.clearContents()
+        pasteboard.writeObjects([droppedMD as NSURL])
+        let draggingInfo = MockFileDraggingInfo(pasteboard: pasteboard)
+
+        // 1. FlowTextView intercepts Markdown file drop and opens document without altering text.
+        let flowView = try XCTUnwrap(controller.canvasHost.flowTextViews.first)
+        XCTAssertEqual(flowView.draggingEntered(draggingInfo), .copy)
+        XCTAssertTrue(flowView.performDragOperation(draggingInfo))
+        XCTAssertEqual(openedURLs, [WorkspaceDirectoryScanner.canonicalURL(droppedMD)])
+        XCTAssertEqual(session.serializeMarkdown(), "Original content\n")
+
+        // 2. SourceModeTextView also intercepts Markdown file drop without inserting path text.
+        openedURLs.removeAll()
+        let sourceTextView = controller.canvasHost.sourceEditorView.textView
+        XCTAssertEqual(sourceTextView.draggingEntered(draggingInfo), .copy)
+        XCTAssertTrue(sourceTextView.performDragOperation(draggingInfo))
+        XCTAssertEqual(openedURLs, [WorkspaceDirectoryScanner.canonicalURL(droppedMD)])
+
+        // 3. Window root view accepts Markdown file drops anywhere in the window frame.
+        openedURLs.removeAll()
+        let rootView = try XCTUnwrap(controller.window?.contentView)
+        XCTAssertEqual(rootView.draggingEntered(draggingInfo), .copy)
+        XCTAssertTrue(rootView.performDragOperation(draggingInfo))
+        XCTAssertEqual(openedURLs, [WorkspaceDirectoryScanner.canonicalURL(droppedMD)])
+    }
+
+    func testMouseClickWithinSameParagraphSnapsBlueCompactCaretImmediately() throws {
+        let suiteName = "dev.leaf.tests.caret.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppearanceSettingsStore(userDefaults: defaults)
+        store.smoothCaretEnabled = true
+
+        let markdown = """
+        # Introduction to MiaoYan
+
+        MiaoYan is a lightweight Markdown notebook, and every note is a plain `.md` file. On the Mac, `⌘3` switches between the source and the typeset page, and `⌘\\` puts the source on the left and the page on the right.
+        """ + "\n"
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+        let controller = LeafWindowController(
+            session: session,
+            appearanceStore: store,
+            onUserEdit: {}
+        )
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        let host = controller.canvasHost
+        host.reduceMotionOverride = false
+        window.setContentSize(NSSize(width: 960, height: 600))
+        window.layoutIfNeeded()
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        window.makeFirstResponder(flowView)
+        flowView.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(flowView.isSmoothCaretActive)
+
+        // 1. Default system light caret uses Typora/macOS blue (#007AFF).
+        let lightAppearance = try XCTUnwrap(NSAppearance(named: .aqua))
+        var resolvedBlue: NSColor?
+        lightAppearance.performAsCurrentDrawingAppearance {
+            resolvedBlue = LeafTheme.palette(for: .system).caretColor.usingColorSpace(.sRGB)
+        }
+        XCTAssertLessThan(resolvedBlue?.redComponent ?? 1.0, 0.1)
+        XCTAssertGreaterThan(resolvedBlue?.blueComponent ?? 0.0, 0.9)
+
+        // 2. H1 and body caret heights stay tight around the text glyphs (not inflated by line-height leading).
+        let h1CaretRect = try XCTUnwrap(flowView.caretRect(forSegmentUTF16Offset: 0))
+        XCTAssertLessThanOrEqual(h1CaretRect.height, 42.0)
+        XCTAssertGreaterThanOrEqual(h1CaretRect.height, 34.0)
+
+        let bodyOffset = ("Introduction to MiaoYan\n" as NSString).length
+        let bodyCaretRect = try XCTUnwrap(flowView.caretRect(forSegmentUTF16Offset: bodyOffset))
+        XCTAssertLessThanOrEqual(bodyCaretRect.height, 20.0)
+        XCTAssertGreaterThanOrEqual(bodyCaretRect.height, 15.0)
+
+        // 3. Clicking another position in the SAME heading immediately moves smooth caret.
+        let initialX = flowView.smoothCaret.currentFrame.minX
+        let targetInSameHeading = try XCTUnwrap(flowView.caretRect(forSegmentUTF16Offset: 16))
+        let clickPointInDoc = host.documentContainer.convert(
+            NSPoint(x: targetInSameHeading.minX + 1.0, y: targetInSameHeading.midY),
+            from: flowView
+        )
+        host.beginDragSelection(atDocumentPoint: clickPointInDoc, extending: false)
+        _ = host.endDragSelection()
+
+        XCTAssertTrue(flowView.isSmoothCaretActive)
+        XCTAssertFalse(flowView.lastCaretAnimationUsedAnimation)
+        XCTAssertGreaterThan(flowView.smoothCaret.currentFrame.minX, initialX + 40.0)
+        XCTAssertEqual(flowView.smoothCaret.currentFrame.minX, floor(targetInSameHeading.minX), accuracy: 8.0)
+
+        // 4. Clicking on wrapped Line 2 ("typeset") and Line 3 ("right") of the same paragraph lands on the exact line & word.
+        let nsFlowText = flowView.string as NSString
+        let typesetOffset = nsFlowText.range(of: "typeset").location
+        XCTAssertNotEqual(typesetOffset, NSNotFound)
+        let typesetRect = try XCTUnwrap(flowView.caretRect(forSegmentUTF16Offset: typesetOffset))
+        XCTAssertGreaterThan(typesetRect.minY, bodyCaretRect.maxY, "Expected 'typeset' to wrap onto line 2+")
+
+        let clickLine2InDoc = host.documentContainer.convert(
+            NSPoint(x: typesetRect.minX + 1.0, y: typesetRect.midY),
+            from: flowView
+        )
+        host.beginDragSelection(atDocumentPoint: clickLine2InDoc, extending: false)
+        _ = host.endDragSelection()
+
+        XCTAssertEqual(flowView.selectedRange().location, typesetOffset, accuracy: 1)
+        XCTAssertEqual(flowView.smoothCaret.currentFrame.minY, floor(typesetRect.minY), accuracy: 2.0)
+        XCTAssertEqual(flowView.smoothCaret.currentFrame.minX, floor(typesetRect.minX), accuracy: 10.0)
+
+        let rightOffset = nsFlowText.range(of: "right").location
+        XCTAssertNotEqual(rightOffset, NSNotFound)
+        let rightRect = try XCTUnwrap(flowView.caretRect(forSegmentUTF16Offset: rightOffset))
+        let clickLine3InDoc = host.documentContainer.convert(
+            NSPoint(x: rightRect.minX + 1.0, y: rightRect.midY),
+            from: flowView
+        )
+        host.beginDragSelection(atDocumentPoint: clickLine3InDoc, extending: false)
+        _ = host.endDragSelection()
+
+        XCTAssertEqual(flowView.selectedRange().location, rightOffset, accuracy: 1)
+        XCTAssertEqual(flowView.smoothCaret.currentFrame.minY, floor(rightRect.minY), accuracy: 2.0)
+        XCTAssertEqual(flowView.smoothCaret.currentFrame.minX, floor(rightRect.minX), accuracy: 10.0)
+    }
+
+    func testIMEComposingInListItemResizesFlowTextViewWithoutClipping() throws {
+        let suiteName = "dev.leaf.tests.ime-list.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppearanceSettingsStore(userDefaults: defaults)
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: "")
+        let host = EditorCanvasHost(session: session, appearanceStore: store)
+        host.reduceMotionOverride = true
+        host.frame = NSRect(x: 0, y: 0, width: 960, height: 600)
+        host.layoutSubtreeIfNeeded()
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        // Create an empty paragraph followed by an empty unordered list item (`\n` + `- `).
+        flowView.insertNewline(nil)
+        flowView.insertText("-", replacementRange: NSRange(location: NSNotFound, length: 0))
+        flowView.insertText(" ", replacementRange: NSRange(location: NSNotFound, length: 0))
+        host.layoutSubtreeIfNeeded()
+
+        let heightBeforeIME = flowView.frame.height
+
+        // Start Chinese Pinyin IME composition (`ni ho ma` -> `你好ma`).
+        let markedPinyin = NSAttributedString(
+            string: "ni ho ma",
+            attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]
+        )
+        flowView.setMarkedText(
+            markedPinyin,
+            selectedRange: NSRange(location: markedPinyin.length, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+
+        let layoutManager = try XCTUnwrap(flowView.textLayoutManager)
+        var maxFragmentY: CGFloat = 0
+        layoutManager.enumerateTextLayoutFragments(
+            from: layoutManager.documentRange.location,
+            options: [.ensuresLayout]
+        ) { frag in
+            maxFragmentY = max(maxFragmentY, frag.layoutFragmentFrame.maxY)
+            return true
+        }
+        XCTAssertGreaterThan(flowView.frame.height, heightBeforeIME)
+        XCTAssertGreaterThanOrEqual(
+            flowView.frame.height,
+            ceil(maxFragmentY) + flowView.textContainerInset.height * 2,
+            "FlowTextView must grow immediately during IME setMarkedText so list item text and bullet are not clipped"
+        )
+
+        // Updating marked text with CJK glyphs (taller PingFang SC metrics) also keeps full height unclipped.
+        let markedCJK = NSAttributedString(
+            string: "你好吗",
+            attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]
+        )
+        flowView.setMarkedText(
+            markedCJK,
+            selectedRange: NSRange(location: markedCJK.length, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        var maxCJKFragmentY: CGFloat = 0
+        layoutManager.enumerateTextLayoutFragments(
+            from: layoutManager.documentRange.location,
+            options: [.ensuresLayout]
+        ) { frag in
+            maxCJKFragmentY = max(maxCJKFragmentY, frag.layoutFragmentFrame.maxY)
+            return true
+        }
+        XCTAssertGreaterThanOrEqual(
+            flowView.frame.height,
+            ceil(maxCJKFragmentY) + flowView.textContainerInset.height * 2
+        )
+
+        // Cancelling IME restores clean state without leaving stale marked text.
+        flowView.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(flowView.hasMarkedText())
+    }
+
+    @MainActor
+    private final class MockFileDraggingInfo: NSObject, NSDraggingInfo {
+        let draggingPasteboard: NSPasteboard
+
+        init(pasteboard: NSPasteboard) {
+            self.draggingPasteboard = pasteboard
+        }
+
+        var draggingDestinationWindow: NSWindow? { nil }
+        var draggingSourceOperationMask: NSDragOperation { .copy }
+        var draggingLocation: NSPoint { .zero }
+        var draggedImageLocation: NSPoint { .zero }
+        nonisolated var draggedImage: NSImage? { nil }
+        var draggingSource: Any? { nil }
+        var draggingSequenceNumber: Int { 0 }
+        var draggingFormation: NSDraggingFormation {
+            get { .default }
+            set {}
+        }
+        var animatesToDestination: Bool {
+            get { false }
+            set {}
+        }
+        var numberOfValidItemsForDrop: Int {
+            get { 1 }
+            set {}
+        }
+        var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+
+        func slideDraggedImage(to screenPoint: NSPoint) {}
+        override func namesOfPromisedFilesDropped(atDestination dropDestination: URL) -> [String]? { nil }
+        func enumerateDraggingItems(
+            options enumOpts: NSDraggingItemEnumerationOptions,
+            for view: NSView?,
+            classes classArray: [AnyClass],
+            searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+            using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+        ) {}
+        func resetSpringLoading() {}
     }
 
     private func currentPhysicalMemoryFootprintBytes() -> UInt64 {

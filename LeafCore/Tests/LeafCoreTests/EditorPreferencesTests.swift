@@ -12,7 +12,7 @@ struct EditorPreferencesTests {
         #expect(defaults.bodyFontFamily == .system)
         #expect(defaults.fontSize == 16.0)
         #expect(defaults.lineHeightMultiple == 1.45)
-        #expect(defaults.maxReadingWidth == 720.0)
+        #expect(defaults.maxReadingWidth == 800.0)
         #expect(defaults.smoothCaretEnabled == true)
 
         #expect(ThemePreset.allCases == [.system, .warmPaper, .midnight])
@@ -75,16 +75,16 @@ struct EditorPreferencesTests {
     @Test("typography metrics scale headings, code, and tables proportionally from body font size")
     func typographyMetricsScaleProportionally() {
         let baseline = EditorPreferences.default
-        #expect(baseline.headingFontSize(level: 1) == 30.0)
-        #expect(baseline.headingFontSize(level: 2) == 24.0)
-        #expect(baseline.headingFontSize(level: 3) == 20.0)
-        #expect(baseline.headingFontSize(level: 4) == 18.0)
+        #expect(baseline.headingFontSize(level: 1) == 36.0)
+        #expect(baseline.headingFontSize(level: 2) == 28.0)
+        #expect(baseline.headingFontSize(level: 3) == 24.0)
+        #expect(baseline.headingFontSize(level: 4) == 20.0)
         #expect(baseline.headingFontSize(level: 5) == 16.0)
-        #expect(baseline.headingFontSize(level: 6) == 15.0)
+        #expect(baseline.headingFontSize(level: 6) == 16.0)
         #expect(baseline.codeBlockFontSize == 13.5)
         #expect(baseline.sourceModeFontSize == 14.0)
-        #expect(baseline.tableHeaderFontSize == 14.0)
-        #expect(baseline.tableBodyFontSize == 14.5)
+        #expect(baseline.tableHeaderFontSize == 16.0)
+        #expect(baseline.tableBodyFontSize == 16.0)
 
         let larger = EditorPreferences(fontSize: 20.0, lineHeightMultiple: 1.70)
         #expect(larger.headingFontSize(level: 1) > baseline.headingFontSize(level: 1))

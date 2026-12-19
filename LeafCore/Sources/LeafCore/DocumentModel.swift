@@ -24,6 +24,7 @@ public struct InlineStyle: OptionSet, Hashable, Sendable {
     public static let italic = InlineStyle(rawValue: 1 << 1)
     public static let strikethrough = InlineStyle(rawValue: 1 << 2)
     public static let code = InlineStyle(rawValue: 1 << 3)
+    public static let htmlComment = InlineStyle(rawValue: 1 << 4)
 }
 
 public struct InlineRun: Equatable, Sendable {
@@ -251,15 +252,20 @@ public enum BlockKind: Equatable, Sendable {
     case codeBlock(language: String)
     case table(TableData)
     case image(ImageData)
+    /// Standalone HTML comment block (`<!-- ... -->`), rendered as subtle monospace comment inside a Flow Segment.
+    case htmlComment
+    /// Standalone HTML block (such as centered README headers or `<p class="fragment">` blocks),
+    /// rendered as a Heavy Block with preview and inline HTML source editing.
+    case htmlBlock
     /// Top-level Markdown block not yet natively editable as a structured Block in this slice,
     /// preserved verbatim unless explicitly modified.
     case rawMarkdown
 
     public var isHeavyBlock: Bool {
         switch self {
-        case .thematicBreak, .codeBlock, .table, .image:
+        case .thematicBreak, .codeBlock, .table, .image, .htmlBlock:
             return true
-        case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
+        case .paragraph, .heading, .blockquote, .listItem, .htmlComment, .rawMarkdown:
             return false
         }
     }
@@ -269,13 +275,13 @@ public enum BlockKind: Equatable, Sendable {
         switch self {
         case .thematicBreak, .table, .image:
             return true
-        case .paragraph, .heading, .blockquote, .listItem, .codeBlock, .rawMarkdown:
+        case .paragraph, .heading, .blockquote, .listItem, .codeBlock, .htmlComment, .htmlBlock, .rawMarkdown:
             return false
         }
     }
 
     public var supportsInlineFormatting: Bool {
-        !isHeavyBlock && self != .rawMarkdown
+        !isHeavyBlock && self != .rawMarkdown && self != .htmlComment
     }
 }
 

@@ -31,6 +31,8 @@
 		A100001B0000000000000001 /* AppearanceSettingsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001B0000000000000001 /* AppearanceSettingsStore.swift */; };
 		A100001C0000000000000001 /* SmoothCaretController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001C0000000000000001 /* SmoothCaretController.swift */; };
 		A100001D0000000000000001 /* PreferencesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001D0000000000000001 /* PreferencesView.swift */; };
+		A100001E0000000000000001 /* HTMLBlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001E0000000000000001 /* HTMLBlockView.swift */; };
+		A100001F0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A200001F0000000000000001 /* Assets.xcassets */; };
 		A10000070000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000020000000000000001 /* LeafCore */; };
 		A10000080000000000000001 /* LeafIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* LeafIntegrationTests.swift */; };
 		A10000090000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000030000000000000001 /* LeafCore */; };
@@ -71,6 +73,8 @@
 		A200001B0000000000000001 /* AppearanceSettingsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsStore.swift; sourceTree = "<group>"; };
 		A200001C0000000000000001 /* SmoothCaretController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmoothCaretController.swift; sourceTree = "<group>"; };
 		A200001D0000000000000001 /* PreferencesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreferencesView.swift; sourceTree = "<group>"; };
+		A200001E0000000000000001 /* HTMLBlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTMLBlockView.swift; sourceTree = "<group>"; };
+		A200001F0000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A20000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000080000000000000001 /* LeafIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafIntegrationTests.swift; sourceTree = "<group>"; };
 		A20000100000000000000001 /* Leaf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Leaf.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -132,6 +136,8 @@
 				A200001B0000000000000001 /* AppearanceSettingsStore.swift */,
 				A200001C0000000000000001 /* SmoothCaretController.swift */,
 				A200001D0000000000000001 /* PreferencesView.swift */,
+				A200001E0000000000000001 /* HTMLBlockView.swift */,
+				A200001F0000000000000001 /* Assets.xcassets */,
 				A20000060000000000000001 /* FileSystemAssetStore.swift */,
 				A20000070000000000000001 /* Info.plist */,
 			);
@@ -245,6 +251,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A100001F0000000000000001 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -285,6 +292,7 @@
 				A100001B0000000000000001 /* AppearanceSettingsStore.swift in Sources */,
 				A100001C0000000000000001 /* SmoothCaretController.swift in Sources */,
 				A100001D0000000000000001 /* PreferencesView.swift in Sources */,
+				A100001E0000000000000001 /* HTMLBlockView.swift in Sources */,
 				A10000060000000000000001 /* FileSystemAssetStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -354,6 +362,7 @@
 		A70000030000000000000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -371,6 +380,7 @@
 		A70000040000000000000001 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = NO;
