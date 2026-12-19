@@ -27,7 +27,7 @@ jobs:
 
       - name: Test the macOS app
         run: |
-          xcodebuild -quiet -project Leaf.xcodeproj -scheme Leaf \
+          xcodebuild -project Leaf.xcodeproj -scheme Leaf \
             -destination 'platform=macOS' -derivedDataPath DerivedData \
             -disableAutomaticPackageResolution test
 
