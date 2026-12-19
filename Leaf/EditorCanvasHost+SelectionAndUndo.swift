@@ -62,7 +62,8 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
 
         let structureChanged = previousIDs != session.canvasProjection.items.map(\.id)
         reloadFromSession(caretPosition: nil, animated: structureChanged)
-        applySessionSelectionToRenderedViews(makeFirstResponder: true)
+        applySessionSelectionToRenderedViews(makeFirstResponder: !isFindBarVisible)
+        refreshFindMatchesIfVisible(scrollToActive: false)
         onUndoRedoApplied?()
         return true
     }
@@ -128,7 +129,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         let structureChanged = previousIDs != session.canvasProjection.items.map(\.id)
         reloadFromSession(caretPosition: caret, animated: structureChanged)
         syncSelectionHighlights()
-        onUserEdit?()
+        notifyDocumentDidMutate()
     }
 
     // MARK: - Clipboard Interop (Markdown + HTML + Plain Text)
@@ -231,7 +232,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         let structureChanged = previousIDs != session.canvasProjection.items.map(\.id)
         reloadFromSession(caretPosition: nil, animated: structureChanged)
         applySessionSelectionToRenderedViews(makeFirstResponder: true)
-        onUserEdit?()
+        notifyDocumentDidMutate()
         return true
     }
 

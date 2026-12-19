@@ -40,6 +40,8 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
     private var isApplyingProgrammaticUpdate = false
     private var isProgrammaticScrolling = false
     private var lastCommittedText: String = ""
+    private(set) var findMatchRanges: [Range<Int>] = []
+    private(set) var activeFindMatchRange: Range<Int>?
 
     override var isFlipped: Bool { true }
 
@@ -173,6 +175,114 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         }
     }
 
+    func setFindHighlights(ranges: [Range<Int>], activeRange: Range<Int>?) {
+        let clamped = FindHighlightStyle.clamp(
+            ranges: ranges,
+            activeRange: activeRange,
+            utf16Length: (textView.string as NSString).length
+        )
+        if findMatchRanges == clamped.ranges && activeFindMatchRange == clamped.activeRange {
+            return
+        }
+        findMatchRanges = clamped.ranges
+        activeFindMatchRange = clamped.activeRange
+        applyFindHighlightTemporaryAttributes()
+    }
+
+    func scrollToUTF16Range(
+        _ range: Range<Int>,
+        topClearance: CGFloat = 36,
+        animated: Bool,
+        duration: TimeInterval = 0.15,
+        makeFirstResponder: Bool = false
+    ) {
+        let totalLen = (textView.string as NSString).length
+        let lower = max(0, min(range.lowerBound, totalLen))
+        let upper = max(lower, min(range.upperBound, totalLen))
+        var targetY: CGFloat = scrollView.contentView.bounds.minY
+
+        if totalLen > 0, let lm = textView.layoutManager, let tc = textView.textContainer {
+            lm.ensureLayout(for: tc)
+            textView.sizeToFit()
+            let glyphCount = lm.numberOfGlyphs
+            if glyphCount > 0 {
+                let charIdx = min(lower, totalLen - 1)
+                let glyphIndex = min(lm.glyphIndexForCharacter(at: charIdx), glyphCount - 1)
+                var lineRect = lm.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+                lineRect.origin.y += textView.textContainerOrigin.y
+                let visibleRect = scrollView.contentView.bounds
+                let safeTop = visibleRect.minY + topClearance
+                let safeBottom = visibleRect.maxY - 24
+                if lineRect.minY < safeTop || lineRect.maxY > safeBottom {
+                    let docHeight = textView.frame.height
+                    let visibleHeight = scrollView.contentSize.height
+                    let maxY = max(0, docHeight - visibleHeight)
+                    let centered = lineRect.minY - max(topClearance + 24, visibleHeight * 0.35)
+                    targetY = max(0, min(centered, maxY))
+                }
+            }
+        }
+
+        isProgrammaticScrolling = true
+        textView.setSelectedRange(NSRange(location: lower, length: upper - lower))
+        if makeFirstResponder {
+            window?.makeFirstResponder(textView)
+        }
+
+        EditorCanvasHost.scrollClipView(
+            of: scrollView,
+            toY: targetY,
+            animated: animated,
+            duration: duration
+        ) { [weak self] in
+            self?.isProgrammaticScrolling = false
+        }
+    }
+
+    @discardableResult
+    func replaceUTF16Ranges(_ sortedRanges: [Range<Int>], with replacement: String) -> Bool {
+        guard !sortedRanges.isEmpty, let storage = textView.textStorage else { return false }
+        let nsText = storage.string as NSString
+        let totalLen = nsText.length
+        let changedRanges: [NSRange] = sortedRanges.reversed().compactMap { range in
+            let lower = max(0, min(range.lowerBound, totalLen))
+            let upper = max(lower, min(range.upperBound, totalLen))
+            let nsRange = NSRange(location: lower, length: upper - lower)
+            guard nsText.substring(with: nsRange) != replacement else { return nil }
+            return nsRange
+        }
+        guard !changedRanges.isEmpty else { return false }
+
+        let nsValues = changedRanges.map(NSValue.init(range:))
+        let replacementStrings = Array(repeating: replacement, count: changedRanges.count)
+        guard textView.shouldChangeText(inRanges: nsValues, replacementStrings: replacementStrings) else {
+            return false
+        }
+
+        isApplyingProgrammaticUpdate = true
+        storage.beginEditing()
+        for nsRange in changedRanges {
+            storage.replaceCharacters(in: nsRange, with: replacement)
+        }
+        storage.endEditing()
+        isApplyingProgrammaticUpdate = false
+
+        textView.didChangeText()
+        commitCurrentTextIfChanged()
+        return true
+    }
+
+    private func applyFindHighlightTemporaryAttributes() {
+        guard let lm = textView.layoutManager else { return }
+        FindHighlightStyle.applyTemporaryHighlights(
+            FindHighlightSet(ranges: findMatchRanges, activeRange: activeFindMatchRange),
+            to: lm,
+            utf16Length: (textView.string as NSString).length,
+            clearExisting: true
+        )
+        textView.needsDisplay = true
+    }
+
     func visibleTopUTF16Offset() -> Int {
         let totalLen = (textView.string as NSString).length
         guard totalLen > 0,
@@ -226,6 +336,7 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         }
         storage.endEditing()
         textView.typingAttributes = base
+        applyFindHighlightTemporaryAttributes()
     }
 
     // MARK: - NSTextViewDelegate

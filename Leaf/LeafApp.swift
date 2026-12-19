@@ -106,6 +106,35 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         pastePlainItem.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
+
+        // Find submenu
+        let findMenuItem = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
+        let findSubmenu = NSMenu(title: "Find")
+        findSubmenu.addItem(
+            withTitle: "Find…",
+            action: #selector(EditorCanvasHost.showFindBar(_:)),
+            keyEquivalent: "f"
+        )
+        let findAndReplaceItem = findSubmenu.addItem(
+            withTitle: "Find and Replace…",
+            action: #selector(EditorCanvasHost.showFindAndReplaceBar(_:)),
+            keyEquivalent: "f"
+        )
+        findAndReplaceItem.keyEquivalentModifierMask = [.command, .option]
+        findSubmenu.addItem(
+            withTitle: "Find Next",
+            action: #selector(EditorCanvasHost.findNext(_:)),
+            keyEquivalent: "g"
+        )
+        let findPrevItem = findSubmenu.addItem(
+            withTitle: "Find Previous",
+            action: #selector(EditorCanvasHost.findPrevious(_:)),
+            keyEquivalent: "G"
+        )
+        findPrevItem.keyEquivalentModifierMask = [.command, .shift]
+        findMenuItem.submenu = findSubmenu
+        editMenu.addItem(findMenuItem)
+        editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Edit Link…", action: #selector(FlowTextView.editLink(_:)), keyEquivalent: "k")
         let insertTableItem = editMenu.addItem(
             withTitle: "Insert Table",

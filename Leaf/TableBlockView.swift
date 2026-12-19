@@ -60,6 +60,8 @@ final class TableCellTextView: NSTextView {
     private(set) var isHeader: Bool
     private(set) var columnAlignment: TableColumnAlignment
     private(set) var currentCell: TableCell
+    private(set) var findMatchRanges: [Range<Int>] = []
+    private(set) var activeFindMatchRange: Range<Int>?
 
     private var modelSyncDepth = 0
     private var isSyncingModel: Bool { modelSyncDepth > 0 }
@@ -184,6 +186,32 @@ final class TableCellTextView: NSTextView {
             setSelectedRange(NSRange(location: loc, length: len))
         }
         updateTypingAttributes()
+        applyFindHighlightTemporaryAttributes()
+        needsDisplay = true
+    }
+
+    func setFindHighlights(ranges: [Range<Int>], activeRange: Range<Int>?) {
+        let clamped = FindHighlightStyle.clamp(
+            ranges: ranges,
+            activeRange: activeRange,
+            utf16Length: (string as NSString).length
+        )
+        if findMatchRanges == clamped.ranges && activeFindMatchRange == clamped.activeRange {
+            return
+        }
+        findMatchRanges = clamped.ranges
+        activeFindMatchRange = clamped.activeRange
+        applyFindHighlightTemporaryAttributes()
+    }
+
+    private func applyFindHighlightTemporaryAttributes() {
+        guard let lm = layoutManager else { return }
+        FindHighlightStyle.applyTemporaryHighlights(
+            FindHighlightSet(ranges: findMatchRanges, activeRange: activeFindMatchRange),
+            to: lm,
+            utf16Length: (string as NSString).length,
+            clearExisting: true
+        )
         needsDisplay = true
     }
 
@@ -1012,6 +1040,21 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             }
         }
         applyAppearanceColors()
+    }
+
+    func setFindHighlights(_ highlightsByCell: [TableCellCoordinate: FindHighlightSet]) {
+        for rowView in rowViews {
+            for cellView in rowView.cellViews {
+                let entry = highlightsByCell[cellView.coordinate] ?? .empty
+                cellView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
+            }
+        }
+    }
+
+    func boundingRectInSelf(forCell coordinate: TableCellCoordinate, utf16Range: Range<Int>) -> NSRect? {
+        guard let cellView = cellView(at: coordinate) else { return nil }
+        let cellRect = cellView.boundingRect(forUTF16Range: utf16Range)
+        return convert(cellRect, from: cellView)
     }
 
     func cellLocation(atTablePoint point: NSPoint) -> (coordinate: TableCellCoordinate, utf16Offset: Int)? {

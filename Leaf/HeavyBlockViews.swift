@@ -44,6 +44,30 @@ extension NSEvent {
         primaryCommandModifiers == [.command, .shift]
             && (keyCode == 9 || charactersIgnoringModifiers?.lowercased() == "v")
     }
+
+    var isCommandF: Bool {
+        primaryCommandModifiers == .command
+            && (keyCode == 3 || charactersIgnoringModifiers?.lowercased() == "f")
+    }
+
+    var isCommandOptionF: Bool {
+        primaryCommandModifiers == [.command, .option]
+            && (keyCode == 3 || charactersIgnoringModifiers?.lowercased() == "f")
+    }
+
+    var isCommandG: Bool {
+        primaryCommandModifiers == .command
+            && (keyCode == 5 || charactersIgnoringModifiers?.lowercased() == "g")
+    }
+
+    var isCommandShiftG: Bool {
+        primaryCommandModifiers == [.command, .shift]
+            && (keyCode == 5 || charactersIgnoringModifiers?.lowercased() == "g")
+    }
+
+    var isEscape: Bool {
+        primaryCommandModifiers.isEmpty && keyCode == 53
+    }
 }
 
 extension NSTextView {
@@ -684,6 +708,8 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     private(set) var language: String
     private(set) var showLineNumbers: Bool = true
     private(set) var crossBlockSelectionHighlight: BlockSelectionHighlight = .none
+    private(set) var findMatchRanges: [Range<Int>] = []
+    private(set) var activeFindMatchRange: Range<Int>?
     private var isApplyingHighlight = false
 
     private let headerBar = NSView()
@@ -859,6 +885,39 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         applyCrossBlockSelectionAppearance()
     }
 
+    func setFindHighlights(ranges: [Range<Int>], activeRange: Range<Int>?) {
+        let clamped = FindHighlightStyle.clamp(
+            ranges: ranges,
+            activeRange: activeRange,
+            utf16Length: (codeTextView.string as NSString).length
+        )
+        if findMatchRanges == clamped.ranges && activeFindMatchRange == clamped.activeRange {
+            return
+        }
+        findMatchRanges = clamped.ranges
+        activeFindMatchRange = clamped.activeRange
+        applyTemporaryOverlayAttributes()
+    }
+
+    func boundingRectInSelf(forUTF16Range range: Range<Int>) -> NSRect {
+        let totalLen = (codeTextView.string as NSString).length
+        guard totalLen > 0,
+              let lm = codeTextView.layoutManager,
+              let tc = codeTextView.textContainer else {
+            return NSRect(x: codeTextView.frame.minX, y: headerHeight, width: max(20, codeTextView.frame.width), height: codeLineHeight)
+        }
+        lm.ensureLayout(for: tc)
+        let lower = max(0, min(range.lowerBound, totalLen))
+        let upper = max(lower, min(range.upperBound, totalLen))
+        let charRange = NSRange(location: lower, length: max(1, min(upper - lower, totalLen - lower)))
+        let glyphRange = lm.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+        let origin = codeTextView.textContainerOrigin
+        var rectInText = lm.boundingRect(forGlyphRange: glyphRange, in: tc).offsetBy(dx: origin.x, dy: origin.y)
+        rectInText.size.width = max(4, rectInText.width)
+        rectInText.size.height = max(codeLineHeight, rectInText.height)
+        return convert(rectInText, from: codeTextView)
+    }
+
     func nearestUTF16Offset(atViewPoint pointInCodeBlock: NSPoint) -> Int {
         let pointInText = codeTextView.convert(pointInCodeBlock, from: self)
         let totalLen = (codeTextView.string as NSString).length
@@ -869,12 +928,19 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
 
     private func applyCrossBlockSelectionAppearance() {
         applyAppearanceColors()
+        applyTemporaryOverlayAttributes()
+    }
+
+    private func applyTemporaryOverlayAttributes() {
         guard let lm = codeTextView.layoutManager else { return }
         let totalLen = (codeTextView.string as NSString).length
         let fullRange = NSRange(location: 0, length: totalLen)
-        if totalLen > 0 {
-            lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
-        }
+        FindHighlightStyle.applyTemporaryHighlights(
+            FindHighlightSet(ranges: findMatchRanges, activeRange: activeFindMatchRange),
+            to: lm,
+            utf16Length: totalLen,
+            clearExisting: true
+        )
 
         switch crossBlockSelectionHighlight {
         case .none:
@@ -1068,6 +1134,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             let len = max(0, min(savedSelection.length, totalLen - loc))
             codeTextView.setSelectedRange(NSRange(location: loc, length: len))
         }
+        applyTemporaryOverlayAttributes()
         updateGutter()
     }
 

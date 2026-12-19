@@ -418,6 +418,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     let segmentID: UUID
     private(set) var currentSegment: FlowSegment
     private(set) var crossBlockSelectedRange: Range<Int>?
+    private(set) var findMatchRanges: [Range<Int>] = []
+    private(set) var activeFindMatchRange: Range<Int>?
     private var modelSyncDepth = 0
     private var isSyncingModel: Bool { modelSyncDepth > 0 }
     private var isSettingMarkedText = false
@@ -768,11 +770,82 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         needsDisplay = true
     }
 
+    func setFindHighlights(ranges: [Range<Int>], activeRange: Range<Int>?) {
+        let clamped = FindHighlightStyle.clamp(
+            ranges: ranges,
+            activeRange: activeRange,
+            utf16Length: (string as NSString).length
+        )
+        if findMatchRanges == clamped.ranges && activeFindMatchRange == clamped.activeRange {
+            return
+        }
+        findMatchRanges = clamped.ranges
+        activeFindMatchRange = clamped.activeRange
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if let range = crossBlockSelectedRange {
             drawCrossBlockSelectionHighlight(for: range)
         }
+        if !findMatchRanges.isEmpty {
+            drawFindMatchHighlights()
+        }
         super.draw(dirtyRect)
+    }
+
+    private func drawFindMatchHighlights() {
+        guard let layoutManager = textLayoutManager,
+              let context = NSGraphicsContext.current?.cgContext else {
+            return
+        }
+        let docRange = layoutManager.documentRange
+        layoutManager.ensureLayout(for: docRange)
+
+        let totalLen = (string as NSString).length
+        let origin = textContainerOrigin
+        let normalFill = FindHighlightStyle.matchFill.cgColor
+        let activeFill = FindHighlightStyle.activeFill.cgColor
+        let activeStroke = FindHighlightStyle.activeStroke.cgColor
+
+        context.saveGState()
+        for range in findMatchRanges {
+            let start = max(0, min(range.lowerBound, totalLen))
+            let end = max(start, min(range.upperBound, totalLen))
+            guard end > start,
+                  let startLoc = layoutManager.location(docRange.location, offsetBy: start),
+                  let endLoc = layoutManager.location(docRange.location, offsetBy: end),
+                  let textRange = NSTextRange(location: startLoc, end: endLoc) else {
+                continue
+            }
+
+            let isActive = (activeFindMatchRange == range)
+            context.setFillColor(isActive ? activeFill : normalFill)
+            if isActive {
+                context.setStrokeColor(activeStroke)
+                context.setLineWidth(1.0)
+            }
+
+            layoutManager.enumerateTextSegments(
+                in: textRange,
+                type: .selection,
+                options: []
+            ) { _, frame, _, _ in
+                var rect = frame.offsetBy(dx: origin.x, dy: origin.y)
+                if rect.width < 2 { rect.size.width = 2 }
+                guard rect.height > 0 else { return true }
+                let highlightRect = rect.insetBy(dx: -1.0, dy: 0.5)
+                let path = CGPath(roundedRect: highlightRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
+                context.addPath(path)
+                if isActive {
+                    context.drawPath(using: .fillStroke)
+                } else {
+                    context.fillPath()
+                }
+                return true
+            }
+        }
+        context.restoreGState()
     }
 
     private func drawCrossBlockSelectionHighlight(for range: Range<Int>) {

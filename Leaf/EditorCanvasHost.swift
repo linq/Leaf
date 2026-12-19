@@ -68,13 +68,24 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     let scrollView = NSScrollView()
     let sourceEditorView = SourceModeEditorView()
     let externalChangeBanner = ExternalChangeBannerView()
+    let findReplaceBar = FindReplaceBarView()
     internal let documentContainer = FlippedCanvasDocumentView()
     private var renderedTopConstraint: NSLayoutConstraint?
     private var sourceTopConstraint: NSLayoutConstraint?
+    internal var findBarTopConstraint: NSLayoutConstraint?
     private(set) var canvasItems: [CanvasItem] = []
     internal var mountedViews: [UUID: NSView] = [:]
     internal var activeDragSelection: DragSelectionSession?
     internal var isRestoringResponder: Bool = false
+    internal weak var preFindResponder: NSResponder?
+    internal var findBarTransitionToken: UInt64 = 0
+    internal(set) var isFindBarVisible: Bool = false
+    internal(set) var isReplaceBarExpanded: Bool = false
+    internal(set) var findMatches: [FindMatch] = []
+    internal(set) var currentFindMatchIndex: Int?
+    internal(set) var findOptions = FindOptions(isCaseSensitive: false)
+    internal(set) var lastFindScrollUsedAnimation: Bool = false
+    internal(set) var lastFindScrollDuration: TimeInterval = 0
     private(set) var lastLayoutUsedAnimation: Bool = false
     private(set) var lastAnimationDuration: TimeInterval = 0
     private(set) var lastModeTransitionUsedAnimation: Bool = false
@@ -146,6 +157,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         registerForDraggedTypes([.fileURL, .png, .tiff])
         configureScrollView()
         configureSourceModeAndBanner()
+        configureFindReplaceBar()
         reloadFromSession(caretPosition: session.selection?.focus, animated: false)
         if session.mode == .source {
             sourceEditorView.loadSourceText(session.sourceText, preservingScrollAndSelection: false)
@@ -174,22 +186,46 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let isResponderInCanvas = (window?.firstResponder as? NSView)?.isDescendant(of: self) == true
-        if event.isCommandSlash, isResponderInCanvas {
+        let firstResponderView = window?.firstResponder as? NSView
+        let isResponderInSelf = firstResponderView?.isDescendant(of: self) == true
+        let isResponderInFindBar = firstResponderView?.isDescendant(of: findReplaceBar) == true
+        let isResponderInEditingCanvas = isResponderInSelf && !isResponderInFindBar
+
+        if isResponderInSelf && handleFindKeyEquivalent(event) {
+            return true
+        }
+
+        if isResponderInFindBar {
+            let fieldUndo = (firstResponderView as? NSTextView)?.undoManager
+            if event.isCommandZ && fieldUndo?.canUndo != true {
+                if !isAnyTextViewComposing() && !session.isComposing {
+                    _ = performUndo()
+                }
+                return true
+            }
+            if event.isCommandShiftZ && fieldUndo?.canRedo != true {
+                if !isAnyTextViewComposing() && !session.isComposing {
+                    _ = performRedo()
+                }
+                return true
+            }
+        }
+
+        if event.isCommandSlash, isResponderInEditingCanvas {
             if isAnyTextViewComposing() || session.isComposing {
                 return true
             }
             toggleSourceMode(nil)
             return true
         }
-        if event.isCommandOptionT, isResponderInCanvas {
+        if event.isCommandOptionT, isResponderInEditingCanvas {
             if isAnyTextViewComposing() || session.isComposing {
                 return super.performKeyEquivalent(with: event)
             }
             insertTable(nil)
             return true
         }
-        if session.mode == .rendered, isResponderInCanvas {
+        if session.mode == .rendered, isResponderInEditingCanvas {
             if event.isCommandZ {
                 if isAnyTextViewComposing() || session.isComposing {
                     return true
@@ -240,6 +276,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
         if let clipboardValid = validateClipboardMenuAction(menuItem.action) {
             return clipboardValid
+        }
+        if let findValid = validateFindMenuAction(menuItem.action) {
+            return findValid
         }
         if menuItem.action == #selector(toggleSourceMode(_:)) {
             menuItem.state = session.mode == .source ? .on : .off
@@ -346,6 +385,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             }
         }
         notifyOutlineDidChange()
+        refreshFindMatchesIfVisible(scrollToActive: false)
     }
 
     func setExternalChangeBannerVisible(_ visible: Bool, animated: Bool = true) {
@@ -365,6 +405,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
         renderedTopConstraint?.isActive = true
         sourceTopConstraint?.isActive = true
+        updateFindBarTopAnchorForBannerVisibility()
 
         let useAnimation = animated && !shouldReduceMotion()
         if visible {
@@ -426,6 +467,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
             scrollView.reflectScrolledClipView(scrollView.contentView)
             notifyOutlineDidChange()
+            refreshFindMatchesIfVisible(scrollToActive: false)
 
         case .source:
             session.load(markdown: markdown, documentURL: documentURL)
@@ -436,6 +478,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 sourceEditorView.restoreScrollOrigin(preservedScroll)
             }
             notifyOutlineDidChange()
+            refreshFindMatchesIfVisible(scrollToActive: false)
         }
     }
 
@@ -526,6 +569,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             caretPosition: DocumentPosition(blockID: tableID, utf16Offset: 0),
             animated: true
         )
+        notifyDocumentDidMutate()
+    }
+
+    internal func notifyDocumentDidMutate() {
+        refreshFindMatchesIfVisible(scrollToActive: false)
         onUserEdit?()
     }
 
@@ -586,6 +634,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             focusPositionIfNeeded(caretPosition, forceResponderTransfer: structureChanged)
         }
         syncSelectionHighlights()
+        syncFindHighlights()
         notifyOutlineDidChange()
     }
 
@@ -639,7 +688,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             guard let self else { return }
             if self.session.updateSourceText(text) {
                 self.notifyOutlineDidChange()
-                self.onUserEdit?()
+                self.notifyDocumentDidMutate()
             }
         }
         sourceEditorView.onComposingChanged = { [weak self] composing in
@@ -694,7 +743,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             guard let self else { return selection.focus }
             let caret = self.session.replaceText(in: selection, with: replacement)
             self.reloadFromSession(caretPosition: caret, animated: false)
-            self.onUserEdit?()
+            self.notifyDocumentDidMutate()
             return caret
         }
         view.onInsertParagraphBreak = { [weak self] position in
@@ -703,7 +752,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             let caret = self.session.insertParagraphBreak(at: position)
             let splitOccurred = self.session.canvasProjection.items.count != oldCount
             self.reloadFromSession(caretPosition: caret, animated: splitOccurred)
-            self.onUserEdit?()
+            self.notifyDocumentDidMutate()
             return caret
         }
         view.onReplaceSelectionWithParagraphBreak = { [weak self] selection in
@@ -712,7 +761,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             let caret = self.session.replaceSelectionWithParagraphBreak(selection)
             let splitOccurred = self.session.canvasProjection.items.count != oldCount
             self.reloadFromSession(caretPosition: caret, animated: splitOccurred)
-            self.onUserEdit?()
+            self.notifyDocumentDidMutate()
             return caret
         }
         view.onDeleteBackward = { [weak self] position in
@@ -724,7 +773,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 let merged = self.session.canvasProjection.items.count != oldCount
                 self.reloadFromSession(caretPosition: caret, animated: merged)
                 if self.session.blocks != hadBlocks {
-                    self.onUserEdit?()
+                    self.notifyDocumentDidMutate()
                 }
             }
             return caret
@@ -795,7 +844,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             codeView.onCodeChanged = { [weak self] blockID, code in
                 guard let self else { return }
                 self.session.updateCodeBlock(at: blockID, code: code)
-                self.onUserEdit?()
+                self.notifyDocumentDidMutate()
             }
             codeView.onLanguageChanged = { [weak self] blockID, language in
                 guard let self else { return }
@@ -852,7 +901,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     with: replacement
                 )
                 let updatedCell = self.tableData(for: blockID)?.cell(at: coord) ?? TableCell()
-                self.onUserEdit?()
+                self.notifyDocumentDidMutate()
                 return (updatedCell, caret)
             }
             tableView.onDeleteCellBackward = { [weak self] blockID, coord, offset in
@@ -863,7 +912,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     utf16Offset: offset
                 )
                 let updatedCell = self.tableData(for: blockID)?.cell(at: coord) ?? TableCell()
-                self.onUserEdit?()
+                self.notifyDocumentDidMutate()
                 return (updatedCell, caret)
             }
             tableView.onComposingChanged = { [weak self] composing in
@@ -1237,7 +1286,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
         let caret = session.deleteHeavyBlock(at: blockID)
         reloadFromSession(caretPosition: caret, animated: true)
-        onUserEdit?()
+        notifyDocumentDidMutate()
     }
 
     private func updateImageBlock(blockID: BlockID, imageData: ImageData) {
@@ -1453,14 +1502,14 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
               let data = tableData(for: blockID) else {
             return nil
         }
-        onUserEdit?()
+        notifyDocumentDidMutate()
         return (data, coord)
     }
 
     private func exitHeavyBlockBelow(_ blockID: BlockID) {
         let caret = session.exitHeavyBlockBelow(at: blockID)
         reloadFromSession(caretPosition: caret, animated: true)
-        onUserEdit?()
+        notifyDocumentDidMutate()
     }
 
     private func exitTableBelow(_ blockID: BlockID) {
@@ -1469,7 +1518,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let insertedParagraph = session.blocks.count != oldCount
         if insertedParagraph {
             reloadFromSession(caretPosition: caret, animated: true)
-            onUserEdit?()
+            notifyDocumentDidMutate()
         } else {
             focusPositionIfNeeded(caret, forceResponderTransfer: true)
         }
@@ -1581,7 +1630,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
     // MARK: - 150ms Interruptible Core Animation Layout Pass
 
-    private func shouldReduceMotion() -> Bool {
+    internal func shouldReduceMotion() -> Bool {
         if let reduceMotionOverride {
             return reduceMotionOverride
         }
@@ -1613,7 +1662,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         return false
     }
 
-    private func layoutCanvasItems(animated: Bool, newlyInserted: [NSView]) {
+    internal func layoutCanvasItems(animated: Bool, newlyInserted: [NSView]) {
         let (viewportWidth, contentWidth) = currentContentWidth()
         let originX = floor((viewportWidth - contentWidth) / 2)
 
@@ -1925,7 +1974,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             tableView.refreshCell(at: coordinate, with: updatedCell, caretOffset: caretOffset)
         }
         dismissLinkPopover()
-        onUserEdit?()
+        notifyDocumentDidMutate()
     }
 
     private func flowTextView(containing blockID: BlockID) -> FlowTextView? {
@@ -1957,14 +2006,14 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             )
             self.dismissLinkPopover()
             self.reloadFromSession(caretPosition: caret, animated: false)
-            self.onUserEdit?()
+            self.notifyDocumentDidMutate()
         }
         model.onRemove = { [weak self, weak model] in
             guard let self, let model else { return }
             let caret = self.session.removeLink(in: model.targetSelection)
             self.dismissLinkPopover()
             self.reloadFromSession(caretPosition: caret, animated: false)
-            self.onUserEdit?()
+            self.notifyDocumentDidMutate()
         }
         model.onOpen = { [weak self] url in
             guard let self else { return }
@@ -2003,7 +2052,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let handled = action(session)
         if session.blocks != hadBlocks {
             reloadFromSession(caretPosition: caret, animated: false)
-            onUserEdit?()
+            notifyDocumentDidMutate()
         }
         return handled
     }

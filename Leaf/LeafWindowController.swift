@@ -304,6 +304,22 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
         canvasHost.pasteAsPlainText(sender)
     }
 
+    @objc func showFindBar(_ sender: Any?) {
+        canvasHost.showFindBar(sender)
+    }
+
+    @objc func showFindAndReplaceBar(_ sender: Any?) {
+        canvasHost.showFindAndReplaceBar(sender)
+    }
+
+    @objc func findNext(_ sender: Any?) {
+        canvasHost.findNext(sender)
+    }
+
+    @objc func findPrevious(_ sender: Any?) {
+        canvasHost.findPrevious(sender)
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(toggleSidebar(_:)) {
             menuItem.title = isSidebarVisible ? "Hide Sidebar" : "Show Sidebar"
@@ -428,11 +444,15 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
             self?.sidebarModel.setActiveOutlineHeadingID(activeHeadingID)
         }
         rootView.onKeyEquivalent = { [weak self] event in
-            self?.handleSidebarKeyEquivalent(event) ?? false
+            self?.handleWindowKeyEquivalent(event) ?? false
         }
     }
 
-    private func handleSidebarKeyEquivalent(_ event: NSEvent) -> Bool {
+    private func handleWindowKeyEquivalent(_ event: NSEvent) -> Bool {
+        if canvasHost.handleFindKeyEquivalent(event) {
+            return true
+        }
+
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard flags == [.command, .control],
               let key = event.charactersIgnoringModifiers?.lowercased() else {

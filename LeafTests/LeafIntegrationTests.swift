@@ -1907,11 +1907,10 @@ final class LeafIntegrationTests: XCTestCase {
 
         // Trigger NSFilePresenter callback and verify automatic debounced silent reload
         document.presentedItemDidChange()
-        let reloadedExpectation = expectation(description: "Silent auto-reload completes")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            reloadedExpectation.fulfill()
+        let reloadDeadline = Date().addingTimeInterval(1.0)
+        while Date() < reloadDeadline && document.session.blocks.first?.plainText != "Long Document V2" {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
-        wait(for: [reloadedExpectation], timeout: 1.0)
 
         XCTAssertFalse(document.hasExternalChangeConflict)
         XCTAssertFalse(host.isExternalChangeBannerVisible)
@@ -2867,6 +2866,335 @@ final class LeafIntegrationTests: XCTestCase {
         // Empty Source Mode scroll safety check (must not throw NSRangeException).
         wc.canvasHost.sourceEditorView.loadSourceText("", preservingScrollAndSelection: false)
         wc.canvasHost.sourceEditorView.scrollToUTF16Offset(0, animated: false)
+    }
+
+    func testFindBarShortcutsHighlightsWrapNavigationScrollAndEscFocusRestoration() throws {
+        var lines: [String] = []
+        lines.append("# Needle Intro")
+        lines.append("")
+        lines.append("First needle and NEEDLE in leading prose.")
+        for i in 1...14 {
+            lines.append("")
+            lines.append("Spacer paragraph \(i) pushing heavy blocks and lower prose below the viewport.")
+        }
+        lines.append("")
+        lines.append("| Column | Notes |")
+        lines.append("| --- | --- |")
+        lines.append("| Row 1 | Table needle cell |")
+        lines.append("")
+        lines.append("```swift")
+        lines.append("let value = \"needle\"")
+        lines.append("```")
+        lines.append("")
+        lines.append("Trailing NEEDLE paragraph at bottom.")
+        let markdown = lines.joined(separator: "\n") + "\n"
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+
+        let wc = LeafWindowController(
+            session: session,
+            workspaceCoordinator: WorkspaceCoordinator(),
+            onUserEdit: {}
+        )
+        defer { wc.close() }
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        wc.reduceMotionOverride = true
+
+        let window = try XCTUnwrap(wc.window)
+        window.setFrame(NSRect(x: 0, y: 0, width: 880, height: 480), display: true)
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        let initialFlow = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(initialFlow))
+        XCTAssertFalse(host.isFindBarVisible)
+
+        // 1. Cmd+F opens compact find bar (replace row collapsed) and focuses findField.
+        let cmdF = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "f",
+            charactersIgnoringModifiers: "f",
+            isARepeat: false,
+            keyCode: 3
+        ))
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdF) == true)
+        XCTAssertTrue(host.isFindBarVisible)
+        XCTAssertFalse(host.isReplaceBarExpanded)
+        XCTAssertTrue(host.findReplaceBar.replaceRowContainer.isHidden)
+
+        // 2. Typing query highlights all 6 case-insensitive matches across Flow 1, Table, Code, and Flow 2.
+        host.updateFindQuery("needle")
+        XCTAssertEqual(host.findMatches.count, 6)
+        XCTAssertEqual(host.currentFindMatchIndex, 0)
+        XCTAssertEqual(host.findReplaceBar.matchCountLabel.stringValue, "1 / 6")
+
+        // Verify TextKit 2 preserved on FlowTextViews and highlights populated across all 3 block types.
+        XCTAssertEqual(host.flowTextViews.count, 2)
+        XCTAssertNotNil(host.flowTextViews[0].textLayoutManager)
+        XCTAssertEqual(host.flowTextViews[0].findMatchRanges.count, 3)
+        XCTAssertEqual(host.flowTextViews[0].activeFindMatchRange, host.flowTextViews[0].findMatchRanges[0])
+        XCTAssertEqual(host.flowTextViews[1].findMatchRanges.count, 1)
+        XCTAssertNil(host.flowTextViews[1].activeFindMatchRange)
+
+        let tableView = try XCTUnwrap(host.tableBlockViews.first)
+        let tableCell = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 1)))
+        XCTAssertEqual(tableCell.findMatchRanges.count, 1)
+        XCTAssertNil(tableCell.activeFindMatchRange)
+
+        let codeView = try XCTUnwrap(host.codeBlockViews.first)
+        XCTAssertEqual(codeView.findMatchRanges.count, 1)
+        XCTAssertNil(codeView.activeFindMatchRange)
+
+        // 3. Cmd+G advances through matches into the off-screen table, code block, and trailing Flow Segment, scrolling smoothly into view.
+        let cmdG = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "g",
+            charactersIgnoringModifiers: "g",
+            isARepeat: false,
+            keyCode: 5
+        ))
+        let cmdShiftG = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "G",
+            charactersIgnoringModifiers: "g",
+            isARepeat: false,
+            keyCode: 5
+        ))
+
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdG) == true) // -> index 1
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdG) == true) // -> index 2
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdG) == true) // -> index 3 (Table cell!)
+        XCTAssertEqual(host.currentFindMatchIndex, 3)
+        XCTAssertEqual(host.findReplaceBar.matchCountLabel.stringValue, "4 / 6")
+        XCTAssertNotNil(tableCell.activeFindMatchRange)
+        XCTAssertGreaterThan(host.scrollView.contentView.bounds.minY, 80, "Navigating to lower table match should scroll canvas into view")
+
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdG) == true) // -> index 4 (Code block!)
+        XCTAssertEqual(host.currentFindMatchIndex, 4)
+        XCTAssertNotNil(codeView.activeFindMatchRange)
+        XCTAssertNil(tableCell.activeFindMatchRange)
+
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdG) == true) // -> index 5 (Flow 2!)
+        XCTAssertEqual(host.currentFindMatchIndex, 5)
+        XCTAssertNotNil(host.flowTextViews[1].activeFindMatchRange)
+
+        // Wrap around forward: index 5 -> 0
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdG) == true)
+        XCTAssertEqual(host.currentFindMatchIndex, 0)
+        XCTAssertEqual(host.findReplaceBar.matchCountLabel.stringValue, "1 / 6")
+
+        // Wrap around backward: index 0 -> 5
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdShiftG) == true)
+        XCTAssertEqual(host.currentFindMatchIndex, 5)
+        XCTAssertEqual(host.findReplaceBar.matchCountLabel.stringValue, "6 / 6")
+
+        // 3b. Enter in findField advances forward cleanly; Esc during IME marked text does NOT dismiss the bar.
+        host.findReplaceBar.focusFindField(selectAll: false)
+        if let findEditor = host.findReplaceBar.findField.currentEditor() as? NSTextView {
+            // Verify Enter advances from index 5 -> 0 (wrap around).
+            XCTAssertTrue(
+                host.findReplaceBar.control(
+                    host.findReplaceBar.findField,
+                    textView: findEditor,
+                    doCommandBy: #selector(NSResponder.insertNewline(_:))
+                )
+            )
+            XCTAssertEqual(host.currentFindMatchIndex, 0)
+
+            // Verify Esc while composing IME marked text in findField keeps the find bar open.
+            findEditor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            XCTAssertTrue(findEditor.hasMarkedText())
+            let escDuringIME = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\u{1B}",
+                charactersIgnoringModifiers: "\u{1B}",
+                isARepeat: false,
+                keyCode: 53
+            ))
+            XCTAssertFalse(host.handleFindKeyEquivalent(escDuringIME))
+            XCTAssertFalse(
+                host.findReplaceBar.control(
+                    host.findReplaceBar.findField,
+                    textView: findEditor,
+                    doCommandBy: #selector(NSResponder.cancelOperation(_:))
+                )
+            )
+            XCTAssertTrue(host.isFindBarVisible)
+            findEditor.unmarkText()
+            host.updateFindQuery("needle")
+        }
+
+        // 4. Case-sensitive toggle narrows to lowercase "needle" only (3 matches: P1, Table, Code).
+        host.setFindCaseSensitive(true)
+        XCTAssertEqual(host.findMatches.count, 3)
+
+        // 5. Cmd+Option+F expands replace row.
+        let cmdOptionF = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .option],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "f",
+            charactersIgnoringModifiers: "f",
+            isARepeat: false,
+            keyCode: 3
+        ))
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdOptionF) == true)
+        XCTAssertTrue(host.isReplaceBarExpanded)
+        XCTAssertFalse(host.findReplaceBar.replaceRowContainer.isHidden)
+
+        // Move active match to code block (index 2 of 3) and dismiss with Esc -> clears highlights and focuses codeTextView!
+        host.findNext(nil) // -> 1 (table)
+        host.findNext(nil) // -> 2 (code)
+        XCTAssertEqual(host.currentFindMatchIndex, 2)
+
+        let escEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\u{1B}",
+            charactersIgnoringModifiers: "\u{1B}",
+            isARepeat: false,
+            keyCode: 53
+        ))
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: escEvent) == true)
+        XCTAssertFalse(host.isFindBarVisible)
+        XCTAssertTrue(host.findReplaceBar.isHidden)
+        XCTAssertTrue(host.flowTextViews[0].findMatchRanges.isEmpty)
+        XCTAssertTrue(tableCell.findMatchRanges.isEmpty)
+        XCTAssertTrue(codeView.findMatchRanges.isEmpty)
+        XCTAssertTrue(window.firstResponder === codeView.codeTextView, "Esc should restore canvas focus to active match's view")
+
+        // 6. Re-invoking Cmd+G from a closed bar with existing query lands on the first match at/after caret without skipping it.
+        let firstBlockID = session.blocks[0].id
+        session.setSelection(.collapsed(at: DocumentPosition(blockID: firstBlockID, utf16Offset: 0)))
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdG) == true)
+        XCTAssertTrue(host.isFindBarVisible)
+        XCTAssertEqual(host.currentFindMatchIndex, 0, "Cmd+G from closed bar must land on first match without skipping")
+    }
+
+    func testFindReplaceSingleAndReplaceAllDirtyBlocksAndSingleStepUndoInCanvasAndSourceMode() throws {
+        let original = """
+        #   Untouched Heading  ###
+
+        Lead token in paragraph.
+
+        | Col | Value |
+        | --- | --- |
+        | A | token cell |
+
+        ```swift
+        let token = 1
+        ```
+
+        - preserved *footer* item
+        """ + "\n"
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: original)
+
+        let wc = LeafWindowController(
+            session: session,
+            workspaceCoordinator: WorkspaceCoordinator(),
+            onUserEdit: {}
+        )
+        defer { wc.close() }
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        let window = try XCTUnwrap(wc.window)
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        // Open Find & Replace, search "token" (3 matches: P1, Table, Code).
+        host.showFindAndReplaceBar(nil)
+        host.updateFindQuery("token")
+        host.updateReplaceText("symbol")
+        XCTAssertEqual(host.findMatches.count, 3)
+
+        // Single replace replaces P1 match and advances to Table match.
+        XCTAssertEqual(host.replaceCurrentFindMatch(), 1)
+        XCTAssertEqual(host.flowTextViews[0].string, "Untouched Heading\nLead symbol in paragraph.")
+        XCTAssertEqual(host.findMatches.count, 2)
+        XCTAssertEqual(host.currentFindMatchIndex, 0)
+        XCTAssertEqual(session.blocks.map(\.isDirty), [false, true, false, false, false])
+
+        // Replace All replaces remaining Table + Code matches in one atomic Undo step.
+        XCTAssertEqual(host.replaceAllFindMatches(), 2)
+        XCTAssertEqual(host.findMatches.count, 0)
+        XCTAssertEqual(host.findReplaceBar.matchCountLabel.stringValue, "0 / 0")
+        XCTAssertEqual(session.blocks.map(\.isDirty), [false, true, true, true, false])
+
+        let tableCell = try XCTUnwrap(host.tableBlockViews.first?.cellView(at: TableCellCoordinate(row: 1, column: 1)))
+        let codeView = try XCTUnwrap(host.codeBlockViews.first)
+        XCTAssertEqual(tableCell.string, "symbol cell")
+        XCTAssertEqual(codeView.codeTextView.string, "let symbol = 1")
+
+        // Untouched heading and footer retain exact original bytes.
+        let serialized = session.serializeMarkdown()
+        XCTAssertTrue(serialized.hasPrefix("#   Untouched Heading  ###\n\nLead symbol in paragraph.\n\n"))
+        XCTAssertTrue(serialized.hasSuffix("\n\n- preserved *footer* item\n"))
+
+        // Single Cmd+Z right after Replace All — even while focus is still inside replaceField — reverts BOTH Table and Code in one step!
+        host.findReplaceBar.focusReplaceField(selectAll: false)
+        let cmdZ = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "z",
+            charactersIgnoringModifiers: "z",
+            isARepeat: false,
+            keyCode: 6
+        ))
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdZ) == true)
+        XCTAssertEqual(tableCell.string, "token cell")
+        XCTAssertEqual(codeView.codeTextView.string, "let token = 1")
+        XCTAssertEqual(host.findMatches.count, 2)
+        XCTAssertEqual(host.findReplaceBar.matchCountLabel.stringValue, "1 / 2")
+
+        // Second Undo reverts the initial single replacement, restoring exact original Markdown cleanly.
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(session.serializeMarkdown(), original)
+        XCTAssertFalse(session.hasDirtyBlocks)
+
+        // Source Mode find, highlights, replaceAll, and native Cmd+Z undo.
+        host.setEditorMode(.source, animated: false)
+        XCTAssertEqual(host.sourceEditorView.findMatchRanges.count, 3)
+        XCTAssertEqual(host.replaceAllFindMatches(), 3)
+        XCTAssertEqual(host.sourceEditorView.findMatchRanges.count, 0)
+        XCTAssertFalse(session.sourceText.contains("token"))
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(session.sourceText, original)
+        XCTAssertEqual(host.sourceEditorView.findMatchRanges.count, 3)
     }
 
     private func waitUntil(
