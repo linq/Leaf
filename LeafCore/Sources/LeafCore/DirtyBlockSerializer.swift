@@ -33,6 +33,22 @@ internal struct DirtyBlockSerializer: Sendable {
         return output
     }
 
+    func serializeCanonical(blocks: [StoredBlock], lineEnding: String = "\n") -> String {
+        guard !blocks.isEmpty else { return "" }
+        var output = ""
+        for (index, stored) in blocks.enumerated() {
+            if index > 0 {
+                output += canonicalSeparator(
+                    between: blocks[index - 1].block.kind,
+                    and: stored.block.kind,
+                    lineEnding: lineEnding
+                )
+            }
+            output += serializeDirtyBlock(at: index, in: blocks, lineEnding: lineEnding)
+        }
+        return output
+    }
+
     func canonicalSeparator(
         between previous: BlockKind,
         and current: BlockKind,
@@ -290,7 +306,7 @@ internal struct DirtyBlockSerializer: Sendable {
         return count
     }
 
-    private func serializeRuns(_ runs: [InlineRun]) -> String {
+    func serializeRuns(_ runs: [InlineRun]) -> String {
         var result = ""
         var index = 0
         while index < runs.count {

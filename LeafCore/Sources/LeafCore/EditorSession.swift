@@ -20,7 +20,7 @@ public final class EditorSession {
     public internal(set) var isComposing: Bool = false
 
     internal let parser: any MarkdownParsing
-    private let serializer = DirtyBlockSerializer()
+    internal let serializer = DirtyBlockSerializer()
     internal var storedBlocks: [StoredBlock] = []
     internal var trailingTrivia: String = ""
     internal var lineEnding: String = "\n"

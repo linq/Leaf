@@ -2391,4 +2391,174 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertEqual(document.session.blocks[4].plainText, "paragraph")
         XCTAssertEqual(codeView.codeTextView.selectedRange(), NSRange(location: 9, length: 0))
     }
+
+    // MARK: - Clipboard Interop (Dual-Format Copy/Cut, Smart Markdown/HTML Paste, Cmd+Shift+V Plain Text)
+
+    func testClipboardDualFormatCopyCutSmartPasteAndCommandShiftVPlainText() throws {
+        let original = """
+        #   标题 *重点*  ###
+
+        正文含 **粗体** 与 [文档](https://leaf.app)。
+
+        | 列1 | 列2 |
+        | --- | ---: |
+        | A | `42` |
+
+        尾部段落
+        """ + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("clipboard-interop.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+        defer { document.close() }
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        window.setContentSize(NSSize(width: 820, height: 760))
+        host.frame = NSRect(x: 0, y: 0, width: 820, height: 760)
+        host.layoutSubtreeIfNeeded()
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        host.clipboardPasteboard = pb
+
+        // 1. Single-segment selection Cmd+C writes BOTH public.utf8-plain-text (canonical Markdown) and public.html (UTF-8 HTML)
+        let topFlow = host.flowTextViews[0]
+        XCTAssertTrue(window.makeFirstResponder(topFlow))
+        let topNS = topFlow.string as NSString
+        let boldRange = topNS.range(of: "粗体")
+        topFlow.setSelectedRange(boldRange)
+
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        XCTAssertTrue(wc.validateMenuItem(copyItem))
+        topFlow.copy(nil)
+
+        XCTAssertEqual(pb.string(forType: .string), "**粗体**")
+        let copiedHTML = try XCTUnwrap(pb.string(forType: .html))
+        XCTAssertTrue(copiedHTML.contains("<meta charset=\"utf-8\">"))
+        XCTAssertTrue(copiedHTML.contains("<strong>粗体</strong>"))
+
+        // Verify macOS NSAttributedString HTML reader decodes UTF-8 CJK without mojibake
+        let htmlData = try XCTUnwrap(copiedHTML.data(using: .utf8))
+        let parsedAttr = try NSAttributedString(
+            data: htmlData,
+            options: [.documentType: NSAttributedString.DocumentType.html],
+            documentAttributes: nil
+        )
+        XCTAssertEqual(parsedAttr.string, "粗体")
+
+        // 2. Cross-segment Cmd+A + Cmd+C exports full canonical Markdown + HTML spanning Flow Segments and Table,
+        //    and FlowTextView.validateUserInterfaceItem keeps Copy/Cut enabled even when native selectedRange is collapsed.
+        host.selectAllDocument()
+        let cutItem = NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        XCTAssertEqual(topFlow.selectedRange().length, 0)
+        XCTAssertTrue(topFlow.validateUserInterfaceItem(copyItem))
+        XCTAssertTrue(topFlow.validateUserInterfaceItem(cutItem))
+        host.copy(nil)
+        let fullMD = try XCTUnwrap(pb.string(forType: .string))
+        let fullHTML = try XCTUnwrap(pb.string(forType: .html))
+        XCTAssertTrue(fullMD.contains("# 标题 *重点*"))
+        XCTAssertFalse(fullMD.contains("###"))
+        XCTAssertTrue(fullMD.contains("| 列1 | 列2 |"))
+        XCTAssertTrue(fullHTML.contains("<h1>标题 <em>重点</em></h1>"))
+        XCTAssertTrue(fullHTML.contains("<table>"))
+
+        // 3. Cross-segment Cmd+X cuts selection, updates canvas, and single Cmd+Z restores exact document & edited state
+        host.cut(nil)
+        XCTAssertEqual(host.canvasItems.count, 1)
+        XCTAssertEqual(host.tableBlockViews.count, 0)
+        XCTAssertTrue(document.isDocumentEdited)
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertEqual(host.canvasItems.count, 3)
+        XCTAssertEqual(host.tableBlockViews.count, 1)
+        XCTAssertFalse(document.isDocumentEdited)
+
+        // 4. Smart Cmd+V with web HTML + .tiff preview prefers sanitized HTML over flattened preview image,
+        //    and splits Flow Segments with mounted Heavy Blocks; CodeEditorTextView validates HTML-only paste too.
+        let tailFlow = host.flowTextViews[1]
+        XCTAssertTrue(window.makeFirstResponder(tailFlow))
+        tailFlow.setSelectedRange(NSRange(location: (tailFlow.string as NSString).length, length: 0))
+
+        let previewPNG = try makeTestPNGData(width: 64, height: 64, color: (0.2, 0.4, 0.8))
+        pb.clearContents()
+        pb.declareTypes([.png, .string, .html], owner: nil)
+        pb.setData(previewPNG, forType: .png)
+        pb.setString("网页标题\n代码片段", forType: .string)
+        pb.setString(
+            """
+            <meta charset="utf-8"><script>alert(1)</script>
+            <h2 style="color:red">网页标题</h2>
+            <pre><code class="language-swift">let v = 1</code></pre>
+            """,
+            forType: .html
+        )
+        tailFlow.paste(nil)
+
+        XCTAssertEqual(host.imageBlockViews.count, 0, "HTML+text paste must not be hijacked by preview image data")
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+        XCTAssertEqual(host.codeBlockViews[0].language, "swift")
+        XCTAssertEqual(host.codeBlockViews[0].codeTextView.string, "let v = 1")
+        XCTAssertFalse(document.session.serializeMarkdown().contains("alert"))
+        XCTAssertTrue(document.isDocumentEdited)
+
+        // HTML-only pasteboard validates Paste as enabled inside non-rich CodeEditorTextView
+        let pasteItem = NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        pb.clearContents()
+        pb.declareTypes([.html], owner: nil)
+        pb.setString("<pre><code>let w = 2</code></pre>", forType: .html)
+        XCTAssertTrue(host.codeBlockViews[0].codeTextView.validateUserInterfaceItem(pasteItem))
+
+        // Single Undo removes the pasted HTML blocks cleanly
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(host.codeBlockViews.count, 0)
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+
+        // 5. Explicit Cmd+Shift+V via performKeyEquivalent forces literal plain-text paste (no Markdown/HTML parsing)
+        let freshTailFlow = host.flowTextViews[1]
+        XCTAssertTrue(window.makeFirstResponder(freshTailFlow))
+        freshTailFlow.setSelectedRange(NSRange(location: (freshTailFlow.string as NSString).length, length: 0))
+
+        pb.clearContents()
+        pb.declareTypes([.string, .html], owner: nil)
+        pb.setString(" **字面量**\n# 非标题", forType: .string)
+        pb.setString("<h1>不应被解析</h1><p><strong>粗体</strong></p>", forType: .html)
+
+        let pastePlainItem = NSMenuItem(
+            title: "Paste as Plain Text",
+            action: #selector(NSTextView.pasteAsPlainText(_:)),
+            keyEquivalent: "V"
+        )
+        XCTAssertTrue(wc.validateMenuItem(pastePlainItem))
+
+        let cmdShiftV = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "V",
+            charactersIgnoringModifiers: "v",
+            isARepeat: false,
+            keyCode: 9
+        ))
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdShiftV))
+        XCTAssertEqual(document.session.blocks.last?.kind, .paragraph)
+        XCTAssertEqual(document.session.blocks.last?.runs, [InlineRun(text: "# 非标题")])
+        XCTAssertEqual(document.session.blocks[document.session.blocks.count - 2].runs, [InlineRun(text: "尾部段落 **字面量**")])
+
+        // Single Undo restores exact original document
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+    }
 }

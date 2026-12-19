@@ -131,11 +131,127 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         onUserEdit?()
     }
 
-    func copyCrossBlockSelectionToPasteboard(_ pasteboard: NSPasteboard = .general) {
-        guard let current = session.selection else { return }
-        let text = session.plainText(in: current)
+    // MARK: - Clipboard Interop (Markdown + HTML + Plain Text)
+
+    @discardableResult
+    func copySelectionToClipboard() -> Bool {
+        copySelectionToPasteboard(clipboardPasteboard)
+    }
+
+    @discardableResult
+    func cutSelectionToClipboard() -> Bool {
+        cutSelectionToPasteboard(clipboardPasteboard)
+    }
+
+    @discardableResult
+    func pasteFromClipboard(asPlainText: Bool) -> Bool {
+        pasteFromPasteboard(clipboardPasteboard, asPlainText: asPlainText)
+    }
+
+    func validateClipboardMenuAction(_ action: Selector?) -> Bool? {
+        guard let action else { return nil }
+        if action == #selector(NSText.copy(_:)) || action == #selector(NSText.cut(_:)) {
+            if session.mode == .source {
+                return !sourceEditorView.textView.hasMarkedText()
+                    && sourceEditorView.textView.selectedRange().length > 0
+            }
+            return !session.isComposing && !isAnyTextViewComposing() && session.copySelection() != nil
+        }
+        if action == #selector(NSText.paste(_:)) {
+            if session.mode == .source {
+                return !sourceEditorView.textView.hasMarkedText()
+                    && (clipboardPasteboard.string(forType: .string)?.isEmpty == false)
+            }
+            guard !session.isComposing && !isAnyTextViewComposing() else { return false }
+            let pb = clipboardPasteboard
+            return ImagePasteboard.containsImage(pb)
+                || (pb.string(forType: .string)?.isEmpty == false)
+                || readHTMLString(from: pb) != nil
+        }
+        if action == #selector(NSTextView.pasteAsPlainText(_:)) {
+            if session.mode == .source {
+                return !sourceEditorView.textView.hasMarkedText()
+                    && (clipboardPasteboard.string(forType: .string)?.isEmpty == false)
+            }
+            return !session.isComposing
+                && !isAnyTextViewComposing()
+                && (clipboardPasteboard.string(forType: .string)?.isEmpty == false)
+        }
+        return nil
+    }
+
+    @discardableResult
+    func copySelectionToPasteboard(_ pasteboard: NSPasteboard = .general) -> Bool {
+        guard session.mode == .rendered, !session.isComposing && !isAnyTextViewComposing() else {
+            return false
+        }
+        guard let payload = session.copySelection() else {
+            return false
+        }
+        writeClipboardPayload(payload, to: pasteboard)
+        return true
+    }
+
+    @discardableResult
+    func cutSelectionToPasteboard(_ pasteboard: NSPasteboard = .general) -> Bool {
+        applyClipboardCanvasMutation { session in
+            guard let payload = session.cutSelection() else { return false }
+            self.writeClipboardPayload(payload, to: pasteboard)
+            return true
+        }
+    }
+
+    @discardableResult
+    func pasteFromPasteboard(_ pasteboard: NSPasteboard = .general, asPlainText: Bool = false) -> Bool {
+        handlePaste(from: pasteboard, after: nil, asPlainText: asPlainText)
+    }
+
+    @discardableResult
+    internal func pasteTextOrHTML(from pasteboard: NSPasteboard, asPlainText: Bool) -> Bool {
+        let plainText = pasteboard.string(forType: .string)
+        let html = asPlainText ? nil : readHTMLString(from: pasteboard)
+        let content = ClipboardContent(plainText: plainText, html: html)
+        return applyClipboardCanvasMutation { session in
+            session.paste(content, asPlainText: asPlainText)
+        }
+    }
+
+    private func applyClipboardCanvasMutation(_ mutate: (EditorSession) -> Bool) -> Bool {
+        guard session.mode == .rendered, !session.isComposing && !isAnyTextViewComposing() else {
+            return false
+        }
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        let previousIDs = canvasItems.map(\.id)
+        guard mutate(session) else {
+            return false
+        }
+
+        let structureChanged = previousIDs != session.canvasProjection.items.map(\.id)
+        reloadFromSession(caretPosition: nil, animated: structureChanged)
+        applySessionSelectionToRenderedViews(makeFirstResponder: true)
+        onUserEdit?()
+        return true
+    }
+
+    private func writeClipboardPayload(_ payload: ClipboardPayload, to pasteboard: NSPasteboard) {
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        pasteboard.declareTypes([.string, .html], owner: nil)
+        pasteboard.setString(payload.markdown, forType: .string)
+        pasteboard.setString("<meta charset=\"utf-8\">" + payload.html, forType: .html)
+    }
+
+    internal func readHTMLString(from pasteboard: NSPasteboard) -> String? {
+        if let str = pasteboard.string(forType: .html), !str.isEmpty {
+            return str
+        }
+        if let data = pasteboard.data(forType: .html),
+           let decoded = String(data: data, encoding: .utf8),
+           !decoded.isEmpty {
+            return decoded
+        }
+        return nil
     }
 
     // MARK: - Selection Highlight Synchronization

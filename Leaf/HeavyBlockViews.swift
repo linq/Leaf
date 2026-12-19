@@ -39,6 +39,11 @@ extension NSEvent {
         primaryCommandModifiers == .command
             && (keyCode == 0 || charactersIgnoringModifiers?.lowercased() == "a")
     }
+
+    var isCommandShiftV: Bool {
+        primaryCommandModifiers == [.command, .shift]
+            && (keyCode == 9 || charactersIgnoringModifiers?.lowercased() == "v")
+    }
 }
 
 extension NSTextView {
@@ -109,7 +114,13 @@ protocol CanvasSelectionCoordinating: AnyObject {
     func deleteCrossBlockSelection()
     func insertParagraphBreakOverCrossBlockSelection()
     func selectAllDocument()
-    func copyCrossBlockSelectionToPasteboard(_ pasteboard: NSPasteboard)
+    @discardableResult
+    func copySelectionToClipboard() -> Bool
+    @discardableResult
+    func cutSelectionToClipboard() -> Bool
+    @discardableResult
+    func pasteFromClipboard(asPlainText: Bool) -> Bool
+    func validateClipboardMenuAction(_ action: Selector?) -> Bool?
     @discardableResult
     func handleMouseDownForDragSelection(_ event: NSEvent) -> Bool
     func handleMouseDraggedForDragSelection(_ event: NSEvent)
@@ -278,19 +289,6 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
         selectionCoordinator?.selectAllDocument()
     }
 
-    @objc func copy(_ sender: Any?) {
-        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
-            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
-        }
-    }
-
-    @objc func cut(_ sender: Any?) {
-        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
-            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
-            selectionCoordinator?.deleteCrossBlockSelection()
-        }
-    }
-
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.isCommandReturn, window?.firstResponder === self {
             onExitBelow?(blockID)
@@ -396,20 +394,42 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func copy(_ sender: Any?) {
-        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
-            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+        if let coordinator = selectionCoordinator {
+            _ = coordinator.copySelectionToClipboard()
             return
         }
         super.copy(sender)
     }
 
     override func cut(_ sender: Any?) {
-        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
-            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
-            selectionCoordinator?.deleteCrossBlockSelection()
+        if let coordinator = selectionCoordinator {
+            _ = coordinator.cutSelectionToClipboard()
             return
         }
         super.cut(sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        if let coordinator = selectionCoordinator {
+            _ = coordinator.pasteFromClipboard(asPlainText: false)
+            return
+        }
+        super.paste(sender)
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        if let coordinator = selectionCoordinator {
+            _ = coordinator.pasteFromClipboard(asPlainText: true)
+            return
+        }
+        super.pasteAsPlainText(sender)
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if let result = selectionCoordinator?.validateClipboardMenuAction(item.action) {
+            return result
+        }
+        return super.validateUserInterfaceItem(item)
     }
 
     override func mouseDown(with event: NSEvent) {

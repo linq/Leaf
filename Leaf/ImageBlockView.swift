@@ -586,19 +586,6 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         selectionCoordinator?.selectAllDocument()
     }
 
-    @objc func copy(_ sender: Any?) {
-        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
-            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
-        }
-    }
-
-    @objc func cut(_ sender: Any?) {
-        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
-            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
-            selectionCoordinator?.deleteCrossBlockSelection()
-        }
-    }
-
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.isCommandReturn, window?.firstResponder === self {
             onExitBelow?(blockID)

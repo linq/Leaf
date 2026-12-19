@@ -53,6 +53,10 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
         canvasHost.selectAllDocument()
     }
 
+    @objc func pasteAsPlainText(_ sender: Any?) {
+        canvasHost.pasteAsPlainText(sender)
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         canvasHost.validateMenuItem(menuItem)
     }

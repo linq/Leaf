@@ -448,6 +448,21 @@ final class TableCellTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
+        if let coordinator = selectionCoordinator {
+            _ = coordinator.pasteFromClipboard(asPlainText: false)
+            return
+        }
+        guard let plain = NSPasteboard.general.string(forType: .string), !plain.isEmpty else {
+            return
+        }
+        insertText(plain, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        if let coordinator = selectionCoordinator {
+            _ = coordinator.pasteFromClipboard(asPlainText: true)
+            return
+        }
         guard let plain = NSPasteboard.general.string(forType: .string), !plain.isEmpty else {
             return
         }
@@ -463,23 +478,29 @@ final class TableCellTextView: NSTextView {
     }
 
     override func copy(_ sender: Any?) {
-        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
-            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+        if let coordinator = selectionCoordinator {
+            _ = coordinator.copySelectionToClipboard()
             return
         }
         super.copy(sender)
     }
 
     override func cut(_ sender: Any?) {
-        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
-            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
-            selectionCoordinator?.deleteCrossBlockSelection()
+        if let coordinator = selectionCoordinator {
+            _ = coordinator.cutSelectionToClipboard()
             return
         }
         let range = selectedRange()
         guard range.length > 0 else { return }
         copy(sender)
         _ = deleteSelectedRangeIfNonEmpty()
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if let result = selectionCoordinator?.validateClipboardMenuAction(item.action) {
+            return result
+        }
+        return super.validateUserInterfaceItem(item)
     }
 
     override func deleteBackward(_ sender: Any?) {

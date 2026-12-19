@@ -47,6 +47,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     var reduceMotionOverride: Bool?
     /// Test hook to fix the display backing scale factor for deterministic ImageIO downsampling tests.
     var imageBackingScaleOverride: CGFloat?
+    /// Pasteboard used by Cmd+C/X/V/Cmd+Shift+V; defaults to `.general` and can be swapped in tests.
+    var clipboardPasteboard: NSPasteboard = .general
 
     private struct ActiveLinkPopover {
         let popover: NSPopover
@@ -198,6 +200,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 selectAllDocument()
                 return true
             }
+            if event.isCommandShiftV {
+                if isAnyTextViewComposing() || session.isComposing {
+                    return true
+                }
+                _ = pasteFromPasteboard(clipboardPasteboard, asPlainText: true)
+                return true
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -217,6 +226,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
         if menuItem.action == #selector(selectAll(_:)) {
             return !session.isComposing && !isAnyTextViewComposing()
+        }
+        if let clipboardValid = validateClipboardMenuAction(menuItem.action) {
+            return clipboardValid
         }
         if menuItem.action == #selector(toggleSourceMode(_:)) {
             menuItem.state = session.mode == .source ? .on : .off
@@ -1011,21 +1023,99 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
     }
 
-    // MARK: - Image Paste & Drag-and-Drop
+    // MARK: - Clipboard Copy/Cut/Paste & Image Drag-and-Drop
+
+    @objc func copy(_ sender: Any?) {
+        if session.mode == .source {
+            sourceEditorView.textView.copy(sender)
+            return
+        }
+        _ = copySelectionToPasteboard(clipboardPasteboard)
+    }
+
+    @objc func cut(_ sender: Any?) {
+        if session.mode == .source {
+            sourceEditorView.textView.cut(sender)
+            return
+        }
+        _ = cutSelectionToPasteboard(clipboardPasteboard)
+    }
 
     @objc func paste(_ sender: Any?) {
-        _ = handlePaste(from: .general)
+        if session.mode == .source {
+            sourceEditorView.textView.paste(sender)
+            return
+        }
+        _ = pasteFromPasteboard(clipboardPasteboard, asPlainText: false)
+    }
+
+    @objc func pasteAsPlainText(_ sender: Any?) {
+        if session.mode == .source {
+            sourceEditorView.textView.pasteAsPlainText(sender)
+            return
+        }
+        _ = pasteFromPasteboard(clipboardPasteboard, asPlainText: true)
     }
 
     @discardableResult
-    func handlePaste(from pasteboard: NSPasteboard, after blockID: BlockID? = nil) -> Bool {
-        guard session.mode == .rendered, !session.isComposing else { return false }
+    func handlePaste(
+        from pasteboard: NSPasteboard,
+        after blockID: BlockID? = nil,
+        asPlainText: Bool = false
+    ) -> Bool {
+        guard session.mode == .rendered, !session.isComposing && !isAnyTextViewComposing() else {
+            return false
+        }
+
+        if !asPlainText && (blockID != nil || !isSelectionInsideCodeOrTableCell()) {
+            // 1. Finder-copied image file URLs always take priority.
+            let imageURLs = ImagePasteboard.extractImageFileURLs(from: pasteboard)
+            if !imageURLs.isEmpty {
+                return !handleDroppedImageURLs(imageURLs, after: blockID).isEmpty
+            }
+
+            // 2. Raw screenshot/image data (`.png`/`.tiff`) is used when no HTML/text representation is present
+            //    so apps that attach a `.tiff` preview alongside rich HTML tables/text (e.g. Numbers/Excel)
+            //    paste sanitized HTML instead of a flattened image.
+            let hasHTML = readHTMLString(from: pasteboard) != nil
+            let hasPlainText = pasteboard.string(forType: .string)?.isEmpty == false
+            if !hasHTML && !hasPlainText,
+               handleImageDataPaste(from: pasteboard, after: blockID) {
+                return true
+            }
+        }
+
+        return pasteTextOrHTML(from: pasteboard, asPlainText: asPlainText)
+    }
+
+    private func isSelectionInsideCodeOrTableCell() -> Bool {
+        if session.activeTableCellSelection != nil {
+            return true
+        }
+        if let sel = session.selection,
+           sel.anchor.blockID == sel.focus.blockID,
+           let block = session.blocks.first(where: { $0.id == sel.focus.blockID }),
+           case .codeBlock = block.kind {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    internal func handleImagePaste(from pasteboard: NSPasteboard, after blockID: BlockID? = nil) -> Bool {
+        guard session.mode == .rendered, !session.isComposing && !isAnyTextViewComposing() else {
+            return false
+        }
 
         let imageURLs = ImagePasteboard.extractImageFileURLs(from: pasteboard)
         if !imageURLs.isEmpty {
             return !handleDroppedImageURLs(imageURLs, after: blockID).isEmpty
         }
 
+        return handleImageDataPaste(from: pasteboard, after: blockID)
+    }
+
+    private func handleImageDataPaste(from pasteboard: NSPasteboard, after blockID: BlockID?) -> Bool {
         if let payload = ImagePasteboard.extractImageData(from: pasteboard) {
             do {
                 let insertedID = try session.insertPastedImage(
@@ -1094,7 +1184,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
     @discardableResult
     func handleImageDrop(from draggingInfo: any NSDraggingInfo) -> Bool {
-        handlePaste(from: draggingInfo.draggingPasteboard)
+        handleImagePaste(from: draggingInfo.draggingPasteboard)
     }
 
     private func tableData(for blockID: BlockID) -> TableData? {
