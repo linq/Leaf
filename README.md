@@ -1,6 +1,10 @@
 # Leaf
 
+[![CI](https://github.com/linq/Leaf/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/linq/Leaf/actions/workflows/ci.yml)
+
 Leaf 是一款原生 macOS Markdown 编辑器，直接打开和保存本地 `.md` 文件。默认在排版后的文档里写作，即使把光标移回标题或粗体文字，Markdown 标记也会保持隐藏。按 `⌘/` 可随时切换到源码模式。
+
+可在 [GitHub Releases](https://github.com/linq/Leaf/releases) 下载适用于 Apple Silicon 和 Intel 的通用版，要求 macOS 26 或更高版本。当前构建仅使用临时签名，未经 Apple 公证，首次打开时 macOS 可能会阻止启动。
 
 ![Leaf 深邃暗色主题下的文档大纲、表格和 Swift 代码块](docs/images/leaf-midnight.png)
 
@@ -54,3 +58,18 @@ swift test --package-path LeafCore
 xcodebuild -project Leaf.xcodeproj -scheme Leaf \
   -destination 'platform=macOS' -derivedDataPath DerivedData test
 ```
+
+## 持续集成与发布
+
+提交到 `main`、打开或更新拉取请求时，[GitHub Actions](.github/workflows/ci.yml) 会在 macOS 26 上运行两套测试，构建通用版应用并校验签名。可从对应运行记录的 `Leaf-macOS` 构件下载测试包，保留 7 天。
+
+在本地运行 `scripts/package-release.sh` 可生成相同格式的 ZIP 和 SHA-256 校验文件，输出到 `DerivedData/dist/`。
+
+要发布正式版，在目标提交上创建并推送 `v主版本.次版本.修订号` 格式的标签。以下以 `v0.1.0` 为例。
+
+```sh
+git tag -a v0.1.0 -m "Leaf 0.1.0"
+git push origin v0.1.0
+```
+
+标签会触发完整测试和打包。应用版本号取自标签，构建号取自工作流运行编号。全部通过后，CI 会创建 [GitHub Release](https://github.com/linq/Leaf/releases)，自动生成发布说明，并附上 ZIP 和对应的 `.sha256` 文件。普通提交和手动运行工作流都不会发布版本。
