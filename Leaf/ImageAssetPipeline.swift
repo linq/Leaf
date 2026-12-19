@@ -139,10 +139,14 @@ enum ImageIODownsampler {
         // without ever upscaling beyond intrinsic pixels (scale <= 1.0).
         let widthRatio = Double(targetPixelWidth) / intrinsicSize.width
         let heightRatio = Double(maxPixelHeight) / intrinsicSize.height
-        let fitScale = min(1.0, min(widthRatio, heightRatio))
-
-        let targetLongestEdge = max(intrinsicSize.width, intrinsicSize.height) * fitScale
-        return max(1, Int(ceil(targetLongestEdge)))
+        // ImageIO and Core Animation can each hold a copy of a preview.
+        // Budget ~3 MiB of RGBA pixels per copy, independent of Retina scale.
+        let pixelBudget = 3 * 1024 * 1024 / 4
+        let longest = max(intrinsicSize.width, intrinsicSize.height)
+        let shortest = min(intrinsicSize.width, intrinsicSize.height)
+        let displayEdge = ceil(longest * min(1.0, widthRatio, heightRatio))
+        let budgetEdge = floor(sqrt(CGFloat(pixelBudget) * longest / shortest))
+        return max(1, Int(min(displayEdge, budgetEdge)))
     }
 }
 
@@ -151,7 +155,7 @@ final class DownsampledImageLRUCache: @unchecked Sendable {
     private final class Node {
         let key: ImageCacheKey
         var value: DecodedImage
-        var prev: Node?
+        weak var prev: Node?
         var next: Node?
 
         init(key: ImageCacheKey, value: DecodedImage) {
@@ -169,7 +173,7 @@ final class DownsampledImageLRUCache: @unchecked Sendable {
     private var _currentMemoryBytes: Int = 0
     private var _evictionCount: Int = 0
 
-    init(maxMemoryBytes: Int = 32 * 1024 * 1024) {
+    init(maxMemoryBytes: Int) {
         self.maxMemoryBytes = max(0, maxMemoryBytes)
     }
 
@@ -350,7 +354,7 @@ final class ImageAssetPipeline: @unchecked Sendable {
     private let decodeGate = ImageDecodeGate()
 
     init(
-        maxMemoryBytes: Int = 32 * 1024 * 1024,
+        maxMemoryBytes: Int = 8 * 1024 * 1024,
         remoteFetcher: RemoteImageFetcher? = nil
     ) {
         self.cache = DownsampledImageLRUCache(maxMemoryBytes: maxMemoryBytes)

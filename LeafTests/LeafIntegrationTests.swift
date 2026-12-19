@@ -24,6 +24,80 @@ final class LeafIntegrationTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    func testOpeningDocumentReplacesCleanUntitledWindow() async throws {
+        let manager = NSDocumentController.shared
+        let blank = try XCTUnwrap(try manager.openUntitledDocumentAndDisplay(true) as? LeafDocument)
+        defer { if manager.documents.contains(blank) { blank.close() } }
+        XCTAssertTrue(blank.isCleanUntitledPlaceholder)
+        blank.session.setComposing(true)
+        XCTAssertFalse(blank.isCleanUntitledPlaceholder)
+        blank.session.setComposing(false)
+
+        let url = tempDirectory.appendingPathComponent("opened.md")
+        try "# Document".write(to: url, atomically: true, encoding: .utf8)
+        let (opened, _) = try await manager.openDocument(withContentsOf: url, display: true)
+        defer { opened.close() }
+        XCTAssertFalse(manager.documents.contains(blank))
+        XCTAssertTrue(manager.documents.contains(opened))
+    }
+
+    func testDroppedDocumentSupportsReopeningTypingSavingAndClosing() async throws {
+        let manager = NSDocumentController.shared
+        XCTAssertTrue(manager is LeafDocumentController)
+        let blank = try XCTUnwrap(try manager.openUntitledDocumentAndDisplay(true) as? LeafDocument)
+        defer { if manager.documents.contains(blank) { blank.close() } }
+        let controller = try XCTUnwrap(blank.windowControllers.first as? LeafWindowController)
+        let url = tempDirectory.appendingPathComponent("dropped.md")
+        try "Body".write(to: url, atomically: true, encoding: .utf8)
+        controller.openDroppedMarkdownFiles([url])
+        let loaded = await waitForCondition {
+            manager.document(for: url) != nil && !manager.documents.contains(blank)
+        }
+        XCTAssertTrue(loaded)
+        let document = try XCTUnwrap(manager.document(for: url) as? LeafDocument)
+        defer { if manager.documents.contains(document) { document.close() } }
+        XCTAssertTrue(NSFileCoordinator.filePresenters.contains { $0 === document })
+        let (same, alreadyOpen) = try await manager.openDocument(withContentsOf: url, display: true)
+        XCTAssertTrue(alreadyOpen)
+        XCTAssertTrue(same === document)
+        let window = try XCTUnwrap(document.windowControllers.first?.window)
+        XCTAssertTrue(manager.document(for: window) === document)
+        let flow = try XCTUnwrap(window.firstResponder as? FlowTextView)
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "a",
+            charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0
+        ))
+        window.sendEvent(event)
+        XCTAssertNotNil(flow.inputContext)
+        XCTAssertEqual(flow.string, "aBody")
+        XCTAssertTrue(document.isDocumentEdited)
+        XCTAssertTrue(manager.hasEditedDocuments)
+        XCTAssertEqual(manager.documents.filter { $0 === document }.count, 1)
+        XCTAssertTrue(manager.document(for: url) === document)
+        try await document.save(to: url, ofType: "net.daringfireball.markdown", for: .saveOperation)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "aBody")
+        document.close()
+        XCTAssertNil(manager.document(for: url))
+    }
+
+    func testCleanDocumentsRemainDiscoverableWhenOneBecomesEdited() async throws {
+        let manager = NSDocumentController.shared
+        let firstURL = tempDirectory.appendingPathComponent("first.md")
+        let secondURL = tempDirectory.appendingPathComponent("second.md")
+        try "First".write(to: firstURL, atomically: true, encoding: .utf8)
+        try "Second".write(to: secondURL, atomically: true, encoding: .utf8)
+        let (first, _) = try await manager.openDocument(withContentsOf: firstURL, display: false)
+        defer { first.close() }
+        let (second, _) = try await manager.openDocument(withContentsOf: secondURL, display: false)
+        defer { second.close() }
+        first.updateChangeCount(.changeDone)
+        XCTAssertTrue(manager.document(for: firstURL) === first)
+        XCTAssertTrue(manager.document(for: secondURL) === second)
+        XCTAssertFalse(second.isDocumentEdited)
+        first.updateChangeCount(.changeCleared)
+    }
+
     func testOpeningLocalDocumentRendersHeadingsAndParagraphsInTextKit2WithoutToolbar() throws {
         let original = "#   Welcome to Leaf  ###\n\nPlain body paragraph.\n\n## Subheading\n"
         let fileURL = tempDirectory.appendingPathComponent("sample.md")
@@ -1457,6 +1531,30 @@ final class LeafIntegrationTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
         return condition()
+    }
+
+    func testLargeThumbnailHasBoundedPixelCountAndPreservesAspectRatio() throws {
+        let png = try makeTestPNGData(width: 2400, height: 1600, color: (1, 0, 0))
+        let image = try ImageIODownsampler.downsample(data: png, targetPixelWidth: 1600, maxPixelHeight: 1120)
+        XCTAssertLessThanOrEqual(image.cgImage.width * image.cgImage.height, 3 * 1024 * 1024 / 4)
+        XCTAssertEqual(Double(image.cgImage.width) / Double(image.cgImage.height), 1.5, accuracy: 0.01)
+        XCTAssertEqual(image.intrinsicPixelSize, CGSize(width: 2400, height: 1600))
+    }
+
+    func testClearingImageCacheReleasesBitmapsWithMultipleEntries() throws {
+        let cache = DownsampledImageLRUCache(maxMemoryBytes: 1024 * 1024)
+        let png = try makeTestPNGData(width: 16, height: 16, color: (1, 0, 0))
+        weak var retainedImage: DecodedImage?
+        for source in ["first.png", "second.png"] {
+            let image = try ImageIODownsampler.downsample(data: png, targetPixelWidth: 16, maxPixelHeight: 16)
+            retainedImage = image
+            cache.insert(image, for: ImageCacheKey(
+                source: source, documentDirectoryPath: nil, maxPixelWidth: 16, maxPixelHeight: 16
+            ))
+        }
+        XCTAssertNotNil(retainedImage)
+        cache.removeAll()
+        XCTAssertNil(retainedImage)
     }
 
     func testImageIODownsamplingRespectsDisplayPixelSizeScaleFactorAndStrictLRUCacheEviction() async throws {
@@ -3850,21 +3948,26 @@ final class LeafIntegrationTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         let afterMountBytes = currentPhysicalMemoryFootprintBytes()
 
-        // Wait for all 4 high-resolution 4K images to downsample asynchronously via ImageIO.
-        let imagesLoaded = await waitUntil(timeoutSeconds: 8.0) {
-            host.imageBlockViews.count == 4 && host.imageBlockViews.allSatisfy {
-                if case .loaded = $0.loadState { return true }
-                return false
+        // Distant images stay unmounted. Visit each image to exercise real on-demand decoding.
+        let imageIDs = session.blocks.compactMap { block -> BlockID? in
+            if case .image = block.kind { return block.id }
+            return nil
+        }
+        XCTAssertEqual(imageIDs.count, 4)
+        XCTAssertTrue(host.imageBlockViews.isEmpty)
+        for id in imageIDs {
+            let frame = try XCTUnwrap(host.itemFrames[id.rawValue])
+            host.scrollView.contentView.scroll(to: NSPoint(x: 0, y: frame.minY))
+            host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+            let loaded = await waitUntil(timeoutSeconds: 5) {
+                host.imageBlockViews.contains { $0.blockID == id && $0.renderedCGImage != nil }
             }
+            XCTAssertTrue(loaded)
+            let view = try XCTUnwrap(host.imageBlockViews.first { $0.blockID == id })
+            XCTAssertEqual(view.intrinsicPixelSize?.width, 3840)
+            XCTAssertLessThan(try XCTUnwrap(view.renderedCGImage).width, 3840)
         }
         let afterImagesBytes = currentPhysicalMemoryFootprintBytes()
-        XCTAssertTrue(imagesLoaded, "All 4 high-res 4K images should decode via ImageIO")
-        for imageView in host.imageBlockViews {
-            if case .loaded(let decodedSize, let intrinsicSize) = imageView.loadState {
-                XCTAssertEqual(intrinsicSize.width, 3840)
-                XCTAssertLessThan(decodedSize.width, 3840, "4K image must be downsampled to display pixel bounds")
-            }
-        }
 
         // Sweep full scroll range in 120 discrete steps and measure per-step scroll dispatch time.
         let maxY = max(1, host.documentContainer.frame.height - host.scrollView.contentSize.height)
@@ -3909,9 +4012,9 @@ final class LeafIntegrationTests: XCTestCase {
         )
 
         // Incremental memory delta for a 10,000-word doc + 4x 4K images should stay in tens of MB,
-        // LRU cache strictly under 32 MB, and P95 scroll step well under the 8.33 ms 120Hz frame budget.
+        // LRU cache strictly under 8 MB, and P95 scroll step well under the 8.33 ms 120Hz frame budget.
         XCTAssertLessThan(deltaMB, 85.0, "Steady-state memory delta for 10k-word + 4x4K document should remain in tens of MB")
-        XCTAssertLessThanOrEqual(host.imagePipeline.cache.currentMemoryBytes, 32 * 1024 * 1024)
+        XCTAssertLessThanOrEqual(host.imagePipeline.cache.currentMemoryBytes, 8 * 1024 * 1024)
         XCTAssertLessThan(p95Ms, 8.33, "Scroll P95 step duration must stay within the 8.33 ms 120Hz frame budget")
 
         controller.close()

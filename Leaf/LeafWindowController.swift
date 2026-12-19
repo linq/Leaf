@@ -113,13 +113,17 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             backing: .buffered,
             defer: false
         )
+        // Restore the document and window state without a full-resolution bitmap snapshot.
+        window.disableSnapshotRestoration()
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .visible
         window.toolbar = nil
         window.tabbingMode = .preferred
         window.minSize = NSSize(width: 480, height: 360)
         window.contentView = rootView
-        window.initialFirstResponder = canvasHost.initialFocusView
+        let initialFocus = canvasHost.initialFocusView
+        (initialFocus as? FlowTextView)?.defersInputContext = true
+        window.initialFirstResponder = initialFocus
         window.center()
 
         super.init(window: window)
@@ -656,7 +660,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             if openedAny,
                shouldCloseCleanUntitledPlaceholder,
                let currentDocument {
-                currentDocument.close()
+                currentDocument.closeIfStillPlaceholder()
             }
         }
     }
@@ -701,7 +705,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 }
                 // Tab newly opened documents into the current window, while preserving existing
                 // side-by-side multi-window layouts for already-open documents.
-                if !alreadyOpen,
+                if !alreadyOpen, !shouldCloseCleanUntitledPlaceholder,
                    let openedWindow = openedController.window,
                    let currentWindow,
                    openedWindow !== currentWindow,
@@ -712,7 +716,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 if shouldCloseCleanUntitledPlaceholder,
                    let currentDocument,
                    currentDocument !== leafDoc {
-                    currentDocument.close()
+                    currentDocument.closeIfStillPlaceholder()
                 }
             }
         }

@@ -16,6 +16,8 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // AppKit uses the first controller created during launch as the shared instance.
+        _ = LeafDocumentController()
         NSWindow.allowsAutomaticWindowTabbing = true
         installMainMenu()
     }
@@ -79,8 +81,8 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             if openedAny {
-                for placeholder in cleanPlaceholders {
-                    placeholder.close()
+                for placeholder in cleanPlaceholders where placeholder.session.workspaceURL == nil {
+                    placeholder.closeIfStillPlaceholder()
                 }
             }
         }

@@ -1516,6 +1516,27 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         needsDisplay = true
     }
 
+    // A window can display the caret before it needs a text input session.
+    // Activate the native context before AppKit interprets the first keystroke.
+    var defersInputContext = false
+
+    override var inputContext: NSTextInputContext? {
+        defersInputContext ? nil : super.inputContext
+    }
+
+    private func prepareForInput() {
+        guard defersInputContext else { return }
+        defersInputContext = false
+        if window?.firstResponder === self, window?.isKeyWindow == true {
+            inputContext?.activate()
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        prepareForInput()
+        super.keyDown(with: event)
+    }
+
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok {
@@ -1528,6 +1549,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     override func resignFirstResponder() -> Bool {
         let ok = super.resignFirstResponder()
         if ok {
+            defersInputContext = false
             smoothCaret.deactivate()
             insertionPointColor = themePalette.caretColor
             setNativeInsertionIndicatorHidden(false)
@@ -1785,6 +1807,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     // MARK: - Task Checkbox & Link Click Handling
 
     override func mouseDown(with event: NSEvent) {
+        prepareForInput()
         verticalSelectionAnchorOffset = nil
         let viewPoint = convert(event.locationInWindow, from: nil)
         if handleTaskCheckboxClick(atViewPoint: viewPoint) {
@@ -1849,6 +1872,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     // MARK: - Editing Routing (TextKit 2 -> EditorSession)
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        prepareForInput()
         guard !isSyncingModel else {
             super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
             return

@@ -94,7 +94,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     internal var itemFrames: [UUID: NSRect] = [:]
     private var cachedMeasuredHeights: [UUID: (width: CGFloat, height: CGFloat)] = [:]
     private var isUpdatingVirtualization: Bool = false
-    private static let virtualizationItemThreshold: Int = 12
+    private static let virtualizationItemThreshold: Int = 6
     internal var activeDragSelection: DragSelectionSession?
     internal var isRestoringResponder: Bool = false
     internal weak var preFindResponder: NSResponder?
@@ -800,10 +800,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     pinned.insert(segment.id)
                 }
             case .heavyBlock(let block):
-                if case .image = block.kind {
-                    // ImageBlockView already unloads off-screen bitmaps via setNearViewport(false).
-                    pinned.insert(item.id)
-                } else if targetBlocks.contains(block.id) {
+                if targetBlocks.contains(block.id) {
                     pinned.insert(item.id)
                 }
             }
@@ -1888,16 +1885,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     private func updateImageViewportVisibility() {
         let visibleRect = scrollView.contentView.bounds
         guard visibleRect.height > 1 else {
-            cachedMeasuredHeights.removeAll()
-
-        for view in mountedViews.values {
+            for view in mountedViews.values {
                 (view as? ImageBlockView)?.setNearViewport(true)
             }
             return
         }
         let preloadMargin = min(600, max(320, visibleRect.height))
         let activeRect = visibleRect.insetBy(dx: 0, dy: -preloadMargin)
-        cachedMeasuredHeights.removeAll()
 
         for view in mountedViews.values {
             guard let imageView = view as? ImageBlockView else { continue }

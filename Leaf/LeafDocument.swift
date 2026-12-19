@@ -39,12 +39,16 @@ final class LeafDocument: NSDocument {
     }
 
     var isCleanUntitledPlaceholder: Bool {
-        guard fileURL == nil, !isDocumentEdited, !session.hasDirtyBlocks else {
+        guard fileURL == nil, !isDocumentEdited, !session.hasDirtyBlocks, !session.isComposing else {
             return false
         }
-        return session.blocks.count == 1
-            && session.blocks[0].kind == .paragraph
-            && session.blocks[0].plainText.isEmpty
+        let blocks = session.blocks
+        return blocks.count == 1 && blocks[0].kind == .paragraph && blocks[0].plainText.isEmpty
+    }
+
+    func closeIfStillPlaceholder() {
+        guard isCleanUntitledPlaceholder, NSDocumentController.shared.documents.contains(self) else { return }
+        close()
     }
 
     private var lastKnownDiskData: Data?
@@ -74,6 +78,27 @@ final class LeafDocument: NSDocument {
         self.session = EditorSession(assetStore: FileSystemAssetStore())
         super.init()
         self.hasUndoManager = false
+    }
+
+    override func updateChangeCount(_ change: NSDocument.ChangeType) {
+        if change != .changeCleared {
+            (NSDocumentController.shared as? LeafDocumentController)?.registerForEditing(self)
+        }
+        super.updateChangeCount(change)
+    }
+
+    override func showWindows() {
+        // Finder and File > Open can bypass Leaf's drop handler. Avoid tabbing the
+        // first file into an otherwise empty editor and keeping both canvases alive.
+        let others = NSDocumentController.shared.documents.filter { $0 !== self }
+        if fileURL != nil, windowControllers.count == 1,
+           windowControllers.first?.window?.isVisible == false,
+           others.count == 1, let blank = others.first as? LeafDocument,
+           blank.windowControllers.count == 1, blank.session.workspaceURL == nil,
+           blank.isCleanUntitledPlaceholder {
+            blank.close()
+        }
+        super.showWindows()
     }
 
     override func makeWindowControllers() {
@@ -444,5 +469,46 @@ final class LeafDocument: NSDocument {
     private func currentDiskModificationDate(for url: URL?) -> Date? {
         guard let url else { return nil }
         return (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+}
+
+/// AppKit prewarms the save panel and its XPC services in addDocument, even
+/// for a blank window. Keep clean documents discoverable via the public list
+/// while leaving opening, file coordination and window creation to AppKit.
+/// Once editing begins the panel cost is shared, so use normal registration
+/// for the remainder of this process, including subsequent documents.
+final class LeafDocumentController: NSDocumentController {
+    private var pending: [LeafDocument] = []
+    private var defersRegistration = true
+
+    override var documents: [NSDocument] {
+        pending.isEmpty ? super.documents : super.documents + pending
+    }
+
+    override func addDocument(_ document: NSDocument) {
+        if defersRegistration, let leaf = document as? LeafDocument, !leaf.isDocumentEdited {
+            guard !pending.contains(leaf) else { return }
+            pending.append(leaf)
+        } else {
+            super.addDocument(document)
+        }
+    }
+
+    override func removeDocument(_ document: NSDocument) {
+        if let index = pending.firstIndex(where: { $0 === document }) {
+            pending.remove(at: index)
+        } else {
+            super.removeDocument(document)
+        }
+    }
+
+    func registerForEditing(_ document: LeafDocument) {
+        guard pending.contains(document) else { return }
+        defersRegistration = false
+        let toRegister = pending
+        pending.removeAll()
+        for leaf in toRegister {
+            super.addDocument(leaf)
+        }
     }
 }
