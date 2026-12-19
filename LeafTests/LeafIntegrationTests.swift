@@ -451,17 +451,16 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(codePills[0].height, 12)
 
         // Link renders in theme link color with underline
-        let systemPalette = LeafTheme.palette(for: .system)
         let linkOffset = ("粗体 斜体 删除 code " as NSString).length
         let linkColor = attributed.attribute(.foregroundColor, at: linkOffset, effectiveRange: nil) as? NSColor
         let linkUnderline = attributed.attribute(.underlineStyle, at: linkOffset, effectiveRange: nil) as? Int
-        XCTAssertEqual(linkColor, systemPalette.link)
+        XCTAssertEqual(linkColor, host.themePalette.link)
         XCTAssertEqual(linkUnderline, NSUnderlineStyle.single.rawValue)
 
         // Subsequent text after link resets to plain styling
         let plainOffset = ("粗体 斜体 删除 code Leaf " as NSString).length
         let plainColor = attributed.attribute(.foregroundColor, at: plainOffset, effectiveRange: nil) as? NSColor
-        XCTAssertEqual(plainColor, systemPalette.primaryText)
+        XCTAssertEqual(plainColor, host.themePalette.primaryText)
         XCTAssertNil(attributed.attribute(.underlineStyle, at: plainOffset, effectiveRange: nil))
 
         // Moving caret back inside rendered bold and link edits in place without revealing markers
@@ -876,8 +875,8 @@ final class LeafIntegrationTests: XCTestCase {
         let attributed = codeView.codeTextView.attributedString()
         let keywordColor = attributed.attribute(.foregroundColor, at: 4, effectiveRange: nil) as? NSColor
         let numberColor = attributed.attribute(.foregroundColor, at: 16, effectiveRange: nil) as? NSColor
-        XCTAssertEqual(keywordColor, CodeBlockView.color(for: .keyword))
-        XCTAssertEqual(numberColor, CodeBlockView.color(for: .number))
+        XCTAssertEqual(keywordColor, host.themePalette.syntaxColor(for: .keyword))
+        XCTAssertEqual(numberColor, host.themePalette.syntaxColor(for: .number))
 
         // Single-keypress navigation: single-line code block -> Up exits to topFlow on FIRST keypress (even from mid-line!)
         codeView.codeTextView.setSelectedRange(NSRange(location: 8, length: 0))
@@ -1155,7 +1154,7 @@ final class LeafIntegrationTests: XCTestCase {
         let codeFont = attrA.attribute(.font, at: codeOffset, effectiveRange: nil) as? NSFont
         XCTAssertTrue(codeFont?.isFixedPitch == true)
         let linkOffset = ("粗体 斜体 code " as NSString).length
-        XCTAssertEqual(attrA.attribute(.foregroundColor, at: linkOffset, effectiveRange: nil) as? NSColor, LeafTheme.palette(for: .system).link)
+        XCTAssertEqual(attrA.attribute(.foregroundColor, at: linkOffset, effectiveRange: nil) as? NSColor, host.themePalette.link)
 
         // Exercise offscreen drawing of TableBlockView including TableCellLayoutManager inline code pills
         if let rep = tableView.bitmapImageRepForCachingDisplay(in: tableView.bounds) {
@@ -1778,7 +1777,7 @@ final class LeafIntegrationTests: XCTestCase {
         // Verify lightweight pure-Swift Markdown lexical coloring on Source Mode textStorage
         let sourceAttr = host.sourceEditorView.textView.attributedString()
         let headingColor = sourceAttr.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
-        XCTAssertEqual(headingColor, SyntaxTokenColors.color(for: .keyword))
+        XCTAssertEqual(headingColor, host.themePalette.syntaxColor(for: .keyword))
 
         // Menu validation reflects active Source Mode
         let toggleMenuItem = NSMenuItem(
@@ -3200,6 +3199,20 @@ final class LeafIntegrationTests: XCTestCase {
 
     // MARK: - Issue #12: macOS 26 Adaptive Themes, Typography Preferences, Smooth Caret & Motion Audit
 
+    func testMidnightSyntaxColorsRemainReadableOnCodeBlocks() throws {
+        let palette = LeafTheme.palette(for: .midnight)
+        let appearance = try XCTUnwrap(palette.forcedAppearance)
+        let kinds: [SyntaxTokenKind] = [.keyword, .type, .string, .number, .comment, .attribute, .property]
+        for kind in kinds {
+            let ratio = LeafTheme.contrastRatio(
+                foreground: palette.syntaxColor(for: kind),
+                background: palette.codeBlockBackground,
+                appearance: appearance
+            )
+            XCTAssertGreaterThanOrEqual(ratio, 4.5, "Low contrast for Midnight \(kind)")
+        }
+    }
+
     func testAdaptiveThemesMaintainAccessibleContrastAndPropagateAcrossAllSurfaces() throws {
         let lightAppearance = try XCTUnwrap(NSAppearance(named: .aqua))
         let darkAppearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
@@ -3309,7 +3322,7 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertEqual(host.flowTextViews[0].themePalette.preset, .warmPaper)
         XCTAssertEqual(host.tableBlockViews[0].rowViews[0].themePalette.preset, .warmPaper)
 
-        // Switch to Midnight: locks window to `.darkAqua` and propagates deep slate-obsidian palette everywhere.
+        // Switch to Midnight: locks window to `.darkAqua` and propagates the preset to the editor.
         store.themePreset = .midnight
         XCTAssertEqual(window.appearance?.name, .darkAqua)
         XCTAssertEqual(host.themePalette.preset, .midnight)

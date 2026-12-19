@@ -1306,10 +1306,6 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         gutterField.isHidden = !showLineNumbers
     }
 
-    static func color(for kind: SyntaxTokenKind) -> NSColor {
-        SyntaxTokenColors.color(for: kind)
-    }
-
     @objc private func languagePopupChanged() {
         let identifier = (languagePopup.selectedItem?.representedObject as? String) ?? ""
         selectLanguage(identifier)
@@ -1317,11 +1313,5 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
 
     @objc private func lineNumbersToggled() {
         setShowLineNumbers(lineNumbersButton.state == .on)
-    }
-}
-
-enum SyntaxTokenColors {
-    static func color(for kind: SyntaxTokenKind) -> NSColor {
-        LeafTheme.palette(for: .system).syntaxColor(for: kind)
     }
 }

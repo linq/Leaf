@@ -6,7 +6,7 @@ public enum ThemePreset: String, CaseIterable, Codable, Hashable, Sendable, Iden
     case system
     /// Warm paper light / warm sepia dark palette that automatically follows macOS Light/Dark appearance.
     case warmPaper
-    /// Deep slate-obsidian dark theme with high-contrast ink and cool accent.
+    /// Dark theme inspired by Catppuccin Macchiato with a lavender accent.
     case midnight
 
     public var id: String { rawValue }

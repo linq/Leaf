@@ -478,51 +478,80 @@ enum LeafTheme {
         )
     )
 
+    // Catppuccin Macchiato — https://catppuccin.com/palette/
+    private enum Macchiato {
+        static let base = srgb(0x24273A)
+        static let mantle = srgb(0x1E2030)
+        static let crust = srgb(0x181926)
+        static let surface0 = srgb(0x363A4F)
+        static let surface1 = srgb(0x494D64)
+        static let overlay2 = srgb(0x939AB7)
+        static let subtext0 = srgb(0xA5ADCB)
+        static let text = srgb(0xCAD3F5)
+        static let rosewater = srgb(0xF4DBD6)
+        static let mauve = srgb(0xC6A0F6)
+        static let peach = srgb(0xF5A97F)
+        static let yellow = srgb(0xEED49F)
+        static let green = srgb(0xA6DA95)
+        static let teal = srgb(0x8BD5CA)
+        static let blue = srgb(0x8AADF4)
+        static let lavender = srgb(0xB7BDF8)
+    }
+
     private static let midnightPalette = LeafThemePalette(
         preset: .midnight,
         forcedAppearanceName: .darkAqua,
-        canvasBackground: srgb(0.075, 0.086, 0.110),
-        surfaceBackground: srgb(0.106, 0.122, 0.157),
-        elevatedSurfaceBackground: srgb(0.125, 0.145, 0.188, 0.96),
-        headerTintBackground: srgb(0.133, 0.153, 0.196),
-        primaryText: srgb(0.902, 0.918, 0.945),
-        secondaryText: srgb(0.620, 0.663, 0.733),
-        tertiaryText: srgb(0.451, 0.498, 0.573),
-        caretColor: srgb(0.447, 0.667, 0.988),
-        accent: srgb(0.447, 0.667, 0.988),
-        link: srgb(0.510, 0.714, 0.996),
-        border: srgb(0.192, 0.224, 0.286),
-        subtleBorder: srgb(0.161, 0.188, 0.243),
-        headingRule: srgb(0.161, 0.188, 0.243),
-        thematicBreak: srgb(0.184, 0.216, 0.278),
-        codeBlockBackground: srgb(0.106, 0.122, 0.157),
-        codeBlockBorder: srgb(0.176, 0.204, 0.263),
-        tableBorder: srgb(0.192, 0.224, 0.286),
-        tableStripeBackground: srgb(0.106, 0.122, 0.157),
-        taskCheckboxCheckedFill: srgb(0.161, 0.188, 0.243),
-        htmlComment: srgb(0.839, 0.710, 0.300, 0.68),
-        htmlPanelBackground: srgb(0.098, 0.114, 0.145),
-        selectionFill: srgb(0.447, 0.667, 0.988, 0.28),
-        inlineCodeFill: srgb(0.902, 0.929, 0.976, 0.085),
-        inlineCodeBorder: srgb(0.569, 0.643, 0.769, 0.20),
-        blockquoteBarPrimary: srgb(0.447, 0.667, 0.988, 0.62),
-        blockquoteBarNested: srgb(0.447, 0.667, 0.988, 0.28),
-        sidebarTint: srgb(0.067, 0.078, 0.102, 0.56),
-        sidebarDivider: srgb(0.192, 0.224, 0.286, 0.80),
-        bannerBackground: srgb(0.447, 0.667, 0.988, 0.12),
-        findMatchFill: srgb(0.922, 0.776, 0.278, 0.28),
-        findActiveFill: srgb(0.945, 0.580, 0.224, 0.52),
-        findActiveStroke: srgb(0.976, 0.678, 0.345, 0.92),
-        syntaxKeyword: srgb(0.953, 0.522, 0.671),
-        syntaxType: srgb(0.459, 0.824, 0.816),
-        syntaxString: srgb(0.961, 0.592, 0.498),
-        syntaxNumber: srgb(0.494, 0.749, 0.996),
-        syntaxComment: srgb(0.467, 0.518, 0.600),
-        syntaxAttribute: srgb(0.957, 0.722, 0.427),
-        syntaxProperty: srgb(0.718, 0.647, 0.973)
+        canvasBackground: Macchiato.base,
+        surfaceBackground: Macchiato.mantle,
+        elevatedSurfaceBackground: Macchiato.surface0.withAlphaComponent(0.96),
+        headerTintBackground: Macchiato.surface0,
+        primaryText: Macchiato.text,
+        secondaryText: Macchiato.subtext0,
+        tertiaryText: Macchiato.overlay2,
+        caretColor: Macchiato.rosewater,
+        accent: Macchiato.lavender,
+        link: Macchiato.blue,
+        border: Macchiato.surface1,
+        subtleBorder: Macchiato.surface0,
+        headingRule: Macchiato.surface0,
+        thematicBreak: Macchiato.surface1,
+        codeBlockBackground: Macchiato.mantle,
+        codeBlockBorder: Macchiato.surface0,
+        tableBorder: Macchiato.surface1,
+        tableStripeBackground: Macchiato.mantle,
+        taskCheckboxCheckedFill: Macchiato.surface1,
+        htmlComment: Macchiato.overlay2,
+        htmlPanelBackground: Macchiato.mantle,
+        selectionFill: Macchiato.lavender.withAlphaComponent(0.22),
+        // Inline code is drawn over selection and find highlights.
+        inlineCodeFill: Macchiato.text.withAlphaComponent(0.11),
+        inlineCodeBorder: Macchiato.overlay2.withAlphaComponent(0.22),
+        blockquoteBarPrimary: Macchiato.lavender.withAlphaComponent(0.72),
+        blockquoteBarNested: Macchiato.lavender.withAlphaComponent(0.32),
+        sidebarTint: Macchiato.crust.withAlphaComponent(0.72),
+        sidebarDivider: Macchiato.surface0,
+        bannerBackground: Macchiato.lavender.withAlphaComponent(0.12),
+        findMatchFill: Macchiato.yellow.withAlphaComponent(0.18),
+        findActiveFill: Macchiato.peach.withAlphaComponent(0.30),
+        findActiveStroke: Macchiato.peach,
+        syntaxKeyword: Macchiato.mauve,
+        syntaxType: Macchiato.yellow,
+        syntaxString: Macchiato.green,
+        syntaxNumber: Macchiato.peach,
+        syntaxComment: Macchiato.overlay2,
+        syntaxAttribute: Macchiato.teal,
+        syntaxProperty: Macchiato.blue
     )
 
     // MARK: - Color Helpers
+
+    private static func srgb(_ hex: UInt32) -> NSColor {
+        srgb(
+            CGFloat((hex >> 16) & 0xFF) / 255,
+            CGFloat((hex >> 8) & 0xFF) / 255,
+            CGFloat(hex & 0xFF) / 255
+        )
+    }
 
     private static func srgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> NSColor {
         NSColor(srgbRed: r, green: g, blue: b, alpha: a)
