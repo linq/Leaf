@@ -1,0 +1,168 @@
+import Foundation
+
+/// Curated, restrained built-in theme presets tailored for macOS 26.
+public enum ThemePreset: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    /// Adapts automatically to macOS 26 Light and Dark system appearance using native semantic tokens.
+    case system
+    /// Warm paper light / warm sepia dark palette that automatically follows macOS Light/Dark appearance.
+    case warmPaper
+    /// Deep slate-obsidian dark theme with high-contrast ink and cool accent.
+    case midnight
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "原生默认"
+        case .warmPaper: return "暖纸"
+        case .midnight: return "深邃暗色"
+        }
+    }
+
+    /// Whether this preset locks the window appearance to Dark Aqua regardless of system mode.
+    public var forcesDarkAppearance: Bool {
+        self == .midnight
+    }
+}
+
+/// Body font family choices available in Leaf preferences.
+public enum BodyFontFamily: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case system
+    case serif
+    case rounded
+    case monospace
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "系统无衬线"
+        case .serif: return "衬线"
+        case .rounded: return "圆体"
+        case .monospace: return "等宽"
+        }
+    }
+}
+
+/// Pure, Codable, Sendable value model for Leaf's persisted theme, typography, and motion preferences.
+public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
+    public static let fontSizeRange: ClosedRange<Double> = 13.0...24.0
+    public static let lineHeightRange: ClosedRange<Double> = 1.20...2.00
+    public static let maxReadingWidthRange: ClosedRange<Double> = 560.0...1040.0
+
+    public static let `default` = EditorPreferences()
+
+    public var themePreset: ThemePreset
+    public var bodyFontFamily: BodyFontFamily
+    public var fontSize: Double {
+        didSet { fontSize = Self.clampFontSize(fontSize) }
+    }
+    public var lineHeightMultiple: Double {
+        didSet { lineHeightMultiple = Self.clampLineHeight(lineHeightMultiple) }
+    }
+    public var maxReadingWidth: Double {
+        didSet { maxReadingWidth = Self.clampMaxReadingWidth(maxReadingWidth) }
+    }
+    public var smoothCaretEnabled: Bool
+
+    public init(
+        themePreset: ThemePreset = .system,
+        bodyFontFamily: BodyFontFamily = .system,
+        fontSize: Double = 16.0,
+        lineHeightMultiple: Double = 1.45,
+        maxReadingWidth: Double = 720.0,
+        smoothCaretEnabled: Bool = true
+    ) {
+        self.themePreset = themePreset
+        self.bodyFontFamily = bodyFontFamily
+        self.fontSize = Self.clampFontSize(fontSize)
+        self.lineHeightMultiple = Self.clampLineHeight(lineHeightMultiple)
+        self.maxReadingWidth = Self.clampMaxReadingWidth(maxReadingWidth)
+        self.smoothCaretEnabled = smoothCaretEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let themePreset = try container.decodeIfPresent(ThemePreset.self, forKey: .themePreset) ?? .system
+        let bodyFontFamily = try container.decodeIfPresent(BodyFontFamily.self, forKey: .bodyFontFamily) ?? .system
+        let fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 16.0
+        let lineHeightMultiple = try container.decodeIfPresent(Double.self, forKey: .lineHeightMultiple) ?? 1.45
+        let maxReadingWidth = try container.decodeIfPresent(Double.self, forKey: .maxReadingWidth) ?? 720.0
+        let smoothCaretEnabled = try container.decodeIfPresent(Bool.self, forKey: .smoothCaretEnabled) ?? true
+
+        self.init(
+            themePreset: themePreset,
+            bodyFontFamily: bodyFontFamily,
+            fontSize: fontSize,
+            lineHeightMultiple: lineHeightMultiple,
+            maxReadingWidth: maxReadingWidth,
+            smoothCaretEnabled: smoothCaretEnabled
+        )
+    }
+
+    // MARK: - Proportional Typography Metrics
+
+    public var fontScale: Double {
+        fontSize / 16.0
+    }
+
+    public func headingFontSize(level: Int) -> Double {
+        let baseSize: Double
+        switch level {
+        case 1: baseSize = 30.0
+        case 2: baseSize = 24.0
+        case 3: baseSize = 20.0
+        case 4: baseSize = 18.0
+        case 5: baseSize = 16.0
+        default: baseSize = 15.0
+        }
+        return (baseSize * fontScale * 2.0).rounded() / 2.0
+    }
+
+    public var headingLineHeightMultiple: Double {
+        let scaled = 1.25 + (lineHeightMultiple - 1.45) * 0.45
+        return max(1.12, min(1.55, (scaled * 100.0).rounded() / 100.0))
+    }
+
+    public var codeBlockFontSize: Double {
+        max(11.5, ((13.5 * fontScale) * 2.0).rounded() / 2.0)
+    }
+
+    public var codeBlockLineHeight: Double {
+        max(17.0, (codeBlockFontSize * 1.48).rounded())
+    }
+
+    public var sourceModeFontSize: Double {
+        max(12.0, ((14.0 * fontScale) * 2.0).rounded() / 2.0)
+    }
+
+    public var sourceModeLineHeight: Double {
+        max(18.0, (sourceModeFontSize * 1.57).rounded())
+    }
+
+    public var tableHeaderFontSize: Double {
+        max(12.0, ((14.0 * fontScale) * 2.0).rounded() / 2.0)
+    }
+
+    public var tableBodyFontSize: Double {
+        max(12.0, ((14.5 * fontScale) * 2.0).rounded() / 2.0)
+    }
+
+    // MARK: - Clamping
+
+    public static func clampFontSize(_ value: Double) -> Double {
+        guard value.isFinite else { return 16.0 }
+        return min(fontSizeRange.upperBound, max(fontSizeRange.lowerBound, value))
+    }
+
+    public static func clampLineHeight(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.45 }
+        let clamped = min(lineHeightRange.upperBound, max(lineHeightRange.lowerBound, value))
+        return (clamped * 100.0).rounded() / 100.0
+    }
+
+    public static func clampMaxReadingWidth(_ value: Double) -> Double {
+        guard value.isFinite else { return 720.0 }
+        return min(maxReadingWidthRange.upperBound, max(maxReadingWidthRange.lowerBound, value.rounded()))
+    }
+}

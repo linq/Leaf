@@ -35,7 +35,9 @@ enum FindHighlightStyle {
         _ highlights: FindHighlightSet,
         to layoutManager: NSLayoutManager,
         utf16Length: Int,
-        clearExisting: Bool = true
+        clearExisting: Bool = true,
+        matchColor: NSColor = matchFill,
+        activeColor: NSColor = activeFill
     ) {
         guard utf16Length > 0 else { return }
         if clearExisting {
@@ -48,7 +50,7 @@ enum FindHighlightStyle {
             let lower = max(0, min(range.lowerBound, utf16Length))
             let upper = max(lower, min(range.upperBound, utf16Length))
             guard upper > lower else { continue }
-            let color = (highlights.activeRange == range) ? activeFill : matchFill
+            let color = (highlights.activeRange == range) ? activeColor : matchColor
             layoutManager.addTemporaryAttribute(
                 .backgroundColor,
                 value: color,
@@ -63,7 +65,7 @@ final class FindReplaceBarView: NSVisualEffectView, NSTextFieldDelegate {
     static let compactHeight: CGFloat = 40
     static let expandedHeight: CGFloat = 76
     static let barWidth: CGFloat = 452
-    static let transitionDuration: TimeInterval = 0.14
+    static let transitionDuration: TimeInterval = LeafMotion.compactDuration
 
     let toggleReplaceButton = NSButton()
     let findField = NSTextField()
@@ -91,6 +93,8 @@ final class FindReplaceBarView: NSVisualEffectView, NSTextFieldDelegate {
     private(set) var isReplaceExpanded: Bool = false
     private(set) var isCaseSensitive: Bool = false
     private var heightConstraint: NSLayoutConstraint?
+    private var themePalette: LeafThemePalette = LeafTheme.palette(for: .system)
+    private let themeTintLayer = CALayer()
 
     var query: String {
         get { findField.stringValue }
@@ -123,6 +127,9 @@ final class FindReplaceBarView: NSVisualEffectView, NSTextFieldDelegate {
         layer?.cornerRadius = 10
         layer?.borderWidth = 1
         layer?.masksToBounds = false
+        themeTintLayer.cornerRadius = 10
+        themeTintLayer.zPosition = -1
+        layer?.addSublayer(themeTintLayer)
         shadow = {
             let s = NSShadow()
             s.shadowBlurRadius = 14
@@ -139,6 +146,21 @@ final class FindReplaceBarView: NSVisualEffectView, NSTextFieldDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is unavailable")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        themeTintLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func applyAppearance(palette: LeafThemePalette) {
+        themePalette = palette
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.applyAppearanceColors()
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -224,7 +246,7 @@ final class FindReplaceBarView: NSVisualEffectView, NSTextFieldDelegate {
         } else {
             let displayIndex = (currentIndex ?? 0) + 1
             matchCountLabel.stringValue = "\(displayIndex) / \(totalCount)"
-            matchCountLabel.textColor = .secondaryLabelColor
+            matchCountLabel.textColor = themePalette.secondaryText
             matchCountLabel.isHidden = false
         }
 
@@ -286,7 +308,17 @@ final class FindReplaceBarView: NSVisualEffectView, NSTextFieldDelegate {
     // MARK: - Setup & Styling
 
     private func applyAppearanceColors() {
-        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.65).cgColor
+        layer?.borderColor = themePalette.border.cgColor
+        themeTintLayer.backgroundColor = themePalette.preset == .system
+            ? NSColor.clear.cgColor
+            : themePalette.elevatedSurfaceBackground.withAlphaComponent(0.72).cgColor
+        toggleReplaceButton.contentTintColor = themePalette.secondaryText
+        previousButton.contentTintColor = themePalette.secondaryText
+        nextButton.contentTintColor = themePalette.secondaryText
+        closeButton.contentTintColor = themePalette.secondaryText
+        if matchCountLabel.stringValue != "0 / 0" {
+            matchCountLabel.textColor = themePalette.secondaryText
+        }
         updateCaseSensitiveAppearance()
     }
 
@@ -301,9 +333,9 @@ final class FindReplaceBarView: NSVisualEffectView, NSTextFieldDelegate {
 
     private func updateCaseSensitiveAppearance() {
         caseSensitiveButton.state = isCaseSensitive ? .on : .off
-        caseSensitiveButton.contentTintColor = isCaseSensitive ? .controlAccentColor : .secondaryLabelColor
+        caseSensitiveButton.contentTintColor = isCaseSensitive ? themePalette.accent : themePalette.secondaryText
         caseSensitiveButton.layer?.backgroundColor = isCaseSensitive
-            ? NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            ? themePalette.accent.withAlphaComponent(0.16).cgColor
             : NSColor.clear.cgColor
     }
 

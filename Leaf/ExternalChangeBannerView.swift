@@ -11,6 +11,7 @@ final class ExternalChangeBannerView: NSView {
     let keepButton = NSButton(title: "保留当前编辑", target: nil, action: nil)
 
     private let bottomHairline = NSView()
+    private var themePalette: LeafThemePalette = LeafTheme.palette(for: .system)
 
     var onReloadDiskVersion: (() -> Void)?
     var onKeepCurrentEdits: (() -> Void)?
@@ -27,6 +28,13 @@ final class ExternalChangeBannerView: NSView {
         fatalError("init(coder:) is unavailable")
     }
 
+    func applyAppearance(palette: LeafThemePalette) {
+        themePalette = palette
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.applyAppearanceColors()
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -35,8 +43,10 @@ final class ExternalChangeBannerView: NSView {
     }
 
     private func applyAppearanceColors() {
-        layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
-        bottomHairline.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.65).cgColor
+        layer?.backgroundColor = themePalette.bannerBackground.cgColor
+        bottomHairline.layer?.backgroundColor = themePalette.border.cgColor
+        iconView.contentTintColor = themePalette.secondaryText
+        messageLabel.textColor = themePalette.primaryText
     }
 
     private func setupSubviews() {

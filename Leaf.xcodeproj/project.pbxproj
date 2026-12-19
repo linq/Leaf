@@ -27,6 +27,10 @@
 		A10000170000000000000001 /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000170000000000000001 /* SidebarView.swift */; };
 		A10000180000000000000001 /* FindReplaceBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000180000000000000001 /* FindReplaceBarView.swift */; };
 		A10000190000000000000001 /* EditorCanvasHost+FindReplace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000190000000000000001 /* EditorCanvasHost+FindReplace.swift */; };
+		A100001A0000000000000001 /* LeafTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001A0000000000000001 /* LeafTheme.swift */; };
+		A100001B0000000000000001 /* AppearanceSettingsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001B0000000000000001 /* AppearanceSettingsStore.swift */; };
+		A100001C0000000000000001 /* SmoothCaretController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001C0000000000000001 /* SmoothCaretController.swift */; };
+		A100001D0000000000000001 /* PreferencesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001D0000000000000001 /* PreferencesView.swift */; };
 		A10000070000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000020000000000000001 /* LeafCore */; };
 		A10000080000000000000001 /* LeafIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* LeafIntegrationTests.swift */; };
 		A10000090000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000030000000000000001 /* LeafCore */; };
@@ -63,6 +67,10 @@
 		A20000170000000000000001 /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
 		A20000180000000000000001 /* FindReplaceBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindReplaceBarView.swift; sourceTree = "<group>"; };
 		A20000190000000000000001 /* EditorCanvasHost+FindReplace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EditorCanvasHost+FindReplace.swift"; sourceTree = "<group>"; };
+		A200001A0000000000000001 /* LeafTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafTheme.swift; sourceTree = "<group>"; };
+		A200001B0000000000000001 /* AppearanceSettingsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsStore.swift; sourceTree = "<group>"; };
+		A200001C0000000000000001 /* SmoothCaretController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmoothCaretController.swift; sourceTree = "<group>"; };
+		A200001D0000000000000001 /* PreferencesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreferencesView.swift; sourceTree = "<group>"; };
 		A20000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000080000000000000001 /* LeafIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafIntegrationTests.swift; sourceTree = "<group>"; };
 		A20000100000000000000001 /* Leaf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Leaf.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -120,6 +128,10 @@
 				A20000170000000000000001 /* SidebarView.swift */,
 				A20000180000000000000001 /* FindReplaceBarView.swift */,
 				A20000190000000000000001 /* EditorCanvasHost+FindReplace.swift */,
+				A200001A0000000000000001 /* LeafTheme.swift */,
+				A200001B0000000000000001 /* AppearanceSettingsStore.swift */,
+				A200001C0000000000000001 /* SmoothCaretController.swift */,
+				A200001D0000000000000001 /* PreferencesView.swift */,
 				A20000060000000000000001 /* FileSystemAssetStore.swift */,
 				A20000070000000000000001 /* Info.plist */,
 			);
@@ -269,6 +281,10 @@
 				A10000170000000000000001 /* SidebarView.swift in Sources */,
 				A10000180000000000000001 /* FindReplaceBarView.swift in Sources */,
 				A10000190000000000000001 /* EditorCanvasHost+FindReplace.swift in Sources */,
+				A100001A0000000000000001 /* LeafTheme.swift in Sources */,
+				A100001B0000000000000001 /* AppearanceSettingsStore.swift in Sources */,
+				A100001C0000000000000001 /* SmoothCaretController.swift in Sources */,
+				A100001D0000000000000001 /* PreferencesView.swift in Sources */,
 				A10000060000000000000001 /* FileSystemAssetStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

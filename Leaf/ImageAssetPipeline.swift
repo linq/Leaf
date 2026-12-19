@@ -65,49 +65,51 @@ enum ImageIODownsampler {
         targetPixelWidth: Int,
         maxPixelHeight: Int
     ) throws -> DecodedImage {
-        let clampedWidth = max(1, targetPixelWidth)
-        let clampedHeight = max(1, maxPixelHeight)
-        let sourceOptions: [CFString: Any] = [
-            kCGImageSourceShouldCache: false
-        ]
-        guard let imageSource = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
-            throw ImageAssetError.decodeFailed
+        try autoreleasepool {
+            let clampedWidth = max(1, targetPixelWidth)
+            let clampedHeight = max(1, maxPixelHeight)
+            let sourceOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false
+            ]
+            guard let imageSource = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+                throw ImageAssetError.decodeFailed
+            }
+
+            let intrinsicSize = inspectIntrinsicPixelSize(from: imageSource)
+            let maxThumbnailEdge = computeThumbnailMaxPixelSize(
+                intrinsicSize: intrinsicSize,
+                targetPixelWidth: clampedWidth,
+                maxPixelHeight: clampedHeight
+            )
+
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxThumbnailEdge
+            ]
+
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
+                imageSource,
+                0,
+                thumbnailOptions as CFDictionary
+            ) else {
+                throw ImageAssetError.decodeFailed
+            }
+
+            let decodedSize = CGSize(width: cgImage.width, height: cgImage.height)
+            let resolvedIntrinsic = (intrinsicSize.width > 0 && intrinsicSize.height > 0)
+                ? intrinsicSize
+                : decodedSize
+            let memoryBytes = max(1, cgImage.bytesPerRow * cgImage.height)
+
+            return DecodedImage(
+                cgImage: cgImage,
+                intrinsicPixelSize: resolvedIntrinsic,
+                decodedPixelSize: decodedSize,
+                memoryBytes: memoryBytes
+            )
         }
-
-        let intrinsicSize = inspectIntrinsicPixelSize(from: imageSource)
-        let maxThumbnailEdge = computeThumbnailMaxPixelSize(
-            intrinsicSize: intrinsicSize,
-            targetPixelWidth: clampedWidth,
-            maxPixelHeight: clampedHeight
-        )
-
-        let thumbnailOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxThumbnailEdge
-        ]
-
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
-            imageSource,
-            0,
-            thumbnailOptions as CFDictionary
-        ) else {
-            throw ImageAssetError.decodeFailed
-        }
-
-        let decodedSize = CGSize(width: cgImage.width, height: cgImage.height)
-        let resolvedIntrinsic = (intrinsicSize.width > 0 && intrinsicSize.height > 0)
-            ? intrinsicSize
-            : decodedSize
-        let memoryBytes = max(1, cgImage.bytesPerRow * cgImage.height)
-
-        return DecodedImage(
-            cgImage: cgImage,
-            intrinsicPixelSize: resolvedIntrinsic,
-            decodedPixelSize: decodedSize,
-            memoryBytes: memoryBytes
-        )
     }
 
     private static func inspectIntrinsicPixelSize(from source: CGImageSource) -> CGSize {
@@ -275,6 +277,59 @@ final class DownsampledImageLRUCache: @unchecked Sendable {
     }
 }
 
+/// Bounds concurrent ImageIO downsampling operations to prevent simultaneous high-res
+/// scanline scratch buffers from spiking physical memory footprint.
+private actor ImageDecodeGate {
+    private var isOccupied = false
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    func acquire() async throws {
+        try Task.checkCancellation()
+        if !isOccupied {
+            isOccupied = true
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                self.enqueueOrResume(waiterID: waiterID, continuation: continuation)
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func enqueueOrResume(
+        waiterID: UUID,
+        continuation: CheckedContinuation<Void, Error>
+    ) {
+        if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+        } else if !isOccupied {
+            isOccupied = true
+            continuation.resume()
+        } else {
+            waiters.append((waiterID, continuation))
+        }
+    }
+
+    func release() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+            return
+        }
+        isOccupied = false
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+    }
+}
+
 /// Coordinates local AssetStore reads, cancellable async network fetches,
 /// off-main-thread ImageIO downsampling, and byte-bounded LRU caching.
 final class ImageAssetPipeline: @unchecked Sendable {
@@ -282,6 +337,7 @@ final class ImageAssetPipeline: @unchecked Sendable {
 
     let cache: DownsampledImageLRUCache
     private let remoteFetcher: RemoteImageFetcher
+    private let decodeGate = ImageDecodeGate()
 
     init(
         maxMemoryBytes: Int = 32 * 1024 * 1024,
@@ -388,13 +444,22 @@ final class ImageAssetPipeline: @unchecked Sendable {
 
         try Task.checkCancellation()
 
-        let decoded = try await runCancellableDetached {
+        try await decodeGate.acquire()
+        let decoded: DecodedImage
+        do {
             try Task.checkCancellation()
-            return try ImageIODownsampler.downsample(
-                data: rawData,
-                targetPixelWidth: clampedWidth,
-                maxPixelHeight: clampedHeight
-            )
+            decoded = try await runCancellableDetached {
+                try Task.checkCancellation()
+                return try ImageIODownsampler.downsample(
+                    data: rawData,
+                    targetPixelWidth: clampedWidth,
+                    maxPixelHeight: clampedHeight
+                )
+            }
+            await decodeGate.release()
+        } catch {
+            await decodeGate.release()
+            throw error
         }
 
         try Task.checkCancellation()

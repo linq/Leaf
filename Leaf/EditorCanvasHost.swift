@@ -38,6 +38,7 @@ internal final class FlippedCanvasDocumentView: NSView {
 final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     let session: EditorSession
     let imagePipeline: ImageAssetPipeline
+    let appearanceStore: AppearanceSettingsStore
     var onUserEdit: (() -> Void)?
     var onUndoRedoApplied: (() -> Void)?
     var onReloadExternalDiskVersion: (() -> Void)?
@@ -46,11 +47,18 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     var onActiveOutlineHeadingChanged: ((BlockID?) -> Void)?
     var urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     /// Test hook to force Reduce Motion on or off; when `nil`, follows macOS accessibility setting.
-    var reduceMotionOverride: Bool?
+    var reduceMotionOverride: Bool? {
+        didSet {
+            syncSmoothCaretAcrossFlowViews(animated: false)
+        }
+    }
     /// Test hook to fix the display backing scale factor for deterministic ImageIO downsampling tests.
     var imageBackingScaleOverride: CGFloat?
     /// Pasteboard used by Cmd+C/X/V/Cmd+Shift+V; defaults to `.general` and can be swapped in tests.
     var clipboardPasteboard: NSPasteboard = .general
+
+    var themePalette: LeafThemePalette { appearanceStore.palette }
+    var editorPreferences: EditorPreferences { appearanceStore.preferences }
 
     private struct ActiveLinkPopover {
         let popover: NSPopover
@@ -103,6 +111,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     private var cachedHeadingOffsets: [(BlockID, Double)] = []
     private var linkPopoverSession: ActiveLinkPopover?
     private var imagePopoverSession: ActiveImagePopover?
+    private var appearanceObserver: NotificationToken?
+    private var accessibilityObserver: NotificationToken?
+    private var lastLaidOutViewportWidth: CGFloat = 0
+    private var lastLaidOutContentWidth: CGFloat = 0
+    private var lastLaidOutMinHeight: CGFloat = 0
 
     var flowTextViews: [FlowTextView] { mountedViewsInOrder(as: FlowTextView.self) }
     var codeBlockViews: [CodeBlockView] { mountedViewsInOrder(as: CodeBlockView.self) }
@@ -137,27 +150,31 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     var activeImagePopoverModel: ImagePropertiesPopoverModel? { imagePopoverSession?.model }
 
     private let horizontalMargin: CGFloat = 56
-    private let maxReadingWidth: CGFloat = 720
+    private var maxReadingWidth: CGFloat { CGFloat(appearanceStore.preferences.maxReadingWidth) }
     private let verticalPadding: CGFloat = 48
     private let segmentGap: CGFloat = 14
-    static let transitionDuration: TimeInterval = 0.15
+    static let transitionDuration: TimeInterval = LeafMotion.standardDuration
 
     init(
         session: EditorSession,
         imagePipeline: ImageAssetPipeline = ImageAssetPipeline(),
+        appearanceStore: AppearanceSettingsStore = .shared,
         onUserEdit: (() -> Void)? = nil
     ) {
         self.session = session
         self.imagePipeline = imagePipeline
+        self.appearanceStore = appearanceStore
         self.onUserEdit = onUserEdit
         super.init(frame: NSRect(x: 0, y: 0, width: 880, height: 680))
         wantsLayer = true
-        layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+        layer?.backgroundColor = appearanceStore.palette.canvasBackground.cgColor
 
         registerForDraggedTypes([.fileURL, .png, .tiff])
         configureScrollView()
         configureSourceModeAndBanner()
         configureFindReplaceBar()
+        observeAppearanceAndAccessibilityChanges()
+        applyAppearancePreferences(relayout: false)
         reloadFromSession(caretPosition: session.selection?.focus, animated: false)
         if session.mode == .source {
             sourceEditorView.loadSourceText(session.sourceText, preservingScrollAndSelection: false)
@@ -168,21 +185,118 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    func teardown() {
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+        for view in mountedViews.values {
+            if let flowView = view as? FlowTextView {
+                flowView.teardownForRemoval()
+            } else if let imageView = view as? ImageBlockView {
+                imageView.cancelPendingLoad()
+            }
+            view.removeFromSuperview()
+        }
+        mountedViews.removeAll()
+        canvasItems.removeAll()
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is unavailable")
     }
 
+    func applyAppearancePreferences(relayout: Bool = true) {
+        let palette = appearanceStore.palette
+        let preferences = appearanceStore.preferences
+        let savedRenderedScroll = scrollView.contentView.bounds.origin
+        let savedSourceScroll = sourceEditorView.currentScrollOrigin
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        // Update window appearance before resolving dynamic palette tokens so switching
+        // from `.midnight` to `.warmPaper`/`.system` never flashes in Dark Aqua.
+        if let window, window.appearance?.name != palette.forcedAppearanceName {
+            window.appearance = palette.forcedAppearance
+        }
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = palette.canvasBackground.cgColor
+        }
+        sourceEditorView.applyAppearance(palette: palette, preferences: preferences)
+        findReplaceBar.applyAppearance(palette: palette)
+        externalChangeBanner.applyAppearance(palette: palette)
+
+        for view in mountedViews.values {
+            if let flowView = view as? FlowTextView {
+                flowView.applyAppearance(palette: palette, preferences: preferences)
+            } else if let heavyView = view as? HeavyBlockViewProtocol {
+                heavyView.applyAppearance(palette: palette, preferences: preferences)
+            }
+        }
+
+        if let linkPopover = linkPopoverSession?.popover {
+            linkPopover.appearance = palette.forcedAppearance
+        }
+        if let imagePopover = imagePopoverSession?.popover {
+            imagePopover.appearance = palette.forcedAppearance
+        }
+
+        if relayout {
+            layoutCanvasItems(animated: false, newlyInserted: [])
+            let maxY = max(0, documentContainer.frame.height - scrollView.contentSize.height)
+            let clampedY = max(0, min(savedRenderedScroll.y, maxY))
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            if session.mode == .source {
+                sourceEditorView.restoreScrollOrigin(savedSourceScroll)
+            }
+        }
+
+        CATransaction.commit()
+    }
+
+    private func observeAppearanceAndAccessibilityChanges() {
+        appearanceObserver = appearanceStore.observeChanges { [weak self] in
+            self?.applyAppearancePreferences(relayout: true)
+        }
+        accessibilityObserver = NotificationToken(
+            center: NSWorkspace.shared.notificationCenter,
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncSmoothCaretAcrossFlowViews(animated: false)
+            }
+        }
+    }
+
+    private func syncSmoothCaretAcrossFlowViews(animated: Bool) {
+        for flowView in flowTextViews {
+            flowView.syncSmoothCaret(animated: animated)
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+            self.layer?.backgroundColor = self.themePalette.canvasBackground.cgColor
         }
     }
 
     override func layout() {
         super.layout()
-        layoutCanvasItems(animated: false, newlyInserted: [])
+        let (viewportWidth, contentWidth) = currentContentWidth()
+        let minHeight = max(scrollView.contentSize.height, bounds.height)
+        if abs(viewportWidth - lastLaidOutViewportWidth) > 0.5
+            || abs(contentWidth - lastLaidOutContentWidth) > 0.5
+            || abs(minHeight - lastLaidOutMinHeight) > 0.5 {
+            layoutCanvasItems(animated: false, newlyInserted: [])
+        }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -591,6 +705,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             if let imagePopover = imagePopoverSession, imagePopover.model.blockID.rawValue == id {
                 dismissImagePopover(restoreFocus: false)
             }
+            if let flowView = view as? FlowTextView {
+                flowView.teardownForRemoval()
+            }
             view.removeFromSuperview()
             mountedViews.removeValue(forKey: id)
         }
@@ -627,8 +744,15 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
         canvasItems = newItems
         let structureChanged = previousIDs != newItems.map(\.id)
-        let shouldAnimate = !suppressImplicitAnimation && (animated || (!previousIDs.isEmpty && (structureChanged || hasMountedHeightChange())))
-        layoutCanvasItems(animated: shouldAnimate, newlyInserted: newlyInserted)
+        let (_, contentWidth) = currentContentWidth()
+        let precomputedHeights = computeMountedItemHeights(forWidth: contentWidth)
+        let heightChanged = !previousIDs.isEmpty && precomputedHeights.contains { abs($0.view.frame.height - $0.height) > 1.0 }
+        let shouldAnimate = !suppressImplicitAnimation && (animated || (!previousIDs.isEmpty && (structureChanged || heightChanged)))
+        layoutCanvasItems(
+            animated: shouldAnimate,
+            newlyInserted: newlyInserted,
+            precomputedHeights: precomputedHeights
+        )
 
         if let caretPosition {
             focusPositionIfNeeded(caretPosition, forceResponderTransfer: structureChanged)
@@ -646,6 +770,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
         scrollView.borderType = .noBorder
         addSubview(scrollView)
 
@@ -731,8 +856,15 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     // MARK: - View Factories
 
     private func makeFlowTextView(for segment: FlowSegment) -> FlowTextView {
-        let view = FlowTextView(segment: segment)
+        let view = FlowTextView(
+            segment: segment,
+            palette: themePalette,
+            preferences: editorPreferences
+        )
         view.translatesAutoresizingMaskIntoConstraints = true
+        view.reduceMotionProvider = { [weak self] in
+            self?.shouldReduceMotion() ?? false
+        }
         view.onSelectionChanged = { [weak self] selection in
             guard let self, !self.isRestoringResponder else { return }
             self.session.setSelection(selection)
@@ -837,6 +969,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 self.syncActiveOutlineHeadingFromSelection()
             }
             hrView.selectionCoordinator = self
+            hrView.applyAppearance(palette: themePalette, preferences: editorPreferences)
             return hrView
 
         case .codeBlock:
@@ -885,6 +1018,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 )
             }
             codeView.codeTextView.selectionCoordinator = self
+            codeView.applyAppearance(palette: themePalette, preferences: editorPreferences)
             return codeView
 
         case .table:
@@ -1010,6 +1144,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 self?.layoutCanvasItems(animated: animated, newlyInserted: [])
             }
             tableView.selectionCoordinator = self
+            tableView.applyAppearance(palette: themePalette, preferences: editorPreferences)
             return tableView
 
         case .image:
@@ -1053,6 +1188,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 self?.presentImagePopover(for: imageBlockView, anchorRect: anchorRect)
             }
             imageView.selectionCoordinator = self
+            imageView.applyAppearance(palette: themePalette, preferences: editorPreferences)
             return imageView
 
         case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
@@ -1643,32 +1779,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         return (viewportWidth, contentWidth)
     }
 
-    private func hasMountedHeightChange() -> Bool {
-        let (_, contentWidth) = currentContentWidth()
-        for item in canvasItems {
-            guard let view = mountedViews[item.id] else { continue }
-            let requiredHeight: CGFloat
-            if let flowView = view as? FlowTextView {
-                requiredHeight = flowView.computeRequiredHeight(forWidth: contentWidth)
-            } else if let heavyView = view as? HeavyBlockViewProtocol {
-                requiredHeight = heavyView.computeRequiredHeight(forWidth: contentWidth)
-            } else {
-                continue
-            }
-            if abs(view.frame.height - requiredHeight) > 1.0 {
-                return true
-            }
-        }
-        return false
-    }
-
-    internal func layoutCanvasItems(animated: Bool, newlyInserted: [NSView]) {
-        let (viewportWidth, contentWidth) = currentContentWidth()
-        let originX = floor((viewportWidth - contentWidth) / 2)
-
-        var y = verticalPadding
-        var targetFrames: [(NSView, NSRect)] = []
-
+    private func computeMountedItemHeights(forWidth contentWidth: CGFloat) -> [(view: NSView, height: CGFloat)] {
+        var result: [(view: NSView, height: CGFloat)] = []
+        result.reserveCapacity(canvasItems.count)
         for item in canvasItems {
             guard let view = mountedViews[item.id] else { continue }
             let height: CGFloat
@@ -1679,13 +1792,36 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             } else {
                 height = max(28, view.intrinsicContentSize.height)
             }
-            targetFrames.append((view, NSRect(x: originX, y: y, width: contentWidth, height: height)))
-            y += height + segmentGap
+            result.append((view, height))
+        }
+        return result
+    }
+
+    internal func layoutCanvasItems(
+        animated: Bool,
+        newlyInserted: [NSView],
+        precomputedHeights: [(view: NSView, height: CGFloat)]? = nil
+    ) {
+        let (viewportWidth, contentWidth) = currentContentWidth()
+        let originX = floor((viewportWidth - contentWidth) / 2)
+        let measured = precomputedHeights ?? computeMountedItemHeights(forWidth: contentWidth)
+
+        var y = verticalPadding
+        var targetFrames: [(NSView, NSRect)] = []
+        targetFrames.reserveCapacity(measured.count)
+
+        for entry in measured {
+            targetFrames.append((entry.view, NSRect(x: originX, y: y, width: contentWidth, height: entry.height)))
+            y += entry.height + segmentGap
         }
 
         let contentBottom = targetFrames.isEmpty ? verticalPadding : (y - segmentGap)
         let minHeight = max(scrollView.contentSize.height, bounds.height)
         let documentHeight = max(minHeight, contentBottom + verticalPadding)
+
+        lastLaidOutViewportWidth = viewportWidth
+        lastLaidOutContentWidth = contentWidth
+        lastLaidOutMinHeight = minHeight
 
         documentContainer.frame = NSRect(x: 0, y: 0, width: viewportWidth, height: documentHeight)
 
@@ -1838,8 +1974,14 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = !shouldReduceMotion()
+        popover.appearance = themePalette.forcedAppearance
         popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: ImagePropertiesPopoverView(model: model))
+        popover.contentViewController = NSHostingController(
+            rootView: ImagePropertiesPopoverView(
+                model: model,
+                appearanceStore: appearanceStore
+            )
+        )
 
         imagePopoverSession = ActiveImagePopover(
             popover: popover,
@@ -2031,8 +2173,14 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = !shouldReduceMotion()
+        popover.appearance = themePalette.forcedAppearance
         popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: LinkPopoverView(model: model))
+        popover.contentViewController = NSHostingController(
+            rootView: LinkPopoverView(
+                model: model,
+                appearanceStore: appearanceStore
+            )
+        )
 
         linkPopoverSession = ActiveLinkPopover(
             popover: popover,

@@ -99,7 +99,12 @@ final class LinkPopoverModel {
 
 struct LinkPopoverView: View {
     @Bindable var model: LinkPopoverModel
+    var appearanceStore: AppearanceSettingsStore = .shared
     @FocusState private var focusedField: Field?
+
+    private var palette: LeafThemePalette {
+        appearanceStore.palette
+    }
 
     private enum Field {
         case text
@@ -110,7 +115,7 @@ struct LinkPopoverView: View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "textformat")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(nsColor: palette.secondaryText))
                     .frame(width: 14)
                 TextField("Text", text: $model.text)
                     .textFieldStyle(.roundedBorder)
@@ -120,7 +125,7 @@ struct LinkPopoverView: View {
 
             HStack(spacing: 8) {
                 Image(systemName: "link")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(nsColor: palette.secondaryText))
                     .frame(width: 14)
                 TextField("https://example.com", text: $model.destination)
                     .textFieldStyle(.roundedBorder)
@@ -158,6 +163,7 @@ struct LinkPopoverView: View {
         }
         .padding(12)
         .frame(width: 300)
+        .tint(Color(nsColor: palette.accent))
         .onAppear {
             focusedField = model.text.isEmpty ? .text : .destination
         }

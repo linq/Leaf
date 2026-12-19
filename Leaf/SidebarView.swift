@@ -27,9 +27,11 @@ enum SidebarTab: String, CaseIterable, Hashable, Sendable {
 final class SidebarViewModel {
     var activeTab: SidebarTab = .workspace
     let workspaceStore: WorkspaceTreeStore
+    let appearanceStore: AppearanceSettingsStore
     var activeDocumentURL: URL?
     var outline: DocumentOutline = .empty
     var activeOutlineHeadingID: BlockID?
+    var reduceMotionOverride: Bool?
 
     @ObservationIgnored
     var onOpenWorkspaceFolder: (() -> Void)?
@@ -40,9 +42,11 @@ final class SidebarViewModel {
 
     init(
         workspaceStore: WorkspaceTreeStore = WorkspaceTreeStore(),
+        appearanceStore: AppearanceSettingsStore = .shared,
         activeDocumentURL: URL? = nil
     ) {
         self.workspaceStore = workspaceStore
+        self.appearanceStore = appearanceStore
         self.activeDocumentURL = activeDocumentURL.map { WorkspaceDirectoryScanner.canonicalURL($0) }
     }
 
@@ -99,7 +103,15 @@ final class SidebarViewModel {
 
 struct SidebarView: View {
     @Bindable var model: SidebarViewModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    private var reduceMotion: Bool {
+        model.reduceMotionOverride ?? systemReduceMotion
+    }
+
+    private var palette: LeafThemePalette {
+        model.appearanceStore.palette
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -118,6 +130,7 @@ struct SidebarView: View {
                 outlineListView
             }
         }
+        .tint(Color(nsColor: palette.accent))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -137,7 +150,7 @@ struct SidebarView: View {
                         .font(.system(size: 13, weight: .regular))
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color(nsColor: palette.secondaryText))
                 .help("打开 Workspace 文件夹…")
             }
         }
@@ -150,7 +163,7 @@ struct SidebarView: View {
                 Spacer()
                 Image(systemName: "folder")
                     .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Color(nsColor: palette.tertiaryText))
                 Button("打开文件夹…") {
                     model.openWorkspaceFolder()
                 }
@@ -165,10 +178,10 @@ struct SidebarView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(nsColor: palette.secondaryText))
                     Text(model.workspaceStore.workspaceName)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(nsColor: palette.secondaryText))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
@@ -181,7 +194,7 @@ struct SidebarView: View {
                         Spacer()
                         Text("暂无 Markdown 文档")
                             .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(Color(nsColor: palette.tertiaryText))
                         Spacer()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -212,7 +225,7 @@ struct SidebarView: View {
                 Spacer()
                 Text("暂无标题")
                     .font(.system(size: 12))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Color(nsColor: palette.tertiaryText))
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -224,6 +237,7 @@ struct SidebarView: View {
                             OutlineItemRow(
                                 item: item,
                                 isActive: model.activeOutlineHeadingID == item.id,
+                                palette: palette,
                                 onSelect: { model.selectOutlineItem(item) }
                             )
                             .id(item.id)
@@ -237,7 +251,7 @@ struct SidebarView: View {
                     if reduceMotion {
                         proxy.scrollTo(newValue, anchor: .center)
                     } else {
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        withAnimation(.easeOut(duration: LeafMotion.standardDuration)) {
                             proxy.scrollTo(newValue, anchor: .center)
                         }
                     }
@@ -257,11 +271,12 @@ private struct WorkspaceTreeNodeRow: View {
         switch node.kind {
         case .folder(let children):
             let expanded = model.workspaceStore.isFolderExpanded(node.url)
+            let palette = model.appearanceStore.palette
             Button {
                 if reduceMotion {
                     model.workspaceStore.toggleFolderExpanded(node.url)
                 } else {
-                    withAnimation(.spring(response: 0.15, dampingFraction: 0.86)) {
+                    withAnimation(.easeOut(duration: LeafMotion.standardDuration)) {
                         model.workspaceStore.toggleFolderExpanded(node.url)
                     }
                 }
@@ -269,15 +284,15 @@ private struct WorkspaceTreeNodeRow: View {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(Color(nsColor: palette.tertiaryText))
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                         .frame(width: 12, height: 12)
                     Image(systemName: expanded ? "folder.fill" : "folder")
                         .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(nsColor: palette.secondaryText))
                     Text(node.name)
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(Color(nsColor: palette.primaryText))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
@@ -302,16 +317,20 @@ private struct WorkspaceTreeNodeRow: View {
 
         case .document:
             let isActive = model.isActiveDocument(node.url)
+            let palette = model.appearanceStore.palette
+            let accent = Color(nsColor: palette.accent)
+            let primary = Color(nsColor: palette.primaryText)
+            let secondary = Color(nsColor: palette.secondaryText)
             Button {
                 model.selectDocument(at: node.url)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.text")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(isActive ? accent : secondary)
                     Text(node.name)
                         .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
-                        .foregroundStyle(isActive ? Color.primary : Color.primary.opacity(0.88))
+                        .foregroundStyle(isActive ? primary : primary.opacity(0.88))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
@@ -321,7 +340,7 @@ private struct WorkspaceTreeNodeRow: View {
                 .padding(.vertical, 5)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? Color.accentColor.opacity(0.14) : Color.clear)
+                        .fill(isActive ? accent.opacity(0.16) : Color.clear)
                 )
                 .contentShape(Rectangle())
             }
@@ -333,13 +352,15 @@ private struct WorkspaceTreeNodeRow: View {
 private struct OutlineItemRow: View {
     let item: OutlineItem
     let isActive: Bool
+    let palette: LeafThemePalette
     let onSelect: () -> Void
 
     var body: some View {
+        let accent = Color(nsColor: palette.accent)
         Button(action: onSelect) {
             HStack(spacing: 6) {
                 RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(isActive ? Color.accentColor : Color.clear)
+                    .fill(isActive ? accent : Color.clear)
                     .frame(width: 2, height: 14)
 
                 Text(item.title.isEmpty ? "无标题" : item.title)
@@ -355,7 +376,7 @@ private struct OutlineItemRow: View {
             .padding(.vertical, 5)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isActive ? Color.accentColor.opacity(0.12) : Color.clear)
+                    .fill(isActive ? accent.opacity(0.14) : Color.clear)
             )
             .contentShape(Rectangle())
         }
@@ -376,12 +397,14 @@ private struct OutlineItemRow: View {
     }
 
     private var foregroundForHeading: Color {
+        let primary = Color(nsColor: palette.primaryText)
+        let secondary = Color(nsColor: palette.secondaryText)
         if item.title.isEmpty {
-            return .secondary.opacity(0.6)
+            return secondary.opacity(0.6)
         }
         if isActive {
-            return .primary
+            return primary
         }
-        return item.level <= 2 ? .primary.opacity(0.88) : .secondary
+        return item.level <= 2 ? primary.opacity(0.88) : secondary
     }
 }

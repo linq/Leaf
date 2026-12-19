@@ -30,11 +30,22 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
     var onViewportOrSelectionChanged: ((Int, Bool) -> Void)?
     var highlightSpansProvider: (() -> [SyntaxHighlightSpan])?
 
-    private let sourceFont = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
-    private let sourceBoldFont = NSFont.monospacedSystemFont(ofSize: 14, weight: .semibold)
-    private let lineHeight: CGFloat = 22
+    private var themePalette: LeafThemePalette = LeafTheme.palette(for: .system)
+    private var editorPreferences: EditorPreferences = .default
+
+    private var sourceFont: NSFont {
+        NSFont.monospacedSystemFont(ofSize: CGFloat(editorPreferences.sourceModeFontSize), weight: .regular)
+    }
+    private var sourceBoldFont: NSFont {
+        NSFont.monospacedSystemFont(ofSize: CGFloat(editorPreferences.sourceModeFontSize), weight: .semibold)
+    }
+    private var lineHeight: CGFloat {
+        CGFloat(editorPreferences.sourceModeLineHeight)
+    }
     private let horizontalMargin: CGFloat = 56
-    private let maxReadingWidth: CGFloat = 720
+    private var maxReadingWidth: CGFloat {
+        CGFloat(editorPreferences.maxReadingWidth)
+    }
     private let verticalPadding: CGFloat = 48
 
     private var isApplyingProgrammaticUpdate = false
@@ -67,10 +78,31 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         fatalError("init(coder:) is unavailable")
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
+        themePalette = palette
+        editorPreferences = preferences
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = palette.canvasBackground.cgColor
+            self.textView.insertionPointColor = palette.caretColor
+            self.textView.selectedTextAttributes = [.backgroundColor: palette.selectionFill]
+            self.updateTextContainerGeometry()
+            if !self.textView.hasMarkedText() {
+                self.applySyntaxHighlighting()
+            }
+        }
+        CATransaction.commit()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+            self.layer?.backgroundColor = self.themePalette.canvasBackground.cgColor
             if !self.textView.hasMarkedText() {
                 self.applySyntaxHighlighting()
             }
@@ -278,7 +310,9 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
             FindHighlightSet(ranges: findMatchRanges, activeRange: activeFindMatchRange),
             to: lm,
             utf16Length: (textView.string as NSString).length,
-            clearExisting: true
+            clearExisting: true,
+            matchColor: themePalette.findMatchFill,
+            activeColor: themePalette.findActiveFill
         )
         textView.needsDisplay = true
     }
@@ -329,7 +363,7 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         for span in spans {
             let range = NSRange(location: span.utf16Range.lowerBound, length: span.utf16Range.count)
             guard range.location >= 0, NSMaxRange(range) <= totalLen else { continue }
-            storage.addAttribute(.foregroundColor, value: SyntaxTokenColors.color(for: span.kind), range: range)
+            storage.addAttribute(.foregroundColor, value: themePalette.syntaxColor(for: span.kind), range: range)
             if span.kind == .keyword {
                 storage.addAttribute(.font, value: sourceBoldFont, range: range)
             }
@@ -373,6 +407,7 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
         scrollView.borderType = .noBorder
         addSubview(scrollView)
 
@@ -433,7 +468,7 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         style.maximumLineHeight = lineHeight
         return [
             .font: sourceFont,
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: themePalette.primaryText,
             .paragraphStyle: style
         ]
     }

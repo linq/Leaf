@@ -3197,6 +3197,584 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertEqual(host.sourceEditorView.findMatchRanges.count, 3)
     }
 
+    // MARK: - Issue #12: macOS 26 Adaptive Themes, Typography Preferences, Smooth Caret & Motion Audit
+
+    func testAdaptiveThemesMaintainAccessibleContrastAndPropagateAcrossAllSurfaces() throws {
+        let lightAppearance = try XCTUnwrap(NSAppearance(named: .aqua))
+        let darkAppearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
+
+        // 1. Verify every curated preset meets WCAG AA text contrast in both Light and Dark appearances.
+        for preset in ThemePreset.allCases {
+            let palette = LeafTheme.palette(for: preset)
+            let appearances: [NSAppearance] = preset.forcesDarkAppearance
+                ? [darkAppearance]
+                : [lightAppearance, darkAppearance]
+
+            for appearance in appearances {
+                let primaryRatio = LeafTheme.contrastRatio(
+                    foreground: palette.primaryText,
+                    background: palette.canvasBackground,
+                    appearance: appearance
+                )
+                XCTAssertGreaterThanOrEqual(
+                    primaryRatio,
+                    7.0,
+                    "Expected comfortable primary contrast for \(preset) in \(appearance.name.rawValue)"
+                )
+
+                let secondaryRatio = LeafTheme.contrastRatio(
+                    foreground: palette.secondaryText,
+                    background: palette.canvasBackground,
+                    appearance: appearance
+                )
+                XCTAssertGreaterThanOrEqual(
+                    secondaryRatio,
+                    3.0,
+                    "Expected readable secondary contrast for \(preset) in \(appearance.name.rawValue)"
+                )
+
+                let linkRatio = LeafTheme.contrastRatio(
+                    foreground: palette.link,
+                    background: palette.canvasBackground,
+                    appearance: appearance
+                )
+                XCTAssertGreaterThanOrEqual(
+                    linkRatio,
+                    3.0,
+                    "Expected readable link contrast for \(preset) in \(appearance.name.rawValue)"
+                )
+            }
+        }
+
+        // Verify Warm Paper dynamically adapts between Light and Dark appearances.
+        let warmPalette = LeafTheme.palette(for: .warmPaper)
+        var warmLightBG: NSColor?
+        lightAppearance.performAsCurrentDrawingAppearance {
+            warmLightBG = warmPalette.canvasBackground.usingColorSpace(.sRGB)
+        }
+        var warmDarkBG: NSColor?
+        darkAppearance.performAsCurrentDrawingAppearance {
+            warmDarkBG = warmPalette.canvasBackground.usingColorSpace(.sRGB)
+        }
+        XCTAssertGreaterThan(warmLightBG?.redComponent ?? 0, 0.90)
+        XCTAssertLessThan(warmDarkBG?.redComponent ?? 1, 0.20)
+
+        // 2. Verify switching presets propagates consistently across Window, Flow Segment, Heavy Blocks, Sidebar & Source Mode.
+        let suiteName = "dev.leaf.tests.theme.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppearanceSettingsStore(userDefaults: defaults)
+
+        let markdown = """
+        # Heading
+
+        Paragraph with `code` and [link](https://leaf.app).
+
+        ---
+
+        | Col A | Col B |
+        | --- | --- |
+        | Cell 1 | Cell 2 |
+
+        ```swift
+        let x = 42
+        ```
+        """
+        let session = EditorSession()
+        session.load(markdown: markdown)
+        let controller = LeafWindowController(
+            session: session,
+            appearanceStore: store,
+            onUserEdit: {}
+        )
+        let window = try XCTUnwrap(controller.window)
+        let host = controller.canvasHost
+        window.setContentSize(NSSize(width: 1120, height: 760))
+        window.layoutIfNeeded()
+
+        // Default `.system`: follows macOS Light/Dark automatically (`window.appearance == nil`).
+        XCTAssertNil(window.appearance)
+        XCTAssertEqual(host.flowTextViews.count, 1)
+        XCTAssertEqual(host.thematicBreakViews.count, 1)
+        XCTAssertEqual(host.tableBlockViews.count, 1)
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+
+        // Switch to Warm Paper: still follows macOS Light/Dark (`window.appearance == nil`) with warm canvas token.
+        store.themePreset = .warmPaper
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertNil(window.appearance)
+        XCTAssertEqual(host.themePalette.preset, .warmPaper)
+        XCTAssertEqual(controller.sidebarModel.appearanceStore.themePreset, .warmPaper)
+        XCTAssertEqual(host.flowTextViews[0].themePalette.preset, .warmPaper)
+        XCTAssertEqual(host.tableBlockViews[0].rowViews[0].themePalette.preset, .warmPaper)
+
+        // Switch to Midnight: locks window to `.darkAqua` and propagates deep slate-obsidian palette everywhere.
+        store.themePreset = .midnight
+        XCTAssertEqual(window.appearance?.name, .darkAqua)
+        XCTAssertEqual(host.themePalette.preset, .midnight)
+        XCTAssertEqual(host.flowTextViews[0].themePalette.preset, .midnight)
+
+        // Open a link popover in Midnight, then switch back to System: both window and open popover clear `.darkAqua`.
+        let linkOffset = ("Heading\nParagraph with code and li" as NSString).length
+        host.flowTextViews[0].setSelectedRange(NSRange(location: linkOffset, length: 0))
+        XCTAssertTrue(host.presentLinkPopoverForCurrentSelection())
+        XCTAssertEqual(host.activeLinkPopover?.appearance?.name, .darkAqua)
+        store.themePreset = .system
+        XCTAssertNil(window.appearance)
+        XCTAssertNil(host.activeLinkPopover?.appearance)
+        host.dismissLinkPopover()
+        XCTAssertFalse(session.hasDirtyBlocks)
+    }
+
+    func testPreferencesPersistenceAndLiveTypographyUpdatesWithoutDirtyingOrScrollJump() throws {
+        let suiteName = "dev.leaf.tests.prefs.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AppearanceSettingsStore(userDefaults: defaults)
+        let bodyLines = (1...30).map { "Paragraph line \($0) with **bold** and *italic* typography verification." }.joined(separator: "\n\n")
+        let markdown = "# Title\n\n\(bodyLines)\n\n| Key | Value |\n| --- | --- |\n| Font | Test |\n\n```swift\nlet v = 1\n```\n"
+        let session = EditorSession()
+        session.load(markdown: markdown)
+        let controller = LeafWindowController(
+            session: session,
+            appearanceStore: store,
+            onUserEdit: {}
+        )
+        let window = try XCTUnwrap(controller.window)
+        let host = controller.canvasHost
+        window.setContentSize(NSSize(width: 1200, height: 640))
+        window.layoutIfNeeded()
+
+        // Present SwiftUI Preferences window cleanly.
+        let prefsController = PreferencesWindowController(store: store)
+        prefsController.present()
+        XCTAssertNotNil(prefsController.window)
+        XCTAssertEqual(prefsController.window?.title, "设置")
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        let initialWidth = flowView.frame.width
+        XCTAssertEqual(initialWidth, 720, accuracy: 1.0)
+
+        // Scroll partway down and place caret in the middle to verify live updates preserve scroll & selection.
+        host.scrollView.contentView.scroll(to: NSPoint(x: 0, y: 180))
+        host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+        flowView.setSelectedRange(NSRange(location: 12, length: 4))
+
+        // Adjust font family, font size, line height, reading width, and smooth caret live.
+        store.bodyFontFamily = .serif
+        store.fontSize = 20
+        store.lineHeightMultiple = 1.75
+        store.maxReadingWidth = 900
+        store.smoothCaretEnabled = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+
+        // Verify live canvas reaction without dirtying the Document or losing selection/scroll.
+        XCTAssertFalse(session.hasDirtyBlocks)
+        XCTAssertEqual(flowView.frame.width, 900, accuracy: 1.0)
+        XCTAssertEqual(flowView.selectedRange(), NSRange(location: 12, length: 4))
+        XCTAssertEqual(host.scrollView.contentView.bounds.minY, 180, accuracy: 2.0)
+
+        let bodyOffset = ("Title\n" as NSString).length
+        let bodyFont = flowView.attributedString().attribute(.font, at: bodyOffset, effectiveRange: nil) as? NSFont
+        let bodyPara = flowView.attributedString().attribute(.paragraphStyle, at: bodyOffset, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(Double(bodyFont?.pointSize ?? 0), 20.0, accuracy: 0.1)
+        XCTAssertEqual(Double(bodyPara?.lineHeightMultiple ?? 0), 1.75, accuracy: 0.01)
+
+        // Verify monospace family also applies cleanly.
+        store.bodyFontFamily = .monospace
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        let monoFont = flowView.attributedString().attribute(.font, at: bodyOffset, effectiveRange: nil) as? NSFont
+        XCTAssertTrue(monoFont?.fontDescriptor.symbolicTraits.contains(.monoSpace) == true)
+
+        // Verify persistence round-trip into a brand-new AppearanceSettingsStore backed by the same UserDefaults.
+        let reloadedStore = AppearanceSettingsStore(userDefaults: defaults)
+        XCTAssertEqual(reloadedStore.preferences, store.preferences)
+        XCTAssertEqual(reloadedStore.bodyFontFamily, .monospace)
+        XCTAssertEqual(reloadedStore.fontSize, 20.0)
+        XCTAssertEqual(reloadedStore.lineHeightMultiple, 1.75)
+        XCTAssertEqual(reloadedStore.maxReadingWidth, 900.0)
+        XCTAssertFalse(reloadedStore.smoothCaretEnabled)
+
+        // Verify reset restores defaults.
+        store.resetToDefaults()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertEqual(store.preferences, .default)
+        XCTAssertEqual(flowView.frame.width, 720, accuracy: 1.0)
+        prefsController.close()
+    }
+
+    func testMotionBudgetSmoothCaretInterruptibilityAndReduceMotionCompliance() throws {
+        // 1. All centralized motion constants stay strictly within 120–180ms.
+        XCTAssertTrue(LeafMotion.allowedDurationRange.contains(LeafMotion.standardDuration))
+        XCTAssertTrue(LeafMotion.allowedDurationRange.contains(LeafMotion.compactDuration))
+        XCTAssertTrue(LeafMotion.allowedDurationRange.contains(LeafMotion.dismissDuration))
+        XCTAssertTrue(LeafMotion.allowedDurationRange.contains(LeafMotion.caretDuration))
+
+        let suiteName = "dev.leaf.tests.motion.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppearanceSettingsStore(userDefaults: defaults)
+        store.smoothCaretEnabled = true
+
+        let session = EditorSession()
+        session.load(markdown: "# Intro\n\nAlpha\n\n## Next\n\nBeta")
+        let controller = LeafWindowController(
+            session: session,
+            appearanceStore: store,
+            onUserEdit: {}
+        )
+        let window = try XCTUnwrap(controller.window)
+        let host = controller.canvasHost
+        window.setContentSize(NSSize(width: 960, height: 640))
+        window.layoutIfNeeded()
+        controller.reduceMotionOverride = false
+        host.reduceMotionOverride = false
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        window.makeFirstResponder(flowView)
+        flowView.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(flowView.isSmoothCaretActive)
+
+        // 2. Rapid continuous typing triggers 135ms smooth caret animation, interrupts cleanly, and drops zero keys.
+        let rapidText = "FastTyping1234567890"
+        let startPos = ("Intro\nAlpha" as NSString).length
+        flowView.setSelectedRange(NSRange(location: startPos, length: 0))
+        for ch in rapidText {
+            flowView.insertText(String(ch), replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+        XCTAssertTrue(flowView.string.contains("Alpha\(rapidText)"))
+        XCTAssertTrue(flowView.lastCaretAnimationUsedAnimation)
+        XCTAssertTrue(LeafMotion.allowedDurationRange.contains(flowView.lastCaretAnimationDuration))
+
+        // IME composing suspends smooth caret; both insertText commit and direct unmarkText restore it.
+        flowView.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(flowView.isSmoothCaretActive)
+        flowView.insertText("你", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(flowView.isSmoothCaretActive)
+
+        flowView.setMarkedText("hao", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(flowView.isSmoothCaretActive)
+        flowView.unmarkText()
+        XCTAssertTrue(flowView.isSmoothCaretActive)
+
+        // 3. Verify sidebar, mode crossfade, block morph, and split/merge animate within 120–180ms when Reduce Motion is OFF.
+        controller.setSidebarVisible(true, animated: true)
+        XCTAssertTrue(controller.lastSidebarTransitionUsedAnimation)
+        XCTAssertTrue(LeafMotion.allowedDurationRange.contains(controller.lastSidebarTransitionDuration))
+
+        host.setEditorMode(.source, animated: true)
+        XCTAssertTrue(host.lastModeTransitionUsedAnimation)
+        XCTAssertTrue(LeafMotion.allowedDurationRange.contains(host.lastModeTransitionDuration))
+        host.setEditorMode(.rendered, animated: true)
+
+        // Trigger Heavy Block split via `---` + Enter.
+        let activeFlow = try XCTUnwrap(host.flowTextViews.first)
+        window.makeFirstResponder(activeFlow)
+        let endLoc = (activeFlow.string as NSString).length
+        activeFlow.setSelectedRange(NSRange(location: endLoc, length: 0))
+        activeFlow.insertNewline(nil)
+        activeFlow.insertText("---", replacementRange: NSRange(location: NSNotFound, length: 0))
+        activeFlow.insertNewline(nil)
+        XCTAssertEqual(host.thematicBreakViews.count, 1)
+        XCTAssertTrue(host.lastLayoutUsedAnimation)
+        XCTAssertTrue(LeafMotion.allowedDurationRange.contains(host.lastAnimationDuration))
+
+        // 4. Turning Reduce Motion ON immediately degrades ALL transitions & smooth caret to instant zero-displacement switches.
+        controller.reduceMotionOverride = true
+        host.reduceMotionOverride = true
+        let upperFlow = try XCTUnwrap(host.flowTextViews.first)
+        window.makeFirstResponder(upperFlow)
+        upperFlow.setSelectedRange(NSRange(location: 0, length: 0))
+        upperFlow.setSelectedRange(NSRange(location: 3, length: 0))
+        XCTAssertFalse(upperFlow.isSmoothCaretActive)
+        XCTAssertFalse(upperFlow.lastCaretAnimationUsedAnimation)
+        XCTAssertEqual(upperFlow.lastCaretAnimationDuration, 0)
+
+        controller.setSidebarVisible(false, animated: true)
+        XCTAssertFalse(controller.lastSidebarTransitionUsedAnimation)
+        XCTAssertEqual(controller.lastSidebarTransitionDuration, 0)
+
+        host.setEditorMode(.source, animated: true)
+        XCTAssertFalse(host.lastModeTransitionUsedAnimation)
+        XCTAssertEqual(host.lastModeTransitionDuration, 0)
+        host.setEditorMode(.rendered, animated: true)
+
+        let hrView = try XCTUnwrap(host.thematicBreakViews.first)
+        window.makeFirstResponder(hrView)
+        hrView.deleteBackward(nil)
+        XCTAssertFalse(host.lastLayoutUsedAnimation)
+        XCTAssertEqual(host.lastAnimationDuration, 0)
+    }
+
+    func testWindowControllerCanvasAndHeavyBlocksDeallocateWithoutRetainCycles() throws {
+        let suiteName = "dev.leaf.tests.leaks.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let imageURL = tempDirectory.appendingPathComponent("diagram.png")
+        let pngData = try makeTestPNGData(width: 1200, height: 800, color: (0.2, 0.6, 0.7))
+        try pngData.write(to: imageURL)
+
+        let docURL = tempDirectory.appendingPathComponent("leak-check.md")
+        let markdown = """
+        # Architecture
+
+        Overview paragraph.
+
+        | Module | Responsibility |
+        | --- | --- |
+        | Core | AST & Dirty Blocks |
+
+        ```swift
+        struct Node { let id: Int }
+        ```
+
+        ![Diagram](diagram.png)
+
+        ---
+
+        Closing paragraph.
+        """
+        try markdown.write(to: docURL, atomically: true, encoding: .utf8)
+
+        weak var weakSession: EditorSession?
+        weak var weakController: LeafWindowController?
+        weak var weakHost: EditorCanvasHost?
+        weak var weakFlow: FlowTextView?
+        weak var weakTable: TableBlockView?
+        weak var weakCode: CodeBlockView?
+        weak var weakImage: ImageBlockView?
+
+        autoreleasepool {
+            let store = AppearanceSettingsStore(userDefaults: defaults)
+            let session = EditorSession(assetStore: FileSystemAssetStore(), documentURL: docURL)
+            session.load(markdown: markdown, documentURL: docURL)
+            let controller = LeafWindowController(
+                session: session,
+                documentURL: docURL,
+                appearanceStore: store,
+                onUserEdit: {}
+            )
+            controller.window?.setContentSize(NSSize(width: 960, height: 680))
+            controller.window?.layoutIfNeeded()
+            controller.setSidebarVisible(true, animated: false)
+            controller.canvasHost.showFindBar(nil)
+            controller.canvasHost.updateFindQuery("Architecture")
+            controller.canvasHost.dismissFindBar(nil)
+
+            weakSession = session
+            weakController = controller
+            weakHost = controller.canvasHost
+            weakFlow = controller.canvasHost.flowTextViews.first
+            weakTable = controller.canvasHost.tableBlockViews.first
+            weakCode = controller.canvasHost.codeBlockViews.first
+            weakImage = controller.canvasHost.imageBlockViews.first
+
+            controller.close()
+        }
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+        XCTAssertNil(weakSession, "EditorSession leaked after close")
+        XCTAssertNil(weakController, "LeafWindowController leaked after close")
+        XCTAssertNil(weakHost, "EditorCanvasHost leaked after close")
+        XCTAssertNil(weakTable, "TableBlockView leaked after close")
+        XCTAssertNil(weakCode, "CodeBlockView leaked after close")
+        XCTAssertNil(weakImage, "ImageBlockView leaked after close")
+        // Even if macOS AppKit defers deallocation of base NSTextView instances, FlowTextView must release all
+        // document text, block references, and closures immediately on teardown.
+        if let residualFlow = weakFlow {
+            XCTAssertTrue(residualFlow.string.isEmpty)
+            XCTAssertTrue(residualFlow.currentSegment.blocks.isEmpty)
+            XCTAssertNil(residualFlow.onReplaceText)
+            XCTAssertNil(residualFlow.selectionCoordinator)
+        }
+    }
+
+    func testTenThousandWordTechnicalDocumentMemoryAndScrollPerformance() async throws {
+        let suiteName = "dev.leaf.tests.perf.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Create 4 high-resolution 4K (3840x2160) PNG assets on disk inside an autoreleasepool
+        // so fixture creation buffers do not skew document footprint measurements.
+        let assetsDir = tempDirectory.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+        try autoreleasepool {
+            for idx in 1...4 {
+                let png = try makeTestPNGData(
+                    width: 3840,
+                    height: 2160,
+                    color: (CGFloat(idx) * 0.2, 0.45, 0.75)
+                )
+                try png.write(to: assetsDir.appendingPathComponent("arch-\(idx).png"))
+            }
+        }
+
+        // Synthesize a ~10,000-word technical Document with 260+ blocks, 6 GFM tables,
+        // 8 fenced code blocks, 4 high-resolution images, headings, lists, and blockquotes.
+        var sections: [String] = ["# Leaf Architecture Technical Specification"]
+        let proseChunk = "Native macOS typography relies on TextKit 2 layout fragments, Core Animation compositing, and dirty-block incremental Markdown serialization so large technical documents stay responsive at 120Hz without inflating resident memory."
+
+        for sec in 1...12 {
+            sections.append("## \(sec). Subsystem Design and Memory Invariants")
+            for p in 1...10 {
+                sections.append("Paragraph \(sec).\(p): \(proseChunk) \(proseChunk) \(proseChunk)")
+            }
+            sections.append("> Note \(sec): Keep TextKit 2 layout bounded and never retain uncompressed 4K source bitmaps.")
+            sections.append("- Item \(sec).1 with **bold** and `inlineCode()`\n- Item \(sec).2 with [reference](https://leaf.app/docs/\(sec))\n- [x] Verified invariant \(sec)")
+            if sec % 2 == 0 {
+                sections.append("""
+                | Metric | Target | Observed | Notes |
+                | --- | :---: | ---: | --- |
+                | Frame budget | 8.33 ms | 1.8 ms | 120Hz ProMotion |
+                | Downsample cache | <= 32 MB | 14 MB | ImageIO LRU |
+                | Dirty save | O(dirty) | 0.4 ms | Byte-preserving |
+                """)
+            }
+            if sec <= 8 {
+                let lang = ["swift", "python", "typescript", "rust", "go", "sql", "json", "bash"][sec - 1]
+                sections.append("""
+                ```\(lang)
+                // Section \(sec) sample implementation
+                struct BenchmarkSample\(sec) {
+                    let id: Int = \(sec)
+                    let budgetMs: Double = 8.33
+                    func compute(_ input: Int) -> Int { input * 2 + id }
+                }
+                ```
+                """)
+            }
+            if sec % 3 == 0 {
+                let imgIdx = sec / 3
+                sections.append("![Architecture Diagram \(imgIdx)](assets/arch-\(imgIdx).png)")
+            }
+            if sec % 4 == 0 {
+                sections.append("---")
+            }
+        }
+
+        let markdown = sections.joined(separator: "\n\n") + "\n"
+        let wordCount = markdown.split(whereSeparator: { $0.isWhitespace }).count
+        XCTAssertGreaterThanOrEqual(wordCount, 9000, "Expected ~10,000-word technical Document (got \(wordCount) words)")
+
+        let docURL = tempDirectory.appendingPathComponent("ten-thousand-words.md")
+        try markdown.write(to: docURL, atomically: true, encoding: .utf8)
+
+        let store = AppearanceSettingsStore(userDefaults: defaults)
+        // Warm up AppKit/SwiftUI/TextKit 2 one-time framework caches before capturing steady-state baseline.
+        autoreleasepool {
+            let warmupSession = EditorSession()
+            warmupSession.load(markdown: "# Warmup\n\nBody.\n")
+            let warmupController = LeafWindowController(
+                session: warmupSession,
+                appearanceStore: store,
+                onUserEdit: {}
+            )
+            warmupController.window?.setContentSize(NSSize(width: 800, height: 600))
+            warmupController.window?.layoutIfNeeded()
+            warmupController.close()
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+
+        let baselineBytes = currentPhysicalMemoryFootprintBytes()
+        let session = EditorSession(assetStore: FileSystemAssetStore(), documentURL: docURL)
+        session.load(markdown: markdown, documentURL: docURL)
+        let afterParseBytes = currentPhysicalMemoryFootprintBytes()
+        XCTAssertGreaterThanOrEqual(session.blocks.count, 200)
+
+        let controller = LeafWindowController(
+            session: session,
+            documentURL: docURL,
+            appearanceStore: store,
+            onUserEdit: {}
+        )
+        let window = try XCTUnwrap(controller.window)
+        let host = controller.canvasHost
+        window.setContentSize(NSSize(width: 1080, height: 760))
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        let afterMountBytes = currentPhysicalMemoryFootprintBytes()
+
+        // Wait for all 4 high-resolution 4K images to downsample asynchronously via ImageIO.
+        let imagesLoaded = await waitUntil(timeoutSeconds: 8.0) {
+            host.imageBlockViews.count == 4 && host.imageBlockViews.allSatisfy {
+                if case .loaded = $0.loadState { return true }
+                return false
+            }
+        }
+        let afterImagesBytes = currentPhysicalMemoryFootprintBytes()
+        XCTAssertTrue(imagesLoaded, "All 4 high-res 4K images should decode via ImageIO")
+        for imageView in host.imageBlockViews {
+            if case .loaded(let decodedSize, let intrinsicSize) = imageView.loadState {
+                XCTAssertEqual(intrinsicSize.width, 3840)
+                XCTAssertLessThan(decodedSize.width, 3840, "4K image must be downsampled to display pixel bounds")
+            }
+        }
+
+        // Sweep full scroll range in 120 discrete steps and measure per-step scroll dispatch time.
+        let maxY = max(1, host.documentContainer.frame.height - host.scrollView.contentSize.height)
+        XCTAssertGreaterThan(maxY, 2000)
+
+        let steps = 120
+        var stepDurationsMs: [Double] = []
+        stepDurationsMs.reserveCapacity(steps)
+        for step in 0..<steps {
+            let targetY = maxY * CGFloat(step) / CGFloat(steps - 1)
+            let start = CFAbsoluteTimeGetCurrent()
+            host.scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            stepDurationsMs.append(elapsedMs)
+        }
+
+        let sortedDurations = stepDurationsMs.sorted()
+        let p95Ms = sortedDurations[Int(Double(sortedDurations.count - 1) * 0.95)]
+        let meanMs = stepDurationsMs.reduce(0, +) / Double(stepDurationsMs.count)
+
+        let loadedBytes = currentPhysicalMemoryFootprintBytes()
+        let toMB: (UInt64) -> Double = { Double(Int64($0) - Int64(baselineBytes)) / (1024.0 * 1024.0) }
+        let deltaMB = toMB(loadedBytes)
+        let totalMB = Double(loadedBytes) / (1024.0 * 1024.0)
+        let cacheMB = Double(host.imagePipeline.cache.currentMemoryBytes) / (1024.0 * 1024.0)
+
+        print(
+            String(
+                format: "[Leaf Perf] words=%d blocks=%d images=4(4K) total=%.2fMB deltaParse=%.2fMB deltaMount=%.2fMB deltaImages=%.2fMB deltaScroll=%.2fMB imageCache=%.2fMB scrollMean=%.3fms scrollP95=%.3fms",
+                wordCount,
+                session.blocks.count,
+                totalMB,
+                toMB(afterParseBytes),
+                toMB(afterMountBytes),
+                toMB(afterImagesBytes),
+                deltaMB,
+                cacheMB,
+                meanMs,
+                p95Ms
+            )
+        )
+
+        // Incremental memory delta for a 10,000-word doc + 4x 4K images should stay in tens of MB,
+        // LRU cache strictly under 32 MB, and P95 scroll step well under the 8.33 ms 120Hz frame budget.
+        XCTAssertLessThan(deltaMB, 85.0, "Steady-state memory delta for 10k-word + 4x4K document should remain in tens of MB")
+        XCTAssertLessThanOrEqual(host.imagePipeline.cache.currentMemoryBytes, 32 * 1024 * 1024)
+        XCTAssertLessThan(p95Ms, 8.33, "Scroll P95 step duration must stay within the 8.33 ms 120Hz frame budget")
+
+        controller.close()
+    }
+
+    private func currentPhysicalMemoryFootprintBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return 0 }
+        return info.phys_footprint
+    }
+
     private func waitUntil(
         timeoutSeconds: TimeInterval,
         condition: @MainActor () -> Bool

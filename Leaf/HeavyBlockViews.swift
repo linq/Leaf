@@ -161,6 +161,7 @@ protocol HeavyBlockViewProtocol: NSView {
     func focusFromBelow()
     func update(with block: Block)
     func setCrossBlockSelection(_ highlight: BlockSelectionHighlight)
+    func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences)
 }
 
 // MARK: - Thematic Break Heavy Block View (`---`)
@@ -169,6 +170,7 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
     let blockID: BlockID
     private var isFocused = false
     private(set) var isCrossBlockSelected = false
+    private var themePalette: LeafThemePalette = LeafTheme.palette(for: .system)
 
     var onDeleteBlock: ((BlockID) -> Void)?
     var onExitBelow: ((BlockID) -> Void)?
@@ -197,6 +199,11 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
 
     func update(with block: Block) {
         // Thematic breaks have no editable text content.
+    }
+
+    func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
+        themePalette = palette
+        needsDisplay = true
     }
 
     func setCrossBlockSelection(_ highlight: BlockSelectionHighlight) {
@@ -268,13 +275,13 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
         if isCrossBlockSelected {
             let highlightRect = bounds.insetBy(dx: 0, dy: 2)
             let highlightPath = CGPath(roundedRect: highlightRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
-            context.setFillColor(NSColor.selectedTextBackgroundColor.withAlphaComponent(0.65).cgColor)
+            context.setFillColor(themePalette.selectionFill.withAlphaComponent(0.65).cgColor)
             context.addPath(highlightPath)
             context.fillPath()
         } else if isFocused {
             let highlightRect = bounds.insetBy(dx: 0, dy: 4)
             let highlightPath = CGPath(roundedRect: highlightRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
-            context.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor)
+            context.setFillColor(themePalette.accent.withAlphaComponent(0.12).cgColor)
             context.addPath(highlightPath)
             context.fillPath()
         }
@@ -284,8 +291,8 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
         let lineY = floor((bounds.height - lineHeight) / 2.0)
         let lineRect = CGRect(x: 0, y: lineY, width: bounds.width, height: lineHeight)
         let lineColor = highlighted
-            ? NSColor.controlAccentColor.withAlphaComponent(0.85)
-            : NSColor.separatorColor
+            ? themePalette.accent.withAlphaComponent(0.85)
+            : themePalette.border
         context.setFillColor(lineColor.cgColor)
         let linePath = CGPath(roundedRect: lineRect, cornerWidth: lineHeight / 2.0, cornerHeight: lineHeight / 2.0, transform: nil)
         context.addPath(linePath)
@@ -732,8 +739,14 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     var focusableResponderView: NSView { codeTextView }
 
     private let headerHeight: CGFloat = 30
-    private let codeFont = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
-    private let codeLineHeight: CGFloat = 20.0
+    private var themePalette: LeafThemePalette = LeafTheme.palette(for: .system)
+    private var editorPreferences: EditorPreferences = .default
+    private var codeFont: NSFont {
+        NSFont.monospacedSystemFont(ofSize: CGFloat(editorPreferences.codeBlockFontSize), weight: .regular)
+    }
+    private var codeLineHeight: CGFloat {
+        CGFloat(editorPreferences.codeBlockLineHeight)
+    }
     private var lastCommittedCode: String = ""
 
     init(block: Block) {
@@ -768,10 +781,27 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         fatalError("init(coder:) is unavailable")
     }
 
+    func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
+        themePalette = palette
+        editorPreferences = preferences
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.applyAppearanceColors()
+            self.codeTextView.insertionPointColor = palette.caretColor
+            self.codeTextView.selectedTextAttributes = [.backgroundColor: palette.selectionFill]
+            if !self.codeTextView.hasMarkedText() {
+                self.applyHighlightedText(self.codeTextView.string, preservingSelection: true)
+            } else {
+                self.updateGutter()
+            }
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         effectiveAppearance.performAsCurrentDrawingAppearance {
             self.applyAppearanceColors()
+            self.codeTextView.insertionPointColor = self.themePalette.caretColor
+            self.codeTextView.selectedTextAttributes = [.backgroundColor: self.themePalette.selectionFill]
             if !self.codeTextView.hasMarkedText() {
                 self.applyHighlightedText(self.codeTextView.string, preservingSelection: true)
             }
@@ -939,7 +969,9 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             FindHighlightSet(ranges: findMatchRanges, activeRange: activeFindMatchRange),
             to: lm,
             utf16Length: totalLen,
-            clearExisting: true
+            clearExisting: true,
+            matchColor: themePalette.findMatchFill,
+            activeColor: themePalette.findActiveFill
         )
 
         switch crossBlockSelectionHighlight {
@@ -947,7 +979,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             break
         case .wholeBlock:
             if totalLen > 0 {
-                lm.addTemporaryAttribute(.backgroundColor, value: NSColor.selectedTextBackgroundColor, forCharacterRange: fullRange)
+                lm.addTemporaryAttribute(.backgroundColor, value: themePalette.selectionFill, forCharacterRange: fullRange)
             }
             if codeTextView.selectedRange().length > 0 {
                 isApplyingHighlight = true
@@ -960,7 +992,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             if upper > lower {
                 lm.addTemporaryAttribute(
                     .backgroundColor,
-                    value: NSColor.selectedTextBackgroundColor,
+                    value: themePalette.selectionFill,
                     forCharacterRange: NSRange(location: lower, length: upper - lower)
                 )
             }
@@ -1013,10 +1045,11 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         let isHighlighted = crossBlockSelectionHighlight != .none
         layer?.borderWidth = isHighlighted ? 1.5 : 1.0
         layer?.borderColor = isHighlighted
-            ? NSColor.controlAccentColor.cgColor
-            : NSColor.separatorColor.withAlphaComponent(0.55).cgColor
-        layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.68).cgColor
-        headerBar.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.14).cgColor
+            ? themePalette.accent.cgColor
+            : themePalette.border.cgColor
+        layer?.backgroundColor = themePalette.surfaceBackground.cgColor
+        headerBar.layer?.backgroundColor = themePalette.headerTintBackground.cgColor
+        lineNumbersButton.contentTintColor = themePalette.secondaryText
     }
 
     private func setupHeader() {
@@ -1144,7 +1177,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         style.maximumLineHeight = codeLineHeight
         return [
             .font: codeFont,
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: themePalette.primaryText,
             .paragraphStyle: style
         ]
     }
@@ -1158,7 +1191,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         for span in spans {
             let range = NSRange(location: span.utf16Range.lowerBound, length: span.utf16Range.count)
             guard NSMaxRange(range) <= totalLen else { continue }
-            output.addAttribute(.foregroundColor, value: SyntaxTokenColors.color(for: span.kind), range: range)
+            output.addAttribute(.foregroundColor, value: themePalette.syntaxColor(for: span.kind), range: range)
             if span.kind == .keyword {
                 output.addAttribute(.font, value: NSFont.monospacedSystemFont(ofSize: codeFont.pointSize, weight: .medium), range: range)
             }
@@ -1173,11 +1206,12 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         style.minimumLineHeight = codeLineHeight
         style.maximumLineHeight = codeLineHeight
         let text = (1...lineCount).map(String.init).joined(separator: "\n")
+        let gutterSize = max(10.5, codeFont.pointSize - 1.0)
         gutterField.attributedStringValue = NSAttributedString(
             string: text,
             attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular),
-                .foregroundColor: NSColor.tertiaryLabelColor,
+                .font: NSFont.monospacedDigitSystemFont(ofSize: gutterSize, weight: .regular),
+                .foregroundColor: themePalette.tertiaryText,
                 .paragraphStyle: style
             ]
         )
@@ -1200,21 +1234,6 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
 
 enum SyntaxTokenColors {
     static func color(for kind: SyntaxTokenKind) -> NSColor {
-        switch kind {
-        case .keyword:
-            return .systemPink
-        case .type:
-            return .systemTeal
-        case .string:
-            return .systemRed
-        case .number:
-            return .systemBlue
-        case .comment:
-            return .tertiaryLabelColor
-        case .attribute:
-            return .systemOrange
-        case .property:
-            return .systemIndigo
-        }
+        LeafTheme.palette(for: .system).syntaxColor(for: kind)
     }
 }

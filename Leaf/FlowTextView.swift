@@ -122,18 +122,29 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
         }
     }
 
+    private func resolvedAppearanceContext() -> (palette: LeafThemePalette, preferences: EditorPreferences) {
+        let owner = ownerTextView
+        return MainActor.assumeIsolated {
+            (
+                owner?.themePalette ?? LeafTheme.palette(for: .system),
+                owner?.editorPreferences ?? .default
+            )
+        }
+    }
+
     override func draw(at point: CGPoint, in context: CGContext) {
+        let appearance = resolvedAppearanceContext()
         for entry in buildEntries(origin: point) {
             context.saveGState()
-            draw(entry.decoration, in: context)
+            draw(entry.decoration, palette: appearance.palette, in: context)
             context.restoreGState()
         }
 
         let codePills = inlineCodePillRects(origin: point)
         if !codePills.isEmpty {
             context.saveGState()
-            let fillColor = NSColor.labelColor.withAlphaComponent(0.075).cgColor
-            let strokeColor = NSColor.separatorColor.withAlphaComponent(0.22).cgColor
+            let fillColor = appearance.palette.inlineCodeFill.cgColor
+            let strokeColor = appearance.palette.inlineCodeBorder.cgColor
             context.setFillColor(fillColor)
             context.setStrokeColor(strokeColor)
             context.setLineWidth(0.75)
@@ -322,11 +333,13 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
                 return .unorderedBullet(dotRect, depth: depth)
 
             case .ordered(let number):
+                let appearance = resolvedAppearanceContext()
+                let numberFontSize = max(11.5, CGFloat(appearance.preferences.fontSize) - 1.5)
                 let str = NSAttributedString(
                     string: "\(number).",
                     attributes: [
-                        .font: NSFont.monospacedDigitSystemFont(ofSize: 14.5, weight: .regular),
-                        .foregroundColor: NSColor.secondaryLabelColor
+                        .font: NSFont.monospacedDigitSystemFont(ofSize: numberFontSize, weight: .regular),
+                        .foregroundColor: appearance.palette.secondaryText
                     ]
                 )
                 let size = str.size()
@@ -347,7 +360,7 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
         }
     }
 
-    private func draw(_ decoration: RenderedDecoration, in context: CGContext) {
+    private func draw(_ decoration: RenderedDecoration, palette: LeafThemePalette, in context: CGContext) {
         switch decoration {
         case .none:
             break
@@ -356,15 +369,15 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
             let count = rects.count
             for (level, rect) in rects.enumerated() {
                 let path = CGPath(roundedRect: rect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
-                let alpha: CGFloat = level == count - 1 ? 0.55 : 0.28
-                context.setFillColor(NSColor.controlAccentColor.withAlphaComponent(alpha).cgColor)
+                let color = level == count - 1 ? palette.blockquoteBarPrimary : palette.blockquoteBarNested
+                context.setFillColor(color.cgColor)
                 context.addPath(path)
                 context.fillPath()
             }
 
         case .unorderedBullet(let rect, let depth):
-            context.setFillColor(NSColor.secondaryLabelColor.cgColor)
-            context.setStrokeColor(NSColor.secondaryLabelColor.cgColor)
+            context.setFillColor(palette.secondaryText.cgColor)
+            context.setStrokeColor(palette.secondaryText.cgColor)
             context.setLineWidth(1.2)
             switch depth % 3 {
             case 0:
@@ -388,7 +401,7 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
         case .taskCheckbox(let rect, _, let checked):
             let path = CGPath(roundedRect: rect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
             if checked {
-                context.setFillColor(NSColor.controlAccentColor.cgColor)
+                context.setFillColor(palette.accent.cgColor)
                 context.addPath(path)
                 context.fillPath()
 
@@ -402,7 +415,7 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
                 context.addLine(to: CGPoint(x: rect.maxX - 3.0, y: rect.minY + 3.6))
                 context.strokePath()
             } else {
-                context.setStrokeColor(NSColor.secondaryLabelColor.withAlphaComponent(0.65).cgColor)
+                context.setStrokeColor(palette.secondaryText.withAlphaComponent(0.65).cgColor)
                 context.setLineWidth(1.3)
                 context.addPath(path)
                 context.strokePath()
@@ -417,14 +430,23 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
 final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     let segmentID: UUID
     private(set) var currentSegment: FlowSegment
+    private(set) var themePalette: LeafThemePalette
+    private(set) var editorPreferences: EditorPreferences
     private(set) var crossBlockSelectedRange: Range<Int>?
     private(set) var findMatchRanges: [Range<Int>] = []
     private(set) var activeFindMatchRange: Range<Int>?
+    let smoothCaret = SmoothCaretController()
+    var reduceMotionProvider: (() -> Bool)?
     private var modelSyncDepth = 0
     private var isSyncingModel: Bool { modelSyncDepth > 0 }
     private var isSettingMarkedText = false
     private var preMarkedSelection: DocumentSelection?
     private var verticalSelectionAnchorOffset: Int?
+    private var windowKeyObservers: [NotificationToken] = []
+
+    var isSmoothCaretActive: Bool { smoothCaret.isActive }
+    var lastCaretAnimationUsedAnimation: Bool { smoothCaret.lastMoveUsedAnimation }
+    var lastCaretAnimationDuration: TimeInterval { smoothCaret.lastMoveDuration }
 
     var onReplaceText: ((DocumentSelection, String) -> DocumentPosition)?
     var onInsertParagraphBreak: ((DocumentPosition) -> DocumentPosition)?
@@ -445,9 +467,15 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     var onHandleImageDrop: ((any NSDraggingInfo) -> Bool)?
     weak var selectionCoordinator: (any CanvasSelectionCoordinating)?
 
-    init(segment: FlowSegment) {
+    init(
+        segment: FlowSegment,
+        palette: LeafThemePalette = LeafTheme.palette(for: .system),
+        preferences: EditorPreferences = .default
+    ) {
         self.segmentID = segment.id
         self.currentSegment = segment
+        self.themePalette = palette
+        self.editorPreferences = preferences
 
         let contentStorage = NSTextContentStorage()
         let layoutManager = NSTextLayoutManager()
@@ -459,6 +487,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
         super.init(frame: NSRect(x: 0, y: 0, width: 680, height: 40), textContainer: container)
 
+        wantsLayer = true
         layoutManager.delegate = self
 
         isRichText = true
@@ -472,14 +501,212 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         isAutomaticDashSubstitutionEnabled = false
         isAutomaticTextReplacementEnabled = false
         textContainerInset = NSSize(width: 0, height: 4)
-        insertionPointColor = .labelColor
+        insertionPointColor = palette.caretColor
+        selectedTextAttributes = [.backgroundColor: palette.selectionFill]
+        smoothCaret.attach(to: self)
 
         apply(segment: segment, caretPosition: nil)
+    }
+
+    func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
+        let needsTextRerender = palette.preset != themePalette.preset
+            || preferences.bodyFontFamily != editorPreferences.bodyFontFamily
+            || preferences.fontSize != editorPreferences.fontSize
+            || preferences.lineHeightMultiple != editorPreferences.lineHeightMultiple
+
+        themePalette = palette
+        editorPreferences = preferences
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.selectedTextAttributes = [.backgroundColor: palette.selectionFill]
+            if needsTextRerender && !self.hasMarkedText() {
+                let savedRange = self.selectedRange()
+                let attributed = Self.renderAttributedString(
+                    for: self.currentSegment,
+                    preferences: preferences,
+                    palette: palette
+                )
+                self.modelSyncDepth += 1
+                if let storage = self.textContentStorage {
+                    storage.performEditingTransaction {
+                        storage.textStorage?.setAttributedString(attributed)
+                    }
+                } else {
+                    self.textStorage?.setAttributedString(attributed)
+                }
+                let totalLen = (self.string as NSString).length
+                let loc = max(0, min(savedRange.location, totalLen))
+                let len = max(0, min(savedRange.length, totalLen - loc))
+                self.setSelectedRange(NSRange(location: loc, length: len))
+                if let pos = self.currentSegment.documentPosition(forSegmentUTF16Offset: loc) {
+                    self.updateTypingAttributes(for: pos.blockID, in: self.currentSegment)
+                } else if let firstBlock = self.currentSegment.blocks.first {
+                    self.updateTypingAttributes(for: firstBlock.id, in: self.currentSegment)
+                }
+                self.modelSyncDepth -= 1
+
+                if let layoutManager = self.textLayoutManager {
+                    layoutManager.invalidateLayout(for: layoutManager.documentRange)
+                    layoutManager.ensureLayout(for: layoutManager.documentRange)
+                    layoutManager.textViewportLayoutController.layoutViewport()
+                }
+                self.invalidateIntrinsicContentSize()
+            }
+            self.syncSmoothCaret(animated: false)
+            self.needsDisplay = true
+        }
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.selectedTextAttributes = [.backgroundColor: self.themePalette.selectionFill]
+            self.syncSmoothCaret(animated: false)
+            self.needsDisplay = true
+        }
+    }
+
+    override func drawInsertionPoint(in rect: NSRect, color: NSColor, turnedOn flag: Bool) {
+        if smoothCaret.isActive {
+            return
+        }
+        super.drawInsertionPoint(in: rect, color: color, turnedOn: flag)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        windowKeyObservers.removeAll()
+        if let window {
+            windowKeyObservers = [
+                NotificationToken(name: NSWindow.didBecomeKeyNotification, object: window, queue: nil) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.syncSmoothCaret(animated: false) }
+                },
+                NotificationToken(name: NSWindow.didResignKeyNotification, object: window, queue: nil) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.syncSmoothCaret(animated: false) }
+                }
+            ]
+        }
+        syncSmoothCaret(animated: false)
+    }
+
+    func syncSmoothCaret(animated: Bool) {
+        let isFocused: Bool = {
+            guard let window, window.firstResponder === self else { return false }
+            return !window.isVisible || window.isKeyWindow
+        }()
+        let reduceMotion = reduceMotionProvider?() ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let range = selectedRange()
+
+        var resolvedCaretColor = themePalette.caretColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolvedCaretColor = self.themePalette.caretColor
+        }
+
+        let hideNative = smoothCaret.update(
+            enabled: editorPreferences.smoothCaretEnabled,
+            reduceMotion: reduceMotion,
+            isFocused: isFocused,
+            hasMarkedText: hasMarkedText(),
+            selectedRange: range,
+            caretColor: resolvedCaretColor,
+            animated: animated
+        ) { [weak self] in
+            self?.caretRect(forSegmentUTF16Offset: range.location)
+        }
+
+        insertionPointColor = hideNative ? .clear : resolvedCaretColor
+        setNativeInsertionIndicatorHidden(hideNative)
+    }
+
+    private func setNativeInsertionIndicatorHidden(_ hidden: Bool) {
+        for subview in subviews where subview is NSTextInsertionIndicator {
+            subview.isHidden = hidden
+        }
+    }
+
+    func caretRect(forSegmentUTF16Offset utf16Offset: Int) -> CGRect? {
+        guard let layoutManager = textLayoutManager else { return nil }
+        let docRange = layoutManager.documentRange
+        layoutManager.ensureLayout(for: docRange)
+
+        let totalLen = (string as NSString).length
+        let clamped = max(0, min(utf16Offset, totalLen))
+        let origin = textContainerOrigin
+
+        if let loc = layoutManager.location(docRange.location, offsetBy: clamped),
+           let textRange = NSTextRange(location: loc, end: loc) {
+            var resolved: CGRect?
+            layoutManager.enumerateTextSegments(in: textRange, type: .selection, options: []) { _, frame, _, _ in
+                if frame.height > 1 {
+                    resolved = frame.offsetBy(dx: origin.x, dy: origin.y)
+                    return false
+                }
+                return true
+            }
+            if var rect = resolved {
+                rect.size.width = 2.0
+                return rect
+            }
+        }
+
+        let fallbackFont = (typingAttributes[.font] as? NSFont)
+            ?? LeafTypography.bodyFont(family: editorPreferences.bodyFontFamily, size: CGFloat(editorPreferences.fontSize))
+        let fallbackHeight = max(18, ceil(fallbackFont.ascender - fallbackFont.descender + fallbackFont.leading))
+        return CGRect(x: origin.x, y: origin.y, width: 2.0, height: fallbackHeight)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is unavailable")
+    }
+
+    /// Breaks TextKit 2 delegate back-references and releases all document text/callbacks
+    /// when a FlowTextView is permanently unmounted or its window closes.
+    func teardownForRemoval() {
+        windowKeyObservers.removeAll()
+        smoothCaret.deactivate(resetMetrics: true)
+        smoothCaret.caretLayer.removeFromSuperlayer()
+
+        modelSyncDepth += 1
+        if let storage = textContentStorage {
+            storage.performEditingTransaction {
+                storage.textStorage?.setAttributedString(NSAttributedString())
+            }
+        } else {
+            textStorage?.setAttributedString(NSAttributedString())
+        }
+        currentSegment = FlowSegment(id: segmentID, blocks: [])
+        modelSyncDepth -= 1
+
+        onReplaceText = nil
+        onInsertParagraphBreak = nil
+        onReplaceSelectionWithParagraphBreak = nil
+        onDeleteBackward = nil
+        onIndentBlock = nil
+        onOutdentBlock = nil
+        onToggleTaskItem = nil
+        onComposingChanged = nil
+        onSelectionChanged = nil
+        onTypingStyleQuery = nil
+        onResolveLinkAtPosition = nil
+        onOpenLinkPopover = nil
+        onRequestLinkPopover = nil
+        onNavigateOut = nil
+        onFocusGained = nil
+        onPasteFromPasteboard = nil
+        onHandleImageDrop = nil
+        reduceMotionProvider = nil
+        selectionCoordinator = nil
+
+        if let layoutManager = textLayoutManager {
+            layoutManager.delegate = nil
+            layoutManager.textViewportLayoutController.delegate = nil
+            textContentStorage?.removeTextLayoutManager(layoutManager)
+        }
+        textContainer?.textView = nil
     }
 
     // MARK: - NSTextLayoutManagerDelegate
@@ -804,9 +1031,9 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
         let totalLen = (string as NSString).length
         let origin = textContainerOrigin
-        let normalFill = FindHighlightStyle.matchFill.cgColor
-        let activeFill = FindHighlightStyle.activeFill.cgColor
-        let activeStroke = FindHighlightStyle.activeStroke.cgColor
+        let normalFill = themePalette.findMatchFill.cgColor
+        let activeFill = themePalette.findActiveFill.cgColor
+        let activeStroke = themePalette.findActiveStroke.cgColor
 
         context.saveGState()
         for range in findMatchRanges {
@@ -867,7 +1094,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
         let origin = textContainerOrigin
         context.saveGState()
-        context.setFillColor(NSColor.selectedTextBackgroundColor.cgColor)
+        context.setFillColor(themePalette.selectionFill.cgColor)
 
         var drewAnyRect = false
         layoutManager.enumerateTextSegments(
@@ -900,7 +1127,11 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     func apply(segment: FlowSegment, caretPosition: DocumentPosition?) {
         currentSegment = segment
-        let attributed = Self.renderAttributedString(for: segment)
+        let attributed = Self.renderAttributedString(
+            for: segment,
+            preferences: editorPreferences,
+            palette: themePalette
+        )
 
         modelSyncDepth += 1
         defer { modelSyncDepth -= 1 }
@@ -931,6 +1162,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             layoutManager.textViewportLayoutController.layoutViewport()
         }
         invalidateIntrinsicContentSize()
+        syncSmoothCaret(animated: true)
         needsDisplay = true
     }
 
@@ -967,6 +1199,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         guard let layoutManager = textLayoutManager else { return }
         layoutManager.ensureLayout(for: layoutManager.documentRange)
         layoutManager.textViewportLayoutController.layoutViewport()
+        syncSmoothCaret(animated: false)
         needsDisplay = true
     }
 
@@ -974,6 +1207,17 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         let ok = super.becomeFirstResponder()
         if ok {
             onFocusGained?(segmentID)
+            syncSmoothCaret(animated: false)
+        }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            smoothCaret.deactivate()
+            insertionPointColor = themePalette.caretColor
+            setNativeInsertionIndicatorHidden(false)
         }
         return ok
     }
@@ -1304,13 +1548,17 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         isSettingMarkedText = false
         let composing = hasMarkedText()
         onComposingChanged?(composing)
-        if !composing {
+        if composing {
+            syncSmoothCaret(animated: false)
+        } else {
             let cancelledSelection = preMarkedSelection
             preMarkedSelection = nil
             // If composition was cancelled after temporarily replacing a non-empty selection in text storage,
             // resync the TextKit 2 buffer from the unmodified FlowSegment so offsets never desync.
             if self.string != currentSegment.plainText {
                 apply(segment: currentSegment, caretPosition: cancelledSelection?.focus)
+            } else {
+                syncSmoothCaret(animated: false)
             }
         }
     }
@@ -1344,7 +1592,11 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
                 selectionCoordinator?.replaceCrossBlockSelection(with: committedText)
             } else if let selection = remainingSelection, let onReplaceText {
                 _ = onReplaceText(selection, committedText)
+            } else {
+                syncSmoothCaret(animated: false)
             }
+        } else {
+            syncSmoothCaret(animated: false)
         }
     }
 
@@ -1395,6 +1647,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             onSelectionChanged?(selection)
             updateTypingAttributes(for: selection.focus.blockID, in: currentSegment)
         }
+        syncSmoothCaret(animated: !stillSelectingFlag)
     }
 
     override func paste(_ sender: Any?) {
@@ -1565,15 +1818,26 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     private func updateTypingAttributes(for blockID: BlockID, in segment: FlowSegment) {
         guard let block = segment.blocks.first(where: { $0.id == blockID }) else { return }
-        var attrs = Self.baseAttributes(for: block.kind, blockID: block.id)
+        var attrs = Self.baseAttributes(
+            for: block.kind,
+            blockID: block.id,
+            preferences: editorPreferences,
+            palette: themePalette
+        )
         let activeStyle = onTypingStyleQuery?() ?? .plain
-        Self.applyInlineAttributes(style: activeStyle.style, linkDestination: activeStyle.linkDestination, to: &attrs)
+        Self.applyInlineAttributes(
+            style: activeStyle.style,
+            linkDestination: activeStyle.linkDestination,
+            palette: themePalette,
+            to: &attrs
+        )
         typingAttributes = attrs
     }
 
     static func applyInlineAttributes(
         style: InlineStyle,
         linkDestination: String?,
+        palette: LeafThemePalette = LeafTheme.palette(for: .system),
         to attrs: inout [NSAttributedString.Key: Any]
     ) {
         if let baseFont = attrs[.font] as? NSFont {
@@ -1587,15 +1851,24 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         }
         if let destination = linkDestination {
             attrs[.leafLinkDestination] = destination
-            attrs[.foregroundColor] = NSColor.linkColor
+            attrs[.foregroundColor] = palette.link
             attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
         }
     }
 
-    private static func renderAttributedString(for segment: FlowSegment) -> NSAttributedString {
+    private static func renderAttributedString(
+        for segment: FlowSegment,
+        preferences: EditorPreferences = .default,
+        palette: LeafThemePalette = LeafTheme.palette(for: .system)
+    ) -> NSAttributedString {
         let output = NSMutableAttributedString()
         for (index, block) in segment.blocks.enumerated() {
-            let base = baseAttributes(for: block.kind, blockID: block.id)
+            let base = baseAttributes(
+                for: block.kind,
+                blockID: block.id,
+                preferences: preferences,
+                palette: palette
+            )
             if block.runs.isEmpty || (block.runs.count == 1 && block.runs[0].text.isEmpty) {
                 if index < segment.blocks.count - 1 {
                     output.append(NSAttributedString(string: "\n", attributes: base))
@@ -1605,7 +1878,12 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
             for run in block.runs {
                 var attrs = base
-                applyInlineAttributes(style: run.style, linkDestination: run.linkDestination, to: &attrs)
+                applyInlineAttributes(
+                    style: run.style,
+                    linkDestination: run.linkDestination,
+                    palette: palette,
+                    to: &attrs
+                )
                 output.append(NSAttributedString(string: run.text, attributes: attrs))
             }
 
@@ -1616,39 +1894,47 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         return output
     }
 
-    private static func baseAttributes(for kind: BlockKind, blockID: BlockID) -> [NSAttributedString.Key: Any] {
+    private static func baseAttributes(
+        for kind: BlockKind,
+        blockID: BlockID,
+        preferences: EditorPreferences = .default,
+        palette: LeafThemePalette = LeafTheme.palette(for: .system)
+    ) -> [NSAttributedString.Key: Any] {
         let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineHeightMultiple = 1.45
+        paragraphStyle.lineHeightMultiple = CGFloat(preferences.lineHeightMultiple)
         let descriptor = FlowBlockDescriptor(blockID: blockID, kind: kind)
         let indent = headIndent(for: kind)
         paragraphStyle.firstLineHeadIndent = indent
         paragraphStyle.headIndent = indent
+        let bodySize = CGFloat(preferences.fontSize)
+        let bodyFont = LeafTypography.bodyFont(family: preferences.bodyFontFamily, size: bodySize, weight: .regular)
 
         switch kind {
         case .paragraph, .thematicBreak, .codeBlock, .table, .image:
             paragraphStyle.paragraphSpacing = 12
             return [
-                .font: NSFont.systemFont(ofSize: 16, weight: .regular),
-                .foregroundColor: NSColor.labelColor,
+                .font: bodyFont,
+                .foregroundColor: palette.primaryText,
                 .paragraphStyle: paragraphStyle,
                 .leafBlockDescriptor: descriptor
             ]
         case .heading(let level):
-            let spec: (size: CGFloat, weight: NSFont.Weight, spacingBefore: CGFloat, spacingAfter: CGFloat)
+            let spec: (weight: NSFont.Weight, spacingBefore: CGFloat, spacingAfter: CGFloat)
             switch level {
-            case 1: spec = (30, .bold, 20, 12)
-            case 2: spec = (24, .bold, 18, 10)
-            case 3: spec = (20, .semibold, 16, 8)
-            case 4: spec = (18, .semibold, 14, 6)
-            case 5: spec = (16, .semibold, 12, 6)
-            default: spec = (15, .medium, 10, 6)
+            case 1: spec = (.bold, 20, 12)
+            case 2: spec = (.bold, 18, 10)
+            case 3: spec = (.semibold, 16, 8)
+            case 4: spec = (.semibold, 14, 6)
+            case 5: spec = (.semibold, 12, 6)
+            default: spec = (.medium, 10, 6)
             }
-            paragraphStyle.lineHeightMultiple = 1.25
+            let headingSize = CGFloat(preferences.headingFontSize(level: level))
+            paragraphStyle.lineHeightMultiple = CGFloat(preferences.headingLineHeightMultiple)
             paragraphStyle.paragraphSpacingBefore = spec.spacingBefore
             paragraphStyle.paragraphSpacing = spec.spacingAfter
             return [
-                .font: NSFont.systemFont(ofSize: spec.size, weight: spec.weight),
-                .foregroundColor: NSColor.labelColor,
+                .font: LeafTypography.bodyFont(family: preferences.bodyFontFamily, size: headingSize, weight: spec.weight),
+                .foregroundColor: palette.primaryText,
                 .paragraphStyle: paragraphStyle,
                 .leafBlockDescriptor: descriptor
             ]
@@ -1656,8 +1942,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             paragraphStyle.paragraphSpacingBefore = 3
             paragraphStyle.paragraphSpacing = 8
             return [
-                .font: NSFont.systemFont(ofSize: 16, weight: .regular),
-                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: bodyFont,
+                .foregroundColor: palette.secondaryText,
                 .paragraphStyle: paragraphStyle,
                 .leafBlockDescriptor: descriptor
             ]
@@ -1666,13 +1952,13 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             paragraphStyle.paragraphSpacing = 6
 
             var attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 16, weight: .regular),
-                .foregroundColor: NSColor.labelColor,
+                .font: bodyFont,
+                .foregroundColor: palette.primaryText,
                 .paragraphStyle: paragraphStyle,
                 .leafBlockDescriptor: descriptor
             ]
             if case .task(let checked) = listKind, checked {
-                attrs[.foregroundColor] = NSColor.tertiaryLabelColor
+                attrs[.foregroundColor] = palette.tertiaryText
                 attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
             return attrs
@@ -1680,8 +1966,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             paragraphStyle.lineHeightMultiple = 1.35
             paragraphStyle.paragraphSpacing = 12
             return [
-                .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular),
-                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: NSFont.monospacedSystemFont(ofSize: CGFloat(preferences.codeBlockFontSize), weight: .regular),
+                .foregroundColor: palette.secondaryText,
                 .paragraphStyle: paragraphStyle,
                 .leafBlockDescriptor: descriptor
             ]
@@ -1689,19 +1975,6 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     static func styledFont(from base: NSFont, style: InlineStyle) -> NSFont {
-        if style.contains(.code) {
-            return NSFont.monospacedSystemFont(ofSize: max(12, base.pointSize - 1.5), weight: .regular)
-        }
-        var traits: NSFontTraitMask = []
-        if style.contains(.bold) {
-            traits.insert(.boldFontMask)
-        }
-        if style.contains(.italic) {
-            traits.insert(.italicFontMask)
-        }
-        if traits.isEmpty {
-            return base
-        }
-        return NSFontManager.shared.convert(base, toHaveTrait: traits)
+        LeafTypography.styledFont(from: base, style: style)
     }
 }

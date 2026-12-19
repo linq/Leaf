@@ -3,6 +3,8 @@ import LeafCore
 
 @main
 final class LeafAppDelegate: NSObject, NSApplicationDelegate {
+    private var preferencesWindowController: PreferencesWindowController?
+
     static func main() {
         let app = NSApplication.shared
         let delegate = LeafAppDelegate()
@@ -24,6 +26,14 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    @MainActor
+    @objc func openSettings(_ sender: Any?) {
+        if preferencesWindowController == nil {
+            preferencesWindowController = PreferencesWindowController(store: .shared)
+        }
+        preferencesWindowController?.present()
     }
 
     /// Fallback handler for File -> Open Workspace… when zero Document windows are currently open.
@@ -51,6 +61,8 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "Leaf")
         appMenu.addItem(withTitle: "About Leaf", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Settings…", action: #selector(LeafAppDelegate.openSettings(_:)), keyEquivalent: ",")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Leaf", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")

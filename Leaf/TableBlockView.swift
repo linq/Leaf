@@ -9,6 +9,8 @@ private final class FlippedTableContainerView: NSView {
 // MARK: - Inline Code Pill Layout Manager for Table Cells
 
 private final class TableCellLayoutManager: NSLayoutManager {
+    weak var ownerCellView: TableCellTextView?
+
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
         guard let storage = textStorage, storage.length > 0,
@@ -20,9 +22,14 @@ private final class TableCellLayoutManager: NSLayoutManager {
         let charRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
         guard charRange.length > 0 else { return }
 
+        let owner = ownerCellView
+        let palette = MainActor.assumeIsolated {
+            owner?.themePalette ?? LeafTheme.palette(for: .system)
+        }
+
         context.saveGState()
-        context.setFillColor(NSColor.labelColor.withAlphaComponent(0.075).cgColor)
-        context.setStrokeColor(NSColor.separatorColor.withAlphaComponent(0.22).cgColor)
+        context.setFillColor(palette.inlineCodeFill.cgColor)
+        context.setStrokeColor(palette.inlineCodeBorder.cgColor)
         context.setLineWidth(0.75)
 
         storage.enumerateAttribute(.leafInlineCode, in: charRange, options: []) { value, range, _ in
@@ -60,6 +67,8 @@ final class TableCellTextView: NSTextView {
     private(set) var isHeader: Bool
     private(set) var columnAlignment: TableColumnAlignment
     private(set) var currentCell: TableCell
+    private(set) var themePalette: LeafThemePalette
+    private(set) var editorPreferences: EditorPreferences
     private(set) var findMatchRanges: [Range<Int>] = []
     private(set) var activeFindMatchRange: Range<Int>?
 
@@ -94,13 +103,17 @@ final class TableCellTextView: NSTextView {
         columnIndex: Int,
         isHeader: Bool,
         alignment: TableColumnAlignment,
-        cell: TableCell
+        cell: TableCell,
+        palette: LeafThemePalette = LeafTheme.palette(for: .system),
+        preferences: EditorPreferences = .default
     ) {
         self.rowIndex = rowIndex
         self.columnIndex = columnIndex
         self.isHeader = isHeader
         self.columnAlignment = alignment
         self.currentCell = cell
+        self.themePalette = palette
+        self.editorPreferences = preferences
 
         let storage = NSTextStorage()
         let layoutManager = TableCellLayoutManager()
@@ -111,6 +124,7 @@ final class TableCellTextView: NSTextView {
         storage.addLayoutManager(layoutManager)
 
         super.init(frame: NSRect(x: 0, y: 0, width: 140, height: 34), textContainer: container)
+        layoutManager.ownerCellView = self
 
         isRichText = true
         isEditable = true
@@ -123,9 +137,30 @@ final class TableCellTextView: NSTextView {
         isAutomaticDashSubstitutionEnabled = false
         isAutomaticTextReplacementEnabled = false
         textContainerInset = NSSize(width: 8, height: 7)
-        insertionPointColor = .labelColor
+        insertionPointColor = palette.caretColor
+        selectedTextAttributes = [.backgroundColor: palette.selectionFill]
 
         apply(cell: cell, isHeader: isHeader, alignment: alignment, caretOffset: nil, force: true)
+    }
+
+    func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
+        themePalette = palette
+        editorPreferences = preferences
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.insertionPointColor = palette.caretColor
+            self.selectedTextAttributes = [.backgroundColor: palette.selectionFill]
+            if !self.hasMarkedText() {
+                self.apply(
+                    cell: self.currentCell,
+                    isHeader: self.isHeader,
+                    alignment: self.columnAlignment,
+                    caretOffset: nil,
+                    force: true
+                )
+            } else {
+                self.needsDisplay = true
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -165,7 +200,13 @@ final class TableCellTextView: NSTextView {
         }
 
         let savedSelection = selectedRange()
-        let attributed = Self.renderAttributedString(for: cell, isHeader: isHeader, alignment: alignment)
+        let attributed = Self.renderAttributedString(
+            for: cell,
+            isHeader: isHeader,
+            alignment: alignment,
+            preferences: editorPreferences,
+            palette: themePalette
+        )
 
         modelSyncDepth += 1
         defer { modelSyncDepth -= 1 }
@@ -210,7 +251,9 @@ final class TableCellTextView: NSTextView {
             FindHighlightSet(ranges: findMatchRanges, activeRange: activeFindMatchRange),
             to: lm,
             utf16Length: (string as NSString).length,
-            clearExisting: true
+            clearExisting: true,
+            matchColor: themePalette.findMatchFill,
+            activeColor: themePalette.findActiveFill
         )
         needsDisplay = true
     }
@@ -703,11 +746,17 @@ final class TableCellTextView: NSTextView {
     }
 
     private func updateTypingAttributes() {
-        var attrs = Self.baseAttributes(isHeader: isHeader, alignment: columnAlignment)
+        var attrs = Self.baseAttributes(
+            isHeader: isHeader,
+            alignment: columnAlignment,
+            preferences: editorPreferences,
+            palette: themePalette
+        )
         let activeStyle = onTypingStyleQuery?(self) ?? .plain
         FlowTextView.applyInlineAttributes(
             style: activeStyle.style,
             linkDestination: activeStyle.linkDestination,
+            palette: themePalette,
             to: &attrs
         )
         typingAttributes = attrs
@@ -726,17 +775,19 @@ final class TableCellTextView: NSTextView {
 
     private static func baseAttributes(
         isHeader: Bool,
-        alignment: TableColumnAlignment
+        alignment: TableColumnAlignment,
+        preferences: EditorPreferences = .default,
+        palette: LeafThemePalette = LeafTheme.palette(for: .system)
     ) -> [NSAttributedString.Key: Any] {
         let style = NSMutableParagraphStyle()
         style.alignment = nsTextAlignment(for: alignment)
         style.lineHeightMultiple = 1.32
         let font = isHeader
-            ? NSFont.systemFont(ofSize: 14, weight: .semibold)
-            : NSFont.systemFont(ofSize: 14.5, weight: .regular)
+            ? LeafTypography.bodyFont(family: preferences.bodyFontFamily, size: CGFloat(preferences.tableHeaderFontSize), weight: .semibold)
+            : LeafTypography.bodyFont(family: preferences.bodyFontFamily, size: CGFloat(preferences.tableBodyFontSize), weight: .regular)
         return [
             .font: font,
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: palette.primaryText,
             .paragraphStyle: style
         ]
     }
@@ -744,9 +795,16 @@ final class TableCellTextView: NSTextView {
     private static func renderAttributedString(
         for cell: TableCell,
         isHeader: Bool,
-        alignment: TableColumnAlignment
+        alignment: TableColumnAlignment,
+        preferences: EditorPreferences = .default,
+        palette: LeafThemePalette = LeafTheme.palette(for: .system)
     ) -> NSAttributedString {
-        let base = baseAttributes(isHeader: isHeader, alignment: alignment)
+        let base = baseAttributes(
+            isHeader: isHeader,
+            alignment: alignment,
+            preferences: preferences,
+            palette: palette
+        )
         let output = NSMutableAttributedString()
         for run in cell.runs {
             guard !run.text.isEmpty else { continue }
@@ -754,6 +812,7 @@ final class TableCellTextView: NSTextView {
             FlowTextView.applyInlineAttributes(
                 style: run.style,
                 linkDestination: run.linkDestination,
+                palette: palette,
                 to: &attrs
             )
             output.append(NSAttributedString(string: run.text, attributes: attrs))
@@ -781,6 +840,9 @@ final class TableRowView: NSView {
         }
     }
     private(set) var cellViews: [TableCellTextView] = []
+    var themePalette: LeafThemePalette = LeafTheme.palette(for: .system) {
+        didSet { needsDisplay = true }
+    }
 
     override var isFlipped: Bool { true }
 
@@ -859,11 +921,11 @@ final class TableRowView: NSView {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
 
         if isHeader {
-            context.setFillColor(NSColor.quaternaryLabelColor.withAlphaComponent(0.14).cgColor)
+            context.setFillColor(themePalette.headerTintBackground.cgColor)
             context.fill(bounds)
         }
 
-        let dividerColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        let dividerColor = themePalette.border.cgColor
         context.setFillColor(dividerColor)
 
         // Horizontal bottom divider (slightly stronger under header row)
@@ -949,6 +1011,8 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
 
     private let toolbarStripHeight: CGFloat = 30
     private let gridInset: CGFloat = 1
+    private var themePalette: LeafThemePalette = LeafTheme.palette(for: .system)
+    private var editorPreferences: EditorPreferences = .default
 
     init(block: Block) {
         self.blockID = block.id
@@ -976,10 +1040,30 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         fatalError("init(coder:) is unavailable")
     }
 
+    func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
+        themePalette = palette
+        editorPreferences = preferences
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.applyAppearanceColors()
+            for rowView in self.rowViews {
+                rowView.themePalette = palette
+                for cellView in rowView.cellViews {
+                    cellView.applyAppearance(palette: palette, preferences: preferences)
+                }
+            }
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         effectiveAppearance.performAsCurrentDrawingAppearance {
             self.applyAppearanceColors()
+            for rowView in self.rowViews {
+                for cellView in rowView.cellViews {
+                    cellView.insertionPointColor = self.themePalette.caretColor
+                    cellView.selectedTextAttributes = [.backgroundColor: self.themePalette.selectionFill]
+                }
+            }
         }
     }
 
@@ -1253,6 +1337,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         alignments: [TableColumnAlignment]
     ) -> TableRowView {
         let rowView = TableRowView(rowIndex: rowIndex, isHeader: rowIndex == 0)
+        rowView.themePalette = themePalette
         for (col, cell) in cells.enumerated() {
             let cellView = makeCellView(
                 rowIndex: rowIndex,
@@ -1278,7 +1363,9 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             columnIndex: columnIndex,
             isHeader: isHeader,
             alignment: alignment,
-            cell: cell
+            cell: cell,
+            palette: themePalette,
+            preferences: editorPreferences
         )
 
         cellView.onReplaceText = { [weak self] view, range, replacement in
@@ -1659,14 +1746,18 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     private func applyAppearanceColors() {
         gridContainer.layer?.borderWidth = isCrossBlockSelected ? 2.0 : 1.0
         gridContainer.layer?.borderColor = isCrossBlockSelected
-            ? NSColor.controlAccentColor.cgColor
-            : NSColor.separatorColor.withAlphaComponent(0.65).cgColor
-        gridContainer.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+            ? themePalette.accent.cgColor
+            : themePalette.border.cgColor
+        gridContainer.layer?.backgroundColor = themePalette.canvasBackground.cgColor
         crossBlockSelectionOverlay.isHidden = !isCrossBlockSelected
-        crossBlockSelectionOverlay.backgroundColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.32).cgColor
-        toolbarView.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.92).cgColor
-        toolbarView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        crossBlockSelectionOverlay.backgroundColor = themePalette.selectionFill.withAlphaComponent(0.32).cgColor
+        toolbarView.layer?.backgroundColor = themePalette.elevatedSurfaceBackground.cgColor
+        toolbarView.layer?.borderColor = themePalette.border.cgColor
+        for button in [addRowButton, deleteRowButton, addColumnButton, deleteColumnButton] {
+            button.contentTintColor = themePalette.secondaryText
+        }
         for rowView in rowViews {
+            rowView.themePalette = themePalette
             rowView.needsDisplay = true
         }
     }

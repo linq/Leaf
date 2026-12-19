@@ -49,7 +49,12 @@ final class ImagePropertiesPopoverModel {
 
 struct ImagePropertiesPopoverView: View {
     @Bindable var model: ImagePropertiesPopoverModel
+    var appearanceStore: AppearanceSettingsStore = .shared
     @FocusState private var focusedField: Field?
+
+    private var palette: LeafThemePalette {
+        appearanceStore.palette
+    }
 
     private enum Field {
         case alt
@@ -58,9 +63,11 @@ struct ImagePropertiesPopoverView: View {
 
     var body: some View {
         VStack(spacing: 9) {
+            let secondary = Color(nsColor: palette.secondaryText)
+            let accent = Color(nsColor: palette.accent)
             HStack(spacing: 8) {
                 Image(systemName: "text.below.photo")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
                     .frame(width: 15)
                 TextField("Alt text", text: $model.altText)
                     .textFieldStyle(.roundedBorder)
@@ -70,7 +77,7 @@ struct ImagePropertiesPopoverView: View {
 
             HStack(spacing: 8) {
                 Image(systemName: "photo")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
                     .frame(width: 15)
                 TextField("assets/image.png or https://…", text: $model.source)
                     .textFieldStyle(.roundedBorder)
@@ -80,7 +87,7 @@ struct ImagePropertiesPopoverView: View {
 
             HStack(spacing: 6) {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
                     .frame(width: 15)
 
                 ForEach(ImageData.scalePresets, id: \.self) { preset in
@@ -89,7 +96,7 @@ struct ImagePropertiesPopoverView: View {
                         model.scale = preset
                     }
                     .buttonStyle(.bordered)
-                    .tint(isSelected ? .accentColor : nil)
+                    .tint(isSelected ? accent : nil)
                     .controlSize(.small)
                 }
 
@@ -97,7 +104,7 @@ struct ImagePropertiesPopoverView: View {
 
                 Text(model.scalePercentLabel)
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
             }
 
             HStack(spacing: 6) {
@@ -120,6 +127,7 @@ struct ImagePropertiesPopoverView: View {
         }
         .padding(12)
         .frame(width: 320)
+        .tint(Color(nsColor: palette.accent))
         .onAppear {
             focusedField = model.source.isEmpty ? .source : .alt
         }

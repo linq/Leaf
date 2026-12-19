@@ -41,6 +41,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     private var lastContentWidth: CGFloat = 680
     private var lastRequestedPixelWidth: Int = 0
     private var lastRequestedPixelHeight: Int = 0
+    private var themePalette: LeafThemePalette = LeafTheme.palette(for: .system)
 
     private let imageFrameView = NSView()
     private let imageLayer = CALayer()
@@ -126,6 +127,13 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         reloadImageIfNeeded(forContentWidth: bounds.width > 0 ? bounds.width : lastContentWidth)
+    }
+
+    func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
+        themePalette = palette
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.applyAppearanceColors()
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -789,9 +797,9 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     private func updateMicroBarSelectionState() {
         for (preset, button) in scaleButtons {
             let active = ImageData.matchesPreset(imageData.scale, preset: preset)
-            button.contentTintColor = active ? .controlAccentColor : .secondaryLabelColor
+            button.contentTintColor = active ? themePalette.accent : themePalette.secondaryText
             button.layer?.backgroundColor = active
-                ? NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+                ? themePalette.accent.withAlphaComponent(0.16).cgColor
                 : NSColor.clear.cgColor
         }
     }
@@ -804,7 +812,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
             microBar.isHidden = false
             if animated && !reduceMotion {
                 NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.14
+                    ctx.duration = LeafMotion.compactDuration
                     microBar.animator().alphaValue = 1.0
                 }
             } else {
@@ -813,11 +821,11 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         } else {
             if animated && !reduceMotion {
                 NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.12
+                    ctx.duration = LeafMotion.dismissDuration
                     microBar.animator().alphaValue = 0.0
                 }, completionHandler: { [weak self] in
                     Task { @MainActor [weak self] in
-                        guard let self, !self.isSelected && !self.isPopoverPresented else { return }
+                        guard let self, (!self.isSelected && !self.isPopoverPresented) || self.isCrossBlockSelected else { return }
                         self.microBar.isHidden = true
                     }
                 })
@@ -834,17 +842,23 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         case .loaded:
             imageFrameView.layer?.backgroundColor = NSColor.clear.cgColor
         case .idle, .loading, .failed:
-            imageFrameView.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.75).cgColor
+            imageFrameView.layer?.backgroundColor = themePalette.surfaceBackground.cgColor
         }
         imageFrameView.layer?.borderWidth = highlighted ? 2.0 : 1.0
         imageFrameView.layer?.borderColor = highlighted
-            ? NSColor.controlAccentColor.cgColor
-            : NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+            ? themePalette.accent.cgColor
+            : themePalette.subtleBorder.cgColor
         crossBlockSelectionOverlay.isHidden = !isCrossBlockSelected
-        crossBlockSelectionOverlay.backgroundColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.35).cgColor
+        crossBlockSelectionOverlay.backgroundColor = themePalette.selectionFill.withAlphaComponent(0.35).cgColor
 
-        microBar.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.92).cgColor
-        microBar.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.65).cgColor
+        statusIconView.contentTintColor = themePalette.secondaryText
+        statusTitleLabel.textColor = themePalette.primaryText
+        statusDetailLabel.textColor = themePalette.secondaryText
+        captionLabel.textColor = themePalette.secondaryText
+        editButton.contentTintColor = themePalette.primaryText
+
+        microBar.layer?.backgroundColor = themePalette.elevatedSurfaceBackground.cgColor
+        microBar.layer?.borderColor = themePalette.border.cgColor
         updateMicroBarSelectionState()
     }
 

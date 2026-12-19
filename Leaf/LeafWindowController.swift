@@ -5,6 +5,7 @@ import SwiftUI
 
 private final class LeafWindowRootView: NSView {
     var onKeyEquivalent: ((NSEvent) -> Bool)?
+    var onEffectiveAppearanceChanged: (() -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if onKeyEquivalent?(event) == true {
@@ -12,19 +13,29 @@ private final class LeafWindowRootView: NSView {
         }
         return super.performKeyEquivalent(with: event)
     }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onEffectiveAppearanceChanged?()
+    }
 }
 
-final class LeafWindowController: NSWindowController, NSMenuItemValidation {
+final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     static let sidebarWidth: CGFloat = 244
-    static let sidebarAnimationDuration: TimeInterval = 0.15
+    static let sidebarAnimationDuration: TimeInterval = LeafMotion.standardDuration
 
     let canvasHost: EditorCanvasHost
     let sidebarModel: SidebarViewModel
     let sidebarToggleButton = NSButton()
     let workspaceCoordinator: WorkspaceCoordinator
+    let appearanceStore: AppearanceSettingsStore
 
     /// Optional test/automation override for Reduce Motion (falls back to canvasHost override, then macOS system setting).
-    var reduceMotionOverride: Bool?
+    var reduceMotionOverride: Bool? {
+        didSet {
+            sidebarModel.reduceMotionOverride = reduceMotionOverride ?? canvasHost.reduceMotionOverride
+        }
+    }
     /// Optional injectable document-switching handler; defaults to native NSDocumentController coordination.
     var onOpenDocumentURL: ((URL) -> Void)?
 
@@ -34,22 +45,30 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
 
     private let rootView = LeafWindowRootView()
     private let sidebarContainerView = NSVisualEffectView()
+    private let sidebarTintView = NSView()
     private let sidebarDividerView = NSView()
     private let sidebarHostingView: NSHostingView<SidebarView>
     private var sidebarWidthConstraint: NSLayoutConstraint?
     private var sidebarTransitionToken: UInt64 = 0
+    private var appearanceObserver: NotificationToken?
 
     init(
         session: EditorSession,
         documentURL: URL? = nil,
         workspaceCoordinator: WorkspaceCoordinator = .shared,
+        appearanceStore: AppearanceSettingsStore = .shared,
         onUserEdit: @escaping () -> Void,
         onUndoRedoApplied: (() -> Void)? = nil,
         onReloadExternalDiskVersion: (() -> Void)? = nil,
         onKeepCurrentEdits: (() -> Void)? = nil
     ) {
         self.workspaceCoordinator = workspaceCoordinator
-        self.canvasHost = EditorCanvasHost(session: session, onUserEdit: onUserEdit)
+        self.appearanceStore = appearanceStore
+        self.canvasHost = EditorCanvasHost(
+            session: session,
+            appearanceStore: appearanceStore,
+            onUserEdit: onUserEdit
+        )
         self.canvasHost.onUndoRedoApplied = onUndoRedoApplied
         self.canvasHost.onReloadExternalDiskVersion = onReloadExternalDiskVersion
         self.canvasHost.onKeepCurrentEdits = onKeepCurrentEdits
@@ -57,6 +76,7 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
         let workspaceStore = WorkspaceTreeStore(rootURL: session.workspaceURL)
         self.sidebarModel = SidebarViewModel(
             workspaceStore: workspaceStore,
+            appearanceStore: appearanceStore,
             activeDocumentURL: documentURL ?? session.documentURL
         )
         self.sidebarHostingView = NSHostingView(rootView: SidebarView(model: sidebarModel))
@@ -77,9 +97,12 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
         window.center()
 
         super.init(window: window)
+        window.delegate = self
 
         configureLayout()
         wireCallbacks()
+        observeAppearanceChanges()
+        applyWindowTheme()
         syncInitialOutlineAndDocumentState()
     }
 
@@ -89,8 +112,17 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
     }
 
     override func close() {
-        sidebarModel.workspaceStore.stopWatching()
+        performWindowTeardown()
         super.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        performWindowTeardown()
+    }
+
+    private func performWindowTeardown() {
+        sidebarModel.workspaceStore.stopWatching()
+        canvasHost.teardown()
     }
 
     // MARK: - Sidebar Presentation & Tab Switching
@@ -146,8 +178,8 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
                 ctx.allowsImplicitAnimation = true
                 // Expand uses subtle elastic spring settle; collapse uses non-overshooting ease-out so width never goes negative.
                 ctx.timingFunction = visible
-                    ? CAMediaTimingFunction(controlPoints: 0.22, 1.08, 0.36, 1.0)
-                    : CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    ? LeafMotion.springSettleTimingFunction
+                    : LeafMotion.easeOutTimingFunction
                 sidebarWidthConstraint?.animator().constant = targetWidth
                 sidebarContainerView.animator().alphaValue = visible ? 1 : 0
                 sidebarDividerView.animator().alphaValue = visible ? 1 : 0
@@ -354,12 +386,15 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
         sidebarContainerView.isHidden = true
         rootView.addSubview(sidebarContainerView)
 
+        sidebarTintView.translatesAutoresizingMaskIntoConstraints = false
+        sidebarTintView.wantsLayer = true
+        sidebarContainerView.addSubview(sidebarTintView)
+
         sidebarHostingView.translatesAutoresizingMaskIntoConstraints = false
         sidebarContainerView.addSubview(sidebarHostingView)
 
         sidebarDividerView.translatesAutoresizingMaskIntoConstraints = false
         sidebarDividerView.wantsLayer = true
-        sidebarDividerView.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
         sidebarDividerView.isHidden = true
         rootView.addSubview(sidebarDividerView)
 
@@ -377,6 +412,11 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
             sidebarContainerView.topAnchor.constraint(equalTo: rootView.topAnchor),
             sidebarContainerView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             widthConstraint,
+
+            sidebarTintView.leadingAnchor.constraint(equalTo: sidebarContainerView.leadingAnchor),
+            sidebarTintView.trailingAnchor.constraint(equalTo: sidebarContainerView.trailingAnchor),
+            sidebarTintView.topAnchor.constraint(equalTo: sidebarContainerView.topAnchor),
+            sidebarTintView.bottomAnchor.constraint(equalTo: sidebarContainerView.bottomAnchor),
 
             // Pin SwiftUI sidebar content at constant width to trailing edge so 150ms slide never squishes text.
             sidebarHostingView.trailingAnchor.constraint(equalTo: sidebarContainerView.trailingAnchor),
@@ -420,7 +460,25 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
     }
 
     private func updateSidebarToggleButtonState() {
-        sidebarToggleButton.contentTintColor = isSidebarVisible ? .controlAccentColor : .secondaryLabelColor
+        let palette = appearanceStore.palette
+        sidebarToggleButton.contentTintColor = isSidebarVisible ? palette.accent : palette.secondaryText
+    }
+
+    private func observeAppearanceChanges() {
+        appearanceObserver = appearanceStore.observeChanges { [weak self] in
+            self?.applyWindowTheme()
+        }
+    }
+
+    func applyWindowTheme() {
+        let palette = appearanceStore.palette
+        window?.appearance = palette.forcedAppearance
+        window?.backgroundColor = palette.canvasBackground
+        rootView.effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.sidebarTintView.layer?.backgroundColor = palette.sidebarTint.cgColor
+            self.sidebarDividerView.layer?.backgroundColor = palette.sidebarDivider.cgColor
+            self.updateSidebarToggleButtonState()
+        }
     }
 
     private func wireCallbacks() {
@@ -445,6 +503,9 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
         }
         rootView.onKeyEquivalent = { [weak self] event in
             self?.handleWindowKeyEquivalent(event) ?? false
+        }
+        rootView.onEffectiveAppearanceChanged = { [weak self] in
+            self?.applyWindowTheme()
         }
     }
 
