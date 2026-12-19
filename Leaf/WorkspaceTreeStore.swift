@@ -168,6 +168,9 @@ final class WorkspaceDirectoryWatcher: @unchecked Sendable {
                 if (eventFlag & rescanFlags) != 0 {
                     return true
                 }
+                if (eventFlag & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)) != 0 {
+                    continue
+                }
 
                 // Ignore events inside hidden subdirectories (e.g. `.git/`, `.DS_Store`).
                 let relativePath: String
@@ -198,13 +201,20 @@ final class WorkspaceDirectoryWatcher: @unchecked Sendable {
         }
     }
 
-    private let queue = DispatchQueue(label: "app.leaf.workspace-directory-watcher", qos: .utility)
+    private let queue: DispatchQueue
     private let stateLock = NSLock()
     private var stream: FSEventStreamRef?
     private var watchedPath: String?
 
+    init(queue: DispatchQueue = DispatchQueue(label: "app.leaf.workspace-directory-watcher", qos: .utility)) {
+        self.queue = queue
+    }
+
     func watch(rootURL: URL?, onChange: @escaping @Sendable () -> Void) {
         let targetPath = rootURL.map { WorkspaceDirectoryScanner.canonicalURL($0).path }
+        // Include changes made during the initial scan, even if the utility queue
+        // doesn't start the stream until after the scan has finished.
+        let since = FSEventsGetCurrentEventId()
         queue.async { [weak self] in
             guard let self else { return }
             let existing = self.readState()
@@ -262,7 +272,7 @@ final class WorkspaceDirectoryWatcher: @unchecked Sendable {
                 callback,
                 &context,
                 pathsToWatch,
-                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                since,
                 0.08,
                 flags
             ) else {
@@ -371,8 +381,6 @@ final class WorkspaceTreeStore {
             expandedFolderURLs = Set(preserveExpandedFolders.map { WorkspaceDirectoryScanner.canonicalURL($0) })
         }
 
-        refreshNow()
-
         if let canonical {
             watcher.watch(rootURL: canonical) { [weak self] in
                 Task { @MainActor [weak self] in
@@ -382,6 +390,7 @@ final class WorkspaceTreeStore {
         } else {
             stopWatching()
         }
+        refreshNow()
     }
 
     func stopWatching() {

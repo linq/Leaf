@@ -2894,6 +2894,24 @@ final class LeafIntegrationTests: XCTestCase {
         wc.close()
     }
 
+    func testWorkspaceWatcherDetectsFileCreatedBeforeStreamStarts() async throws {
+        let queue = DispatchQueue(label: "app.leaf.tests.delayed-watcher")
+        let watcher = WorkspaceDirectoryWatcher(queue: queue)
+        defer { watcher.stop() }
+        let changed = XCTestExpectation(description: "Creation during watcher startup")
+        queue.suspend()
+        do {
+            defer { queue.resume() }
+            watcher.watch(rootURL: tempDirectory) { changed.fulfill() }
+            let file = tempDirectory.appendingPathComponent("created-at-open.md")
+            try "# Created\n".write(to: file, atomically: true, encoding: .utf8)
+            // Simulate a busy utility queue so the write is already in the FSEvents journal.
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        let result = await XCTWaiter.fulfillment(of: [changed], timeout: 3)
+        XCTAssertEqual(result, .completed)
+    }
+
     func testWorkspaceTreeFiltersMarkdownSupportsExpandSwitchAndWatchesFileCreationAndDeletion() async throws {
         let workspaceDir = tempDirectory.appendingPathComponent("MyWorkspace", isDirectory: true)
         let notesDir = workspaceDir.appendingPathComponent("Notes", isDirectory: true)
