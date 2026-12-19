@@ -25,11 +25,14 @@ jobs:
           xcodebuild -version
           swift test --package-path LeafCore --force-resolved-versions
 
-      - name: Test the macOS app
+      # Measure the scroll budget with release optimizations. Keep the test host
+      # and its XCTest plugins separate from the universal package below.
+      - name: Test the macOS app (Release)
         run: |
           xcodebuild -project Leaf.xcodeproj -scheme Leaf \
-            -destination 'platform=macOS' -derivedDataPath DerivedData \
-            -disableAutomaticPackageResolution test
+            -destination 'platform=macOS' -derivedDataPath DerivedDataTests \
+            -configuration Release -disableAutomaticPackageResolution \
+            ONLY_ACTIVE_ARCH=YES ENABLE_TESTABILITY=YES test
 
       - name: Build and verify universal Release package
         run: |
