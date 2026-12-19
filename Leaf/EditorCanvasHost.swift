@@ -9,10 +9,12 @@ private final class FlippedCanvasDocumentView: NSView {
 
 /// Native AppKit hybrid canvas host projecting EditorSession's Flow Segments and Heavy Blocks
 /// into TextKit 2 views and standalone native Heavy Block views with 150ms interruptible Core Animation.
-final class EditorCanvasHost: NSView, NSPopoverDelegate {
+final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     let session: EditorSession
     let imagePipeline: ImageAssetPipeline
     var onUserEdit: (() -> Void)?
+    var onReloadExternalDiskVersion: (() -> Void)?
+    var onKeepCurrentEdits: (() -> Void)?
     var urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     /// Test hook to force Reduce Motion on or off; when `nil`, follows macOS accessibility setting.
     var reduceMotionOverride: Bool?
@@ -32,12 +34,20 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
         weak var imageView: ImageBlockView?
     }
 
-    private let scrollView = NSScrollView()
+    let scrollView = NSScrollView()
+    let sourceEditorView = SourceModeEditorView()
+    let externalChangeBanner = ExternalChangeBannerView()
     private let documentContainer = FlippedCanvasDocumentView()
+    private var renderedTopConstraint: NSLayoutConstraint?
+    private var sourceTopConstraint: NSLayoutConstraint?
     private(set) var canvasItems: [CanvasItem] = []
     private var mountedViews: [UUID: NSView] = [:]
     private(set) var lastLayoutUsedAnimation: Bool = false
     private(set) var lastAnimationDuration: TimeInterval = 0
+    private(set) var lastModeTransitionUsedAnimation: Bool = false
+    private(set) var lastModeTransitionDuration: TimeInterval = 0
+    private(set) var isExternalChangeBannerVisible: Bool = false
+    private var modeTransitionToken: UInt64 = 0
     private var linkPopoverSession: ActiveLinkPopover?
     private var imagePopoverSession: ActiveImagePopover?
 
@@ -52,6 +62,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     }
 
     var initialFocusView: NSView? {
+        if session.mode == .source {
+            return sourceEditorView.textView
+        }
         guard let firstItem = canvasItems.first, let view = mountedViews[firstItem.id] else {
             return nil
         }
@@ -90,7 +103,15 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
 
         registerForDraggedTypes([.fileURL, .png, .tiff])
         configureScrollView()
+        configureSourceModeAndBanner()
         reloadFromSession(caretPosition: session.selection?.focus, animated: false)
+        if session.mode == .source {
+            sourceEditorView.loadSourceText(session.sourceText, preservingScrollAndSelection: false)
+            scrollView.isHidden = true
+            scrollView.alphaValue = 0
+            sourceEditorView.isHidden = false
+            sourceEditorView.alphaValue = 1
+        }
     }
 
     @available(*, unavailable)
@@ -111,16 +132,258 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.isCommandSlash,
+           let first = window?.firstResponder as? NSView,
+           first.isDescendant(of: self) {
+            if isAnyTextViewComposing() || session.isComposing {
+                return true
+            }
+            toggleSourceMode(nil)
+            return true
+        }
         if event.isCommandOptionT,
            let first = window?.firstResponder as? NSView,
            first.isDescendant(of: self) {
-            if let textView = first as? NSTextView, textView.hasMarkedText() {
+            if isAnyTextViewComposing() || session.isComposing {
                 return super.performKeyEquivalent(with: event)
             }
             insertTable(nil)
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleSourceMode(_:)) {
+            menuItem.state = session.mode == .source ? .on : .off
+            return !session.isComposing && !isAnyTextViewComposing()
+        }
+        if menuItem.action == #selector(insertTable(_:)) || menuItem.action == #selector(editLink(_:)) {
+            return session.mode == .rendered && !session.isComposing && !isAnyTextViewComposing()
+        }
+        return true
+    }
+
+    private func isAnyTextViewComposing() -> Bool {
+        if sourceEditorView.textView.hasMarkedText() {
+            return true
+        }
+        if let firstTextView = window?.firstResponder as? NSTextView,
+           firstTextView.isDescendant(of: self),
+           firstTextView.hasMarkedText() {
+            return true
+        }
+        return false
+    }
+
+    @objc func toggleSourceMode(_ sender: Any?) {
+        setEditorMode(session.mode == .rendered ? .source : .rendered, animated: true)
+    }
+
+    func setEditorMode(_ targetMode: EditorMode, animated: Bool = true) {
+        guard session.mode != targetMode else { return }
+        guard !session.isComposing && !isAnyTextViewComposing() else { return }
+
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        let incomingView: NSView
+        let outgoingView: NSView
+
+        switch targetMode {
+        case .source:
+            session.setMode(.source)
+            sourceEditorView.loadSourceText(session.sourceText, preservingScrollAndSelection: false)
+            incomingView = sourceEditorView
+            outgoingView = scrollView
+
+        case .rendered:
+            _ = session.updateSourceText(sourceEditorView.textView.string)
+            session.setMode(.rendered)
+            reloadFromSession(
+                caretPosition: session.selection?.focus,
+                animated: false,
+                suppressImplicitAnimation: true
+            )
+            incomingView = scrollView
+            outgoingView = sourceEditorView
+        }
+
+        let useAnimation = animated && !shouldReduceMotion()
+        lastModeTransitionUsedAnimation = useAnimation
+        lastModeTransitionDuration = useAnimation ? Self.transitionDuration : 0
+
+        modeTransitionToken &+= 1
+        let token = modeTransitionToken
+
+        incomingView.isHidden = false
+
+        if useAnimation {
+            incomingView.alphaValue = 0
+            outgoingView.isHidden = false
+            outgoingView.alphaValue = 1
+
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = Self.transitionDuration
+                ctx.allowsImplicitAnimation = true
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                incomingView.animator().alphaValue = 1
+                outgoingView.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.modeTransitionToken == token else { return }
+                    outgoingView.isHidden = true
+                    outgoingView.alphaValue = 1
+                }
+            })
+        } else {
+            incomingView.alphaValue = 1
+            outgoingView.alphaValue = 1
+            outgoingView.isHidden = true
+        }
+
+        if let window {
+            switch targetMode {
+            case .source:
+                window.makeFirstResponder(sourceEditorView.textView)
+            case .rendered:
+                if let focusPos = session.selection?.focus {
+                    focusPositionIfNeeded(focusPos, forceResponderTransfer: true)
+                } else if let initial = initialFocusView {
+                    window.makeFirstResponder(initial)
+                }
+            }
+        }
+    }
+
+    func setExternalChangeBannerVisible(_ visible: Bool, animated: Bool = true) {
+        guard isExternalChangeBannerVisible != visible else { return }
+        isExternalChangeBannerVisible = visible
+
+        renderedTopConstraint?.isActive = false
+        sourceTopConstraint?.isActive = false
+
+        if visible {
+            externalChangeBanner.isHidden = false
+            renderedTopConstraint = scrollView.topAnchor.constraint(equalTo: externalChangeBanner.bottomAnchor)
+            sourceTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: externalChangeBanner.bottomAnchor)
+        } else {
+            renderedTopConstraint = scrollView.topAnchor.constraint(equalTo: topAnchor)
+            sourceTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: topAnchor)
+        }
+        renderedTopConstraint?.isActive = true
+        sourceTopConstraint?.isActive = true
+
+        let useAnimation = animated && !shouldReduceMotion()
+        if visible {
+            if useAnimation {
+                externalChangeBanner.alphaValue = 0
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = Self.transitionDuration
+                    ctx.allowsImplicitAnimation = true
+                    externalChangeBanner.animator().alphaValue = 1
+                    layoutSubtreeIfNeeded()
+                }
+            } else {
+                externalChangeBanner.alphaValue = 1
+                layoutSubtreeIfNeeded()
+            }
+        } else {
+            if useAnimation {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = Self.transitionDuration
+                    ctx.allowsImplicitAnimation = true
+                    externalChangeBanner.animator().alphaValue = 0
+                    layoutSubtreeIfNeeded()
+                }, completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isExternalChangeBannerVisible else { return }
+                        self.externalChangeBanner.isHidden = true
+                        self.externalChangeBanner.alphaValue = 1
+                    }
+                })
+            } else {
+                externalChangeBanner.isHidden = true
+                externalChangeBanner.alphaValue = 1
+                layoutSubtreeIfNeeded()
+            }
+        }
+    }
+
+    /// Reloads the session from external Markdown while preserving scroll offset and selection
+    /// (including range and table-cell selections) without stealing focus or animating layout.
+    func reloadPreservingViewportAndSelection(from markdown: String, documentURL: URL?) {
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        let hadFocusInCanvas = (window?.firstResponder as? NSView)?.isDescendant(of: self) ?? false
+
+        switch session.mode {
+        case .rendered:
+            let savedScrollOrigin = scrollView.contentView.bounds.origin
+            let selectionSnapshot = session.captureSelectionSnapshot()
+
+            session.load(markdown: markdown, documentURL: documentURL)
+            session.restoreSelection(from: selectionSnapshot)
+            reloadFromSession(caretPosition: nil, animated: false, suppressImplicitAnimation: true)
+            applySessionSelectionToRenderedViews(makeFirstResponder: hadFocusInCanvas)
+
+            // Restore vertical scroll origin after layout/selection sync so silent reload never jumps.
+            let maxY = max(0, documentContainer.frame.height - scrollView.contentSize.height)
+            let clampedY = max(0, min(savedScrollOrigin.y, maxY))
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+
+        case .source:
+            session.load(markdown: markdown, documentURL: documentURL)
+            sourceEditorView.loadSourceText(session.sourceText, preservingScrollAndSelection: true)
+            if hadFocusInCanvas {
+                let preservedScroll = sourceEditorView.currentScrollOrigin
+                window?.makeFirstResponder(sourceEditorView.textView)
+                sourceEditorView.restoreScrollOrigin(preservedScroll)
+            }
+        }
+    }
+
+    private func applySessionSelectionToRenderedViews(makeFirstResponder: Bool) {
+        if let cellSel = session.activeTableCellSelection,
+           let tableView = mountedViews[cellSel.blockID.rawValue] as? TableBlockView {
+            tableView.restoreCellSelection(
+                at: cellSel.coordinate,
+                utf16Range: cellSel.utf16Range,
+                makeFirstResponder: makeFirstResponder
+            )
+            return
+        }
+
+        guard let selection = session.selection else { return }
+        for item in canvasItems {
+            switch item {
+            case .flowSegment(let segment):
+                if segment.blocks.contains(where: { $0.id == selection.focus.blockID }),
+                   let flowView = mountedViews[segment.id] as? FlowTextView {
+                    flowView.restoreSelection(selection, makeFirstResponder: makeFirstResponder)
+                    return
+                }
+            case .heavyBlock(let block):
+                guard block.id == selection.focus.blockID else { continue }
+                if let codeView = mountedViews[item.id] as? CodeBlockView {
+                    let lower: Int
+                    let upper: Int
+                    if selection.anchor.blockID == block.id {
+                        lower = min(selection.anchor.utf16Offset, selection.focus.utf16Offset)
+                        upper = max(selection.anchor.utf16Offset, selection.focus.utf16Offset)
+                    } else {
+                        lower = selection.focus.utf16Offset
+                        upper = selection.focus.utf16Offset
+                    }
+                    codeView.restoreSelection(utf16Range: lower..<upper, makeFirstResponder: makeFirstResponder)
+                } else if makeFirstResponder, let heavyView = mountedViews[item.id] as? HeavyBlockViewProtocol {
+                    heavyView.focusFromAbove()
+                }
+                return
+            }
+        }
     }
 
     @objc func insertTable(_ sender: Any?) {
@@ -133,7 +396,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
         onUserEdit?()
     }
 
-    func reloadFromSession(caretPosition: DocumentPosition? = nil, animated: Bool = false) {
+    func reloadFromSession(
+        caretPosition: DocumentPosition? = nil,
+        animated: Bool = false,
+        suppressImplicitAnimation: Bool = false
+    ) {
         let previousIDs = canvasItems.map(\.id)
         let newItems = session.canvasProjection.items
         let newIDSet = Set(newItems.map(\.id))
@@ -179,7 +446,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
 
         canvasItems = newItems
         let structureChanged = previousIDs != newItems.map(\.id)
-        let shouldAnimate = animated || (!previousIDs.isEmpty && (structureChanged || hasMountedHeightChange()))
+        let shouldAnimate = !suppressImplicitAnimation && (animated || (!previousIDs.isEmpty && (structureChanged || hasMountedHeightChange())))
         layoutCanvasItems(animated: shouldAnimate, newlyInserted: newlyInserted)
 
         if let caretPosition {
@@ -198,14 +465,59 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate {
         scrollView.borderType = .noBorder
         addSubview(scrollView)
 
+        let topConstraint = scrollView.topAnchor.constraint(equalTo: topAnchor)
+        renderedTopConstraint = topConstraint
         NSLayoutConstraint.activate([
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: topAnchor),
+            topConstraint,
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
         scrollView.documentView = documentContainer
+    }
+
+    private func configureSourceModeAndBanner() {
+        sourceEditorView.translatesAutoresizingMaskIntoConstraints = false
+        sourceEditorView.isHidden = true
+        sourceEditorView.onSourceTextChanged = { [weak self] text in
+            guard let self else { return }
+            if self.session.updateSourceText(text) {
+                self.onUserEdit?()
+            }
+        }
+        sourceEditorView.onComposingChanged = { [weak self] composing in
+            self?.session.setComposing(composing)
+        }
+        sourceEditorView.highlightSpansProvider = { [weak self] in
+            self?.session.sourceHighlightSpans() ?? []
+        }
+        addSubview(sourceEditorView)
+
+        let srcTopConstraint = sourceEditorView.topAnchor.constraint(equalTo: topAnchor)
+        sourceTopConstraint = srcTopConstraint
+        NSLayoutConstraint.activate([
+            sourceEditorView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            sourceEditorView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            srcTopConstraint,
+            sourceEditorView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        externalChangeBanner.translatesAutoresizingMaskIntoConstraints = false
+        externalChangeBanner.isHidden = true
+        externalChangeBanner.onReloadDiskVersion = { [weak self] in
+            self?.onReloadExternalDiskVersion?()
+        }
+        externalChangeBanner.onKeepCurrentEdits = { [weak self] in
+            self?.onKeepCurrentEdits?()
+        }
+        addSubview(externalChangeBanner)
+
+        NSLayoutConstraint.activate([
+            externalChangeBanner.leadingAnchor.constraint(equalTo: leadingAnchor),
+            externalChangeBanner.trailingAnchor.constraint(equalTo: trailingAnchor),
+            externalChangeBanner.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor)
+        ])
     }
 
     // MARK: - View Factories

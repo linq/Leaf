@@ -320,6 +320,21 @@ public struct DocumentSelection: Equatable, Hashable, Sendable {
     }
 }
 
+/// Structural selection snapshot resilient to full document re-parses (where BlockIDs regenerate).
+public enum SelectionSnapshot: Equatable, Hashable, Sendable {
+    case text(
+        anchorBlockIndex: Int,
+        anchorUTF16Offset: Int,
+        focusBlockIndex: Int,
+        focusUTF16Offset: Int
+    )
+    case tableCell(
+        blockIndex: Int,
+        coordinate: TableCellCoordinate,
+        utf16Range: Range<Int>
+    )
+}
+
 public struct FlowSegment: Identifiable, Equatable, Sendable {
     public let id: UUID
     public var blocks: [Block]

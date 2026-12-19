@@ -724,6 +724,27 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         }
     }
 
+    func restoreSelection(_ selection: DocumentSelection, makeFirstResponder: Bool) {
+        let startOffset = currentSegment.segmentUTF16Offset(for: selection.anchor)
+        let endOffset = currentSegment.segmentUTF16Offset(for: selection.focus)
+        let targetRange: NSRange
+        if let a = startOffset, let f = endOffset {
+            targetRange = NSRange(location: min(a, f), length: abs(f - a))
+        } else if let f = endOffset {
+            targetRange = NSRange(location: f, length: 0)
+        } else {
+            targetRange = NSRange(location: 0, length: 0)
+        }
+
+        modelSyncDepth += 1
+        defer { modelSyncDepth -= 1 }
+        if makeFirstResponder {
+            window?.makeFirstResponder(self)
+        }
+        setSelectedRange(targetRange)
+        updateTypingAttributes(for: selection.focus.blockID, in: currentSegment)
+    }
+
     override func moveUp(_ sender: Any?) {
         let sel = selectedRange()
         if !hasMarkedText() && sel.length == 0 && isCaretOnFirstVisualLine(at: sel.location) {

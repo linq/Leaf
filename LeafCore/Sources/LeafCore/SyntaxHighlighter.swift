@@ -864,13 +864,49 @@ public enum SyntaxHighlighter {
         var spans: [SyntaxHighlightSpan] = []
         var i = 0
         let n = u.count
+        var activeFenceChar: UInt16?
+        var activeFenceLength = 0
 
         while i < n {
             let lineEnd = scanToLineEnd(u, from: i)
             var j = i
             while j < lineEnd && isSpaceOrTab(u[j]) { j += 1 }
 
-            // ATX Heading
+            // Fenced code block open/close (` ``` ` or `~~~`)
+            if j < lineEnd && (u[j] == ascii("`") || u[j] == ascii("~")) {
+                let ch = u[j]
+                var k = j
+                while k < lineEnd && u[k] == ch { k += 1 }
+                let runLen = k - j
+                if runLen >= 3 {
+                    if let fenceChar = activeFenceChar {
+                        if ch == fenceChar && runLen >= activeFenceLength {
+                            var trailing = k
+                            while trailing < lineEnd && isSpaceOrTab(u[trailing]) { trailing += 1 }
+                            if trailing == lineEnd {
+                                spans.append(SyntaxHighlightSpan(utf16Range: j..<lineEnd, kind: .comment))
+                                activeFenceChar = nil
+                                activeFenceLength = 0
+                                i = skipLineBreak(u, at: lineEnd)
+                                continue
+                            }
+                        }
+                    } else {
+                        spans.append(SyntaxHighlightSpan(utf16Range: j..<lineEnd, kind: .comment))
+                        activeFenceChar = ch
+                        activeFenceLength = runLen
+                        i = skipLineBreak(u, at: lineEnd)
+                        continue
+                    }
+                }
+            }
+
+            if activeFenceChar != nil {
+                i = skipLineBreak(u, at: lineEnd)
+                continue
+            }
+
+            // ATX Heading (`# ` through `###### `)
             if j < lineEnd && u[j] == ascii("#") {
                 var h = j
                 while h < lineEnd && u[h] == ascii("#") && h - j < 6 { h += 1 }
@@ -881,25 +917,43 @@ public enum SyntaxHighlighter {
                 }
             }
 
-            // Blockquote or fence line
-            if j < lineEnd && (u[j] == ascii(">") || (j + 2 < lineEnd && u[j] == ascii("`") && u[j + 1] == ascii("`") && u[j + 2] == ascii("`"))) {
+            // Thematic break (`---`, `***`, `___`)
+            if isMarkdownThematicBreak(u, from: j, to: lineEnd) {
                 spans.append(SyntaxHighlightSpan(utf16Range: j..<lineEnd, kind: .comment))
                 i = skipLineBreak(u, at: lineEnd)
                 continue
             }
 
-            // Inline constructs on this line: `code`, **bold**
+            // Blockquote (`>...`)
+            if j < lineEnd && u[j] == ascii(">") {
+                spans.append(SyntaxHighlightSpan(utf16Range: j..<lineEnd, kind: .comment))
+                i = skipLineBreak(u, at: lineEnd)
+                continue
+            }
+
+            // List item / task item prefix (`- `, `* `, `+ `, `1. `, `- [ ] `, `- [x] `)
+            if let markerEnd = scanMarkdownListMarker(u, from: j, to: lineEnd) {
+                spans.append(SyntaxHighlightSpan(utf16Range: j..<markerEnd, kind: .property))
+                j = markerEnd
+            }
+
+            // Inline constructs on this line: `code`, **bold**, *italic*, ~~strike~~, ![alt](url), [text](url)
             while j < lineEnd {
-                if u[j] == ascii("`") {
+                let c = u[j]
+
+                // Inline code: `...`
+                if c == ascii("`") {
                     var k = j + 1
                     while k < lineEnd && u[k] != ascii("`") { k += 1 }
-                    if k < lineEnd {
+                    if k < lineEnd && k > j + 1 {
                         spans.append(SyntaxHighlightSpan(utf16Range: j..<(k + 1), kind: .string))
                         j = k + 1
                         continue
                     }
                 }
-                if j + 1 < lineEnd && u[j] == ascii("*") && u[j + 1] == ascii("*") {
+
+                // Bold: **...**
+                if j + 1 < lineEnd && c == ascii("*") && u[j + 1] == ascii("*") {
                     var k = j + 2
                     while k + 1 < lineEnd && !(u[k] == ascii("*") && u[k + 1] == ascii("*")) {
                         k += 1
@@ -910,12 +964,104 @@ public enum SyntaxHighlighter {
                         continue
                     }
                 }
+
+                // Italic: *...*
+                if c == ascii("*") && (j + 1 < lineEnd && u[j + 1] != ascii("*") && !isSpaceOrTab(u[j + 1])) {
+                    var k = j + 1
+                    while k < lineEnd && u[k] != ascii("*") { k += 1 }
+                    if k < lineEnd && k > j + 1 && !isSpaceOrTab(u[k - 1]) {
+                        spans.append(SyntaxHighlightSpan(utf16Range: j..<(k + 1), kind: .attribute))
+                        j = k + 1
+                        continue
+                    }
+                }
+
+                // Strikethrough: ~~...~~
+                if j + 1 < lineEnd && c == ascii("~") && u[j + 1] == ascii("~") {
+                    var k = j + 2
+                    while k + 1 < lineEnd && !(u[k] == ascii("~") && u[k + 1] == ascii("~")) {
+                        k += 1
+                    }
+                    if k + 1 < lineEnd && k > j + 2 {
+                        spans.append(SyntaxHighlightSpan(utf16Range: j..<(k + 2), kind: .comment))
+                        j = k + 2
+                        continue
+                    }
+                }
+
+                // Link / Image: [text](url) or ![alt](url)
+                if c == ascii("[") || (c == ascii("!") && j + 1 < lineEnd && u[j + 1] == ascii("[")) {
+                    let bracketStart = c == ascii("!") ? j + 1 : j
+                    var closeBracket = bracketStart + 1
+                    while closeBracket < lineEnd && u[closeBracket] != ascii("]") {
+                        if u[closeBracket] == ascii("\\") && closeBracket + 1 < lineEnd {
+                            closeBracket += 2
+                            continue
+                        }
+                        closeBracket += 1
+                    }
+                    if closeBracket + 1 < lineEnd && u[closeBracket] == ascii("]") && u[closeBracket + 1] == ascii("(") {
+                        var closeParen = closeBracket + 2
+                        while closeParen < lineEnd && u[closeParen] != ascii(")") {
+                            closeParen += 1
+                        }
+                        if closeParen < lineEnd {
+                            spans.append(SyntaxHighlightSpan(utf16Range: j..<(closeBracket + 1), kind: .type))
+                            spans.append(SyntaxHighlightSpan(utf16Range: (closeBracket + 1)..<(closeParen + 1), kind: .number))
+                            j = closeParen + 1
+                            continue
+                        }
+                    }
+                }
+
                 j += 1
             }
 
             i = skipLineBreak(u, at: lineEnd)
         }
         return spans
+    }
+
+    private static func isMarkdownThematicBreak(_ u: [UInt16], from start: Int, to end: Int) -> Bool {
+        guard start < end else { return false }
+        let ch = u[start]
+        guard ch == ascii("-") || ch == ascii("*") || ch == ascii("_") else { return false }
+        var count = 0
+        var k = start
+        while k < end {
+            if u[k] == ch {
+                count += 1
+            } else if !isSpaceOrTab(u[k]) {
+                return false
+            }
+            k += 1
+        }
+        return count >= 3
+    }
+
+    private static func scanMarkdownListMarker(_ u: [UInt16], from start: Int, to end: Int) -> Int? {
+        guard start < end else { return nil }
+        var markerEnd: Int?
+        let c = u[start]
+        if (c == ascii("-") || c == ascii("*") || c == ascii("+")) && start + 1 < end && isSpaceOrTab(u[start + 1]) {
+            markerEnd = start + 2
+        } else if isDigit(c) {
+            var k = start
+            while k < end && isDigit(u[k]) { k += 1 }
+            if k + 1 < end && (u[k] == ascii(".") || u[k] == ascii(")")) && isSpaceOrTab(u[k + 1]) {
+                markerEnd = k + 2
+            }
+        }
+        guard var pos = markerEnd else { return nil }
+        // Optional GFM task marker `[ ] ` / `[x] ` / `[X] `
+        if pos + 3 < end &&
+            u[pos] == ascii("[") &&
+            (u[pos + 1] == ascii(" ") || u[pos + 1] == ascii("x") || u[pos + 1] == ascii("X")) &&
+            u[pos + 2] == ascii("]") &&
+            isSpaceOrTab(u[pos + 3]) {
+            pos += 4
+        }
+        return pos
     }
 
     // MARK: - Low-level UTF-16 Helpers

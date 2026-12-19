@@ -856,6 +856,25 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         target.setSelectedRange(NSRange(location: offset, length: 0))
     }
 
+    func restoreCellSelection(
+        at coordinate: TableCellCoordinate,
+        utf16Range: Range<Int>,
+        makeFirstResponder: Bool
+    ) {
+        guard let target = cellView(at: coordinate) else { return }
+        activeCell = coordinate
+        isFocused = makeFirstResponder
+        updateToolbarState(animated: false)
+        updateToolbarControls()
+        if makeFirstResponder {
+            window?.makeFirstResponder(target)
+        }
+        let totalLen = (target.string as NSString).length
+        let lower = max(0, min(utf16Range.lowerBound, totalLen))
+        let upper = max(lower, min(utf16Range.upperBound, totalLen))
+        target.setSelectedRange(NSRange(location: lower, length: upper - lower))
+    }
+
     func cellView(at coordinate: TableCellCoordinate) -> TableCellTextView? {
         guard coordinate.row >= 0 && coordinate.row < rowViews.count else { return nil }
         let rowView = rowViews[coordinate.row]

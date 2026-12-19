@@ -1704,4 +1704,314 @@ final class LeafIntegrationTests: XCTestCase {
             .image(ImageData(source: "assets/outside-pic.png"))
         )
     }
+
+    func testSourceModeCrossfadeTransitionSyntaxHighlightingAndRoundTripSliceRefresh() throws {
+        let original = """
+        #   Kept Heading  ###
+
+        Initial body paragraph.
+
+        * untouched *item*
+        """ + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("source-mode.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+        defer { document.close() }
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 640)
+        host.layoutSubtreeIfNeeded()
+
+        let flowView = host.flowTextViews[0]
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+
+        // Edit only the middle paragraph in Rendered Mode
+        let paraEnd = ("Kept Heading\nInitial body paragraph." as NSString).length
+        flowView.setSelectedRange(NSRange(location: paraEnd, length: 0))
+        flowView.insertText(" Edited", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(document.session.hasDirtyBlocks)
+        XCTAssertTrue(document.isDocumentEdited)
+
+        let expectedDirtyMarkdown = """
+        #   Kept Heading  ###
+
+        Initial body paragraph. Edited
+
+        * untouched *item*
+        """ + "\n"
+
+        // Cmd+/ toggles into Source Mode with 150ms crossfade when Reduce Motion is off
+        host.reduceMotionOverride = false
+        guard let cmdSlash = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "/",
+            charactersIgnoringModifiers: "/",
+            isARepeat: false,
+            keyCode: 44
+        ) else {
+            return XCTFail("Expected synthetic Cmd+/ NSEvent")
+        }
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdSlash))
+        XCTAssertEqual(document.session.mode, .source)
+        XCTAssertTrue(host.lastModeTransitionUsedAnimation)
+        XCTAssertEqual(host.lastModeTransitionDuration, 0.15, accuracy: 0.001)
+        XCTAssertFalse(host.sourceEditorView.isHidden)
+        XCTAssertTrue(window.firstResponder === host.sourceEditorView.textView)
+
+        // Source Mode displays exact Dirty-Block serialized Markdown
+        XCTAssertEqual(host.sourceEditorView.textView.string, expectedDirtyMarkdown)
+
+        // Verify lightweight pure-Swift Markdown lexical coloring on Source Mode textStorage
+        let sourceAttr = host.sourceEditorView.textView.attributedString()
+        let headingColor = sourceAttr.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(headingColor, SyntaxTokenColors.color(for: .keyword))
+
+        // Menu validation reflects active Source Mode
+        let toggleMenuItem = NSMenuItem(
+            title: "Source Mode",
+            action: #selector(EditorCanvasHost.toggleSourceMode(_:)),
+            keyEquivalent: "/"
+        )
+        XCTAssertTrue(wc.validateMenuItem(toggleMenuItem))
+        XCTAssertEqual(toggleMenuItem.state, .on)
+
+        // Active IME composition in Source Mode must block Cmd+/ and View menu toggle so marked text is never dropped
+        let sourceTextView = host.sourceEditorView.textView
+        sourceTextView.setSelectedRange(NSRange(location: 0, length: 0))
+        sourceTextView.setMarkedText(
+            "nihao",
+            selectedRange: NSRange(location: 5, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(sourceTextView.hasMarkedText())
+        XCTAssertFalse(wc.validateMenuItem(toggleMenuItem))
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdSlash))
+        XCTAssertEqual(document.session.mode, .source)
+        host.toggleSourceMode(nil)
+        XCTAssertEqual(document.session.mode, .source)
+        XCTAssertTrue(sourceTextView.hasMarkedText())
+        sourceTextView.unmarkText()
+        XCTAssertFalse(sourceTextView.hasMarkedText())
+        XCTAssertTrue(wc.validateMenuItem(toggleMenuItem))
+
+        // Edit raw Markdown in Source Mode using Setext heading + `+` list marker + inline code
+        let editedRaw = "Setext Heading\n==============\n\nBody with `code`.\n\n+ kept plus item\n"
+        sourceTextView.setSelectedRange(
+            NSRange(location: 0, length: (sourceTextView.string as NSString).length)
+        )
+        sourceTextView.insertText(editedRaw, replacementRange: sourceTextView.selectedRange())
+        XCTAssertEqual(document.session.sourceText, editedRaw)
+        XCTAssertEqual(document.session.serializeMarkdown(), editedRaw)
+
+        // With Reduce Motion enabled, Cmd+/ returns synchronously to Rendered Mode, re-parses, refreshes raw slices, and clears dirty flags
+        host.reduceMotionOverride = true
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdSlash))
+        XCTAssertEqual(document.session.mode, .rendered)
+        XCTAssertFalse(host.lastModeTransitionUsedAnimation)
+        XCTAssertEqual(host.lastModeTransitionDuration, 0)
+        XCTAssertFalse(host.lastLayoutUsedAnimation)
+        XCTAssertTrue(host.sourceEditorView.isHidden)
+        XCTAssertFalse(host.scrollView.isHidden)
+        XCTAssertFalse(document.session.hasDirtyBlocks)
+        XCTAssertTrue(document.session.blocks.allSatisfy { !$0.isDirty })
+        XCTAssertTrue(document.isDocumentEdited, "Unsaved Source Mode edits must remain marked edited for NSDocument")
+
+        let renderedFlow = host.flowTextViews[0]
+        XCTAssertEqual(renderedFlow.string, "Setext Heading\nBody with code.\nkept plus item")
+
+        // Editing only the middle paragraph afterward keeps refreshed Setext heading and `+` list marker verbatim
+        let bodyEnd = ("Setext Heading\nBody with code." as NSString).length
+        renderedFlow.setSelectedRange(NSRange(location: bodyEnd, length: 0))
+        renderedFlow.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(
+            document.session.serializeMarkdown(),
+            "Setext Heading\n==============\n\nBody with `code`.!\n\n+ kept plus item\n"
+        )
+    }
+
+    func testNativeAutosaveVersionsAndCleanExternalModificationSilentlyReloadsPreservingViewport() throws {
+        XCTAssertTrue(LeafDocument.autosavesInPlace)
+        XCTAssertTrue(LeafDocument.preservesVersions)
+
+        let paragraphs = (1...24).map { "Paragraph \($0) with enough body copy to make the document comfortably scrollable inside the editor canvas." }
+        let original = "# Long Document\n\n" + paragraphs.joined(separator: "\n\n") + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("autosave-reload.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+        defer { document.close() }
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 320)
+        host.layoutSubtreeIfNeeded()
+
+        // 1. Safe autosave-in-place (`writeSafely`) writes via temp staging URL, keeps `session.documentURL`
+        //    pointing at the final destination URL, clears dirty flags, and does NOT trigger false external reload.
+        let flowView = host.flowTextViews[0]
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+        flowView.setSelectedRange(NSRange(location: ("Long Document" as NSString).length, length: 0))
+        flowView.insertText(" V1", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(document.session.hasDirtyBlocks)
+
+        try document.writeSafely(
+            to: fileURL,
+            ofType: "net.daringfireball.markdown",
+            for: .autosaveInPlaceOperation
+        )
+        document.updateChangeCount(.changeAutosaved)
+        XCTAssertEqual(document.session.documentURL?.standardizedFileURL, fileURL.standardizedFileURL)
+        XCTAssertFalse(document.session.hasDirtyBlocks)
+        XCTAssertFalse(document.hasUnautosavedChanges)
+        XCTAssertEqual(document.checkForExternalDocumentChange(), .noChange)
+        XCTAssertFalse(document.hasExternalChangeConflict)
+
+        // 2. Scroll down, select a non-empty range in block 6, and move first responder outside canvas;
+        //    simulate external `git checkout` / atomic write while clean.
+        host.reduceMotionOverride = false
+        let targetScrollY: CGFloat = 180
+        host.scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetScrollY))
+        host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+        let block6ID = document.session.blocks[6].id
+        document.session.setSelection(
+            DocumentSelection(
+                anchor: DocumentPosition(blockID: block6ID, utf16Offset: 10),
+                focus: DocumentPosition(blockID: block6ID, utf16Offset: 20)
+            )
+        )
+        // Move focus away from the canvas to verify silent reload does NOT steal focus.
+        XCTAssertTrue(window.makeFirstResponder(window))
+
+        var updatedParagraphs = paragraphs
+        updatedParagraphs[0] = "Paragraph 1 updated externally by git checkout."
+        let externalMarkdown = "# Long Document V2\n\n" + updatedParagraphs.joined(separator: "\n\n") + "\n"
+        try externalMarkdown.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        // Trigger NSFilePresenter callback and verify automatic debounced silent reload
+        document.presentedItemDidChange()
+        let reloadedExpectation = expectation(description: "Silent auto-reload completes")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            reloadedExpectation.fulfill()
+        }
+        wait(for: [reloadedExpectation], timeout: 1.0)
+
+        XCTAssertFalse(document.hasExternalChangeConflict)
+        XCTAssertFalse(host.isExternalChangeBannerVisible)
+        XCTAssertFalse(host.lastLayoutUsedAnimation, "Silent reload should not animate layout")
+        XCTAssertTrue(window.firstResponder === window, "Silent reload must not steal focus")
+        XCTAssertEqual(document.session.blocks[0].plainText, "Long Document V2")
+        XCTAssertEqual(document.session.blocks[1].plainText, "Paragraph 1 updated externally by git checkout.")
+        XCTAssertEqual(host.scrollView.contentView.bounds.origin.y, targetScrollY, accuracy: 2.0)
+        let reloadedBlock6ID = document.session.blocks[6].id
+        XCTAssertEqual(
+            document.session.selection,
+            DocumentSelection(
+                anchor: DocumentPosition(blockID: reloadedBlock6ID, utf16Offset: 10),
+                focus: DocumentPosition(blockID: reloadedBlock6ID, utf16Offset: 20)
+            )
+        )
+        let reloadedFlow = host.flowTextViews[0]
+        XCTAssertEqual(reloadedFlow.selectedRange().length, 10)
+
+        // 3. Clean external modification while in Source Mode also silently reloads and preserves selection & mode.
+        host.setEditorMode(.source, animated: false)
+        host.sourceEditorView.textView.setSelectedRange(NSRange(location: 25, length: 6))
+        let externalV3 = "# Long Document V3\n\n" + updatedParagraphs.joined(separator: "\n\n") + "\n"
+        try externalV3.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        XCTAssertEqual(document.checkForExternalDocumentChange(), .reloadedSilently)
+        XCTAssertEqual(document.session.mode, .source)
+        XCTAssertEqual(host.sourceEditorView.textView.string, externalV3)
+        XCTAssertEqual(host.sourceEditorView.currentSelectedRange, NSRange(location: 25, length: 6))
+    }
+
+    func testExternalModificationWithUnsavedEditsShowsNonBlockingBannerAndResolvesKeepOrReload() throws {
+        let original = "# Draft\n\nOriginal paragraph.\n"
+        let fileURL = tempDirectory.appendingPathComponent("conflict.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+        defer { document.close() }
+
+        guard let wc = document.windowControllers.first as? LeafWindowController else {
+            return XCTFail("Expected LeafWindowController")
+        }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 500)
+        host.layoutSubtreeIfNeeded()
+
+        // Make unsaved local edits
+        let flowView = host.flowTextViews[0]
+        let endOffset = (flowView.string as NSString).length
+        flowView.setSelectedRange(NSRange(location: endOffset, length: 0))
+        flowView.insertText(" Local edit.", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(document.isDocumentEdited)
+        XCTAssertEqual(document.session.serializeMarkdown(), "# Draft\n\nOriginal paragraph. Local edit.\n")
+
+        // External tool modifies the file on disk while document has unsaved changes
+        let externalV1 = "# Draft\n\nDisk version from git checkout.\n"
+        try externalV1.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        XCTAssertEqual(document.checkForExternalDocumentChange(), .conflictDetected)
+        XCTAssertTrue(document.hasExternalChangeConflict)
+        XCTAssertTrue(host.isExternalChangeBannerVisible)
+        XCTAssertFalse(host.externalChangeBanner.isHidden)
+        // Local edits must remain untouched (non-blocking conflict prompt)
+        XCTAssertEqual(document.session.serializeMarkdown(), "# Draft\n\nOriginal paragraph. Local edit.\n")
+
+        // Implicit background autosave must defer (not clobber external disk file) while conflict banner is unresolved
+        let autosaveDeferredExpectation = expectation(description: "Implicit autosave deferred during conflict")
+        document.autosave(withImplicitCancellability: true) { error in
+            let nsError = error as NSError?
+            XCTAssertEqual(nsError?.domain, NSCocoaErrorDomain)
+            XCTAssertEqual(nsError?.code, NSUserCancelledError)
+            autosaveDeferredExpectation.fulfill()
+        }
+        wait(for: [autosaveDeferredExpectation], timeout: 1.0)
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), externalV1)
+
+        // Action 1: Click "保留当前编辑" — dismisses banner, preserves local edits, acknowledges externalV1
+        host.externalChangeBanner.keepButton.performClick(nil)
+        XCTAssertFalse(document.hasExternalChangeConflict)
+        XCTAssertFalse(host.isExternalChangeBannerVisible)
+        XCTAssertTrue(document.isDocumentEdited)
+        XCTAssertEqual(document.session.serializeMarkdown(), "# Draft\n\nOriginal paragraph. Local edit.\n")
+        XCTAssertEqual(document.checkForExternalDocumentChange(), .noChange)
+
+        // A newer external change on disk re-surfaces the conflict banner
+        let externalV2 = "# Draft\n\nNewer disk version from collaborator.\n"
+        try externalV2.write(to: fileURL, atomically: true, encoding: .utf8)
+        XCTAssertEqual(document.checkForExternalDocumentChange(), .conflictDetected)
+        XCTAssertTrue(document.hasExternalChangeConflict)
+        XCTAssertTrue(host.isExternalChangeBannerVisible)
+
+        // Action 2: Click "加载磁盘版本" — loads latest disk version, clears dirty state and hides banner
+        host.externalChangeBanner.reloadButton.performClick(nil)
+        XCTAssertFalse(document.hasExternalChangeConflict)
+        XCTAssertFalse(host.isExternalChangeBannerVisible)
+        XCTAssertFalse(document.isDocumentEdited)
+        XCTAssertFalse(document.session.hasDirtyBlocks)
+        XCTAssertEqual(document.session.serializeMarkdown(), externalV2)
+        XCTAssertEqual(host.flowTextViews[0].string, "Draft\nNewer disk version from collaborator.")
+    }
 }

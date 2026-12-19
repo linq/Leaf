@@ -51,9 +51,16 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileMenu.addItem(withTitle: "Save…", action: #selector(NSDocument.save(_:)), keyEquivalent: "s")
-        let saveAs = fileMenu.addItem(withTitle: "Save As…", action: #selector(NSDocument.saveAs(_:)), keyEquivalent: "S")
-        saveAs.keyEquivalentModifierMask = [.command, .shift]
-        fileMenu.addItem(withTitle: "Revert to Saved", action: #selector(NSDocument.revertToSaved(_:)), keyEquivalent: "")
+        let duplicate = fileMenu.addItem(withTitle: "Duplicate", action: #selector(NSDocument.duplicate(_:)), keyEquivalent: "S")
+        duplicate.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(withTitle: "Rename…", action: #selector(NSDocument.rename(_:)), keyEquivalent: "")
+        fileMenu.addItem(withTitle: "Move To…", action: #selector(NSDocument.move(_:)), keyEquivalent: "")
+        let revertMenuItem = NSMenuItem(title: "Revert To", action: nil, keyEquivalent: "")
+        let revertSubmenu = NSMenu(title: "Revert To")
+        revertSubmenu.addItem(withTitle: "Last Saved", action: #selector(NSDocument.revertToSaved(_:)), keyEquivalent: "")
+        revertSubmenu.addItem(withTitle: "Browse All Versions…", action: #selector(NSDocument.browseVersions(_:)), keyEquivalent: "")
+        revertMenuItem.submenu = revertSubmenu
+        fileMenu.addItem(revertMenuItem)
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
@@ -78,6 +85,17 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         insertTableItem.keyEquivalentModifierMask = [.command, .option]
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
+
+        // View menu
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "View")
+        viewMenu.addItem(
+            withTitle: "Source Mode",
+            action: #selector(EditorCanvasHost.toggleSourceMode(_:)),
+            keyEquivalent: "/"
+        )
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
 
         // Window menu (native macOS window tabbing)
         let windowMenuItem = NSMenuItem()

@@ -19,6 +19,11 @@ extension NSEvent {
         primaryCommandModifiers == [.command, .option]
             && (keyCode == 17 || charactersIgnoringModifiers?.lowercased() == "t")
     }
+
+    var isCommandSlash: Bool {
+        primaryCommandModifiers == .command
+            && (keyCode == 44 || charactersIgnoringModifiers == "/")
+    }
 }
 
 extension NSTextView {
@@ -455,6 +460,18 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         codeTextView.setSelectedRange(NSRange(location: clamped, length: 0))
     }
 
+    func restoreSelection(utf16Range: Range<Int>, makeFirstResponder: Bool) {
+        let len = (codeTextView.string as NSString).length
+        let lower = max(0, min(utf16Range.lowerBound, len))
+        let upper = max(lower, min(utf16Range.upperBound, len))
+        isApplyingHighlight = true
+        defer { isApplyingHighlight = false }
+        if makeFirstResponder {
+            window?.makeFirstResponder(codeTextView)
+        }
+        codeTextView.setSelectedRange(NSRange(location: lower, length: upper - lower))
+    }
+
     // MARK: - NSTextViewDelegate
 
     func textDidChange(_ notification: Notification) {
@@ -629,7 +646,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         for span in spans {
             let range = NSRange(location: span.utf16Range.lowerBound, length: span.utf16Range.count)
             guard NSMaxRange(range) <= totalLen else { continue }
-            output.addAttribute(.foregroundColor, value: Self.color(for: span.kind), range: range)
+            output.addAttribute(.foregroundColor, value: SyntaxTokenColors.color(for: span.kind), range: range)
             if span.kind == .keyword {
                 output.addAttribute(.font, value: NSFont.monospacedSystemFont(ofSize: codeFont.pointSize, weight: .medium), range: range)
             }
@@ -656,6 +673,21 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     }
 
     static func color(for kind: SyntaxTokenKind) -> NSColor {
+        SyntaxTokenColors.color(for: kind)
+    }
+
+    @objc private func languagePopupChanged() {
+        let identifier = (languagePopup.selectedItem?.representedObject as? String) ?? ""
+        selectLanguage(identifier)
+    }
+
+    @objc private func lineNumbersToggled() {
+        setShowLineNumbers(lineNumbersButton.state == .on)
+    }
+}
+
+enum SyntaxTokenColors {
+    static func color(for kind: SyntaxTokenKind) -> NSColor {
         switch kind {
         case .keyword:
             return .systemPink
@@ -672,14 +704,5 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         case .property:
             return .systemIndigo
         }
-    }
-
-    @objc private func languagePopupChanged() {
-        let identifier = (languagePopup.selectedItem?.representedObject as? String) ?? ""
-        selectLanguage(identifier)
-    }
-
-    @objc private func lineNumbersToggled() {
-        setShowLineNumbers(lineNumbersButton.state == .on)
     }
 }

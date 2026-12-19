@@ -14,16 +14,18 @@ public final class EditorSession {
     public let assetStore: any AssetStore
     public private(set) var documentURL: URL?
     public private(set) var workspaceURL: URL?
-    public private(set) var mode: EditorMode = .rendered
+    public internal(set) var mode: EditorMode = .rendered
     public internal(set) var selection: DocumentSelection?
     public internal(set) var activeTableCellSelection: TableCellSelection?
-    public private(set) var isComposing: Bool = false
+    public internal(set) var isComposing: Bool = false
 
-    private let parser: any MarkdownParsing
+    internal let parser: any MarkdownParsing
     private let serializer = DirtyBlockSerializer()
     internal var storedBlocks: [StoredBlock] = []
-    private var trailingTrivia: String = ""
-    private var lineEnding: String = "\n"
+    internal var trailingTrivia: String = ""
+    internal var lineEnding: String = "\n"
+    internal var sourceBuffer: String = ""
+    internal var hasSourceEdits: Bool = false
     internal struct PendingTypingStyle {
         let style: TypingStyle
         let position: DocumentPosition
@@ -75,7 +77,10 @@ public final class EditorSession {
     }
 
     public var hasDirtyBlocks: Bool {
-        hasStructuralChanges || storedBlocks.contains { $0.block.isDirty }
+        if mode == .source {
+            return hasSourceEdits || hasStructuralChanges || storedBlocks.contains { $0.block.isDirty }
+        }
+        return hasStructuralChanges || storedBlocks.contains { $0.block.isDirty }
     }
 
     public var canvasProjection: CanvasProjection {
@@ -122,6 +127,8 @@ public final class EditorSession {
         self.storedBlocks = parsed.blocks
         self.trailingTrivia = parsed.trailingTrivia
         self.lineEnding = parsed.lineEnding
+        self.sourceBuffer = markdown
+        self.hasSourceEdits = false
         self.hasStructuralChanges = false
         self.isComposing = false
         self.activeTableCellSelection = nil
@@ -136,7 +143,10 @@ public final class EditorSession {
     }
 
     public func serializeMarkdown() -> String {
-        serializer.serialize(
+        if mode == .source {
+            return sourceBuffer
+        }
+        return serializer.serialize(
             blocks: storedBlocks,
             trailingTrivia: trailingTrivia,
             lineEnding: lineEnding
@@ -146,6 +156,16 @@ public final class EditorSession {
     public func markSaved(documentURL: URL? = nil) {
         if let documentURL {
             self.documentURL = documentURL
+        }
+        if mode == .source {
+            let parsed = parser.parse(sourceBuffer)
+            self.storedBlocks = parsed.blocks
+            self.trailingTrivia = parsed.trailingTrivia
+            self.lineEnding = parsed.lineEnding
+            self.hasSourceEdits = false
+            self.hasStructuralChanges = false
+            syncFlowSegmentIDs(reset: true)
+            return
         }
         for index in storedBlocks.indices {
             if index > 0, storedBlocks[index].separatorBefore == nil {
@@ -165,6 +185,7 @@ public final class EditorSession {
             }
         }
         hasStructuralChanges = false
+        hasSourceEdits = false
     }
 
     // MARK: - Selection, IME State & Editing
