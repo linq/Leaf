@@ -27,6 +27,7 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
 
     var onSourceTextChanged: ((String) -> Void)?
     var onComposingChanged: ((Bool) -> Void)?
+    var onViewportOrSelectionChanged: ((Int, Bool) -> Void)?
     var highlightSpansProvider: (() -> [SyntaxHighlightSpan])?
 
     private let sourceFont = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
@@ -37,6 +38,7 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
     private let verticalPadding: CGFloat = 48
 
     private var isApplyingProgrammaticUpdate = false
+    private var isProgrammaticScrolling = false
     private var lastCommittedText: String = ""
 
     override var isFlipped: Bool { true }
@@ -130,6 +132,72 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
+    func scrollToUTF16Offset(
+        _ utf16Offset: Int,
+        animated: Bool,
+        duration: TimeInterval = 0.15,
+        onComplete: (@MainActor () -> Void)? = nil
+    ) {
+        let totalLen = (textView.string as NSString).length
+        let clamped = max(0, min(utf16Offset, totalLen))
+        var targetY: CGFloat = 0
+
+        if totalLen > 0, let lm = textView.layoutManager, let tc = textView.textContainer {
+            lm.ensureLayout(for: tc)
+            textView.sizeToFit()
+            let glyphCount = lm.numberOfGlyphs
+            if glyphCount > 0 {
+                let charIdx = min(clamped, totalLen - 1)
+                let glyphIndex = min(lm.glyphIndexForCharacter(at: charIdx), glyphCount - 1)
+                var lineRect = lm.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+                lineRect.origin.y += textView.textContainerOrigin.y
+                let docHeight = textView.frame.height
+                let visibleHeight = scrollView.contentSize.height
+                let maxY = max(0, docHeight - visibleHeight)
+                targetY = max(0, min(lineRect.minY - 36, maxY))
+            }
+        }
+
+        isProgrammaticScrolling = true
+        textView.setSelectedRange(NSRange(location: clamped, length: 0))
+        window?.makeFirstResponder(textView)
+
+        EditorCanvasHost.scrollClipView(
+            of: scrollView,
+            toY: targetY,
+            animated: animated,
+            duration: duration
+        ) { [weak self] in
+            self?.isProgrammaticScrolling = false
+            onComplete?()
+        }
+    }
+
+    func visibleTopUTF16Offset() -> Int {
+        let totalLen = (textView.string as NSString).length
+        guard totalLen > 0,
+              let lm = textView.layoutManager,
+              let tc = textView.textContainer else {
+            return 0
+        }
+        lm.ensureLayout(for: tc)
+        let glyphCount = lm.numberOfGlyphs
+        guard glyphCount > 0 else { return 0 }
+
+        let probeY = max(0, scrollView.contentView.bounds.minY + 48 - textView.textContainerOrigin.y)
+        let probePoint = NSPoint(x: 0, y: probeY)
+        let glyphIndex = min(
+            lm.glyphIndex(for: probePoint, in: tc, fractionOfDistanceThroughGlyph: nil),
+            glyphCount - 1
+        )
+        return lm.characterIndexForGlyph(at: glyphIndex)
+    }
+
+    var isScrolledToBottom: Bool {
+        let maxY = max(0, textView.frame.height - scrollView.contentSize.height)
+        return maxY > 1 && scrollView.contentView.bounds.minY >= maxY - 2
+    }
+
     func applySyntaxHighlighting() {
         guard let storage = textView.textStorage else { return }
         let text = textView.string
@@ -166,6 +234,16 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         guard !isApplyingProgrammaticUpdate else { return }
         if textView.hasMarkedText() { return }
         commitCurrentTextIfChanged()
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        guard !isApplyingProgrammaticUpdate, !isProgrammaticScrolling else { return }
+        onViewportOrSelectionChanged?(textView.selectedRange().location, false)
+    }
+
+    @objc private func handleSourceScrollBoundsDidChange(_ notification: Notification) {
+        guard !isApplyingProgrammaticUpdate, !isProgrammaticScrolling else { return }
+        onViewportOrSelectionChanged?(visibleTopUTF16Offset(), isScrolledToBottom)
     }
 
     private func commitCurrentTextIfChanged() {
@@ -215,6 +293,13 @@ final class SourceModeEditorView: NSView, NSTextViewDelegate {
         }
 
         scrollView.documentView = textView
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSourceScrollBoundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
         updateTextContainerGeometry()
     }
 

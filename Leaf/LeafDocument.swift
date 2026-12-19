@@ -38,6 +38,15 @@ final class LeafDocument: NSDocument {
         return false
     }
 
+    var isCleanUntitledPlaceholder: Bool {
+        guard fileURL == nil, !isDocumentEdited, !session.hasDirtyBlocks else {
+            return false
+        }
+        return session.blocks.count == 1
+            && session.blocks[0].kind == .paragraph
+            && session.blocks[0].plainText.isEmpty
+    }
+
     private var lastKnownDiskData: Data?
     private var isWritingToDisk: Bool = false
     private var isInsideWriteSafely: Bool = false
@@ -53,6 +62,7 @@ final class LeafDocument: NSDocument {
             let updatedURL = fileURL
             Task { @MainActor [weak self] in
                 self?.updateExternalDocumentMonitoring(for: updatedURL)
+                self?.syncWindowControllersDocumentURL(updatedURL)
             }
         }
     }
@@ -66,6 +76,7 @@ final class LeafDocument: NSDocument {
     override func makeWindowControllers() {
         let controller = LeafWindowController(
             session: session,
+            documentURL: fileURL,
             onUserEdit: { [weak self] in
                 self?.updateChangeCount(.changeDone)
             },
@@ -80,6 +91,7 @@ final class LeafDocument: NSDocument {
             }
         )
         addWindowController(controller)
+        controller.restoreWorkspacePresentationIfApplicable(for: fileURL)
         if hasExternalChangeConflict {
             controller.canvasHost.setExternalChangeBannerVisible(true, animated: false)
         }
@@ -297,6 +309,14 @@ final class LeafDocument: NSDocument {
             updateChangeCount(.changeDone)
         } else {
             updateChangeCount(.changeCleared)
+        }
+    }
+
+    private func syncWindowControllersDocumentURL(_ url: URL?) {
+        for controller in windowControllers {
+            if let leafController = controller as? LeafWindowController {
+                leafController.updateActiveDocumentURL(url)
+            }
         }
     }
 

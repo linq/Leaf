@@ -17,6 +17,7 @@ final class LeafIntegrationTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        WorkspaceCoordinator.shared.reset()
         if let tempDirectory {
             try? FileManager.default.removeItem(at: tempDirectory)
         }
@@ -2560,5 +2561,325 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertTrue(host.performUndo())
         XCTAssertEqual(document.session.serializeMarkdown(), original)
         XCTAssertFalse(document.isDocumentEdited)
+    }
+
+    func testSidebarStartsCollapsedTogglesWith150msAnimationRespectsReduceMotionAndSwitchesTabs() throws {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: "# Title\n\nBody text.\n")
+
+        let coordinator = WorkspaceCoordinator()
+        let wc = LeafWindowController(
+            session: session,
+            workspaceCoordinator: coordinator,
+            onUserEdit: {}
+        )
+        let window = try XCTUnwrap(wc.window)
+        window.layoutIfNeeded()
+
+        // Canvas-first: no persistent NSToolbar and sidebar collapsed by default.
+        XCTAssertNil(window.toolbar)
+        XCTAssertFalse(wc.isSidebarVisible)
+
+        // Toggle via sidebar button with animations enabled -> 150ms spring transition.
+        wc.reduceMotionOverride = false
+        wc.sidebarToggleButton.performClick(nil)
+        XCTAssertTrue(wc.isSidebarVisible)
+        XCTAssertTrue(wc.lastSidebarTransitionUsedAnimation)
+        XCTAssertEqual(wc.lastSidebarTransitionDuration, 0.15, accuracy: 0.001)
+
+        // Menu validation reflects open state and active tab.
+        let toggleItem = NSMenuItem(
+            title: "Show Sidebar",
+            action: #selector(LeafWindowController.toggleSidebar(_:)),
+            keyEquivalent: "s"
+        )
+        XCTAssertTrue(wc.validateMenuItem(toggleItem))
+        XCTAssertEqual(toggleItem.title, "Hide Sidebar")
+
+        // Keyboard shortcut Cmd+Control+2 switches to Outline tab; Cmd+Control+1 switches back to Files.
+        let cmdCtrl2 = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .control],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "2",
+            charactersIgnoringModifiers: "2",
+            isARepeat: false,
+            keyCode: 19
+        ))
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdCtrl2) == true)
+        XCTAssertEqual(wc.sidebarModel.activeTab, .outline)
+
+        let cmdCtrl1 = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .control],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "1",
+            charactersIgnoringModifiers: "1",
+            isARepeat: false,
+            keyCode: 18
+        ))
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdCtrl1) == true)
+        XCTAssertEqual(wc.sidebarModel.activeTab, .workspace)
+
+        // Reduce Motion disables transition animation when collapsing via Cmd+Control+S.
+        wc.reduceMotionOverride = true
+        let cmdCtrlS = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .control],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "s",
+            charactersIgnoringModifiers: "s",
+            isARepeat: false,
+            keyCode: 1
+        ))
+        XCTAssertTrue(window.contentView?.performKeyEquivalent(with: cmdCtrlS) == true)
+        XCTAssertFalse(wc.isSidebarVisible)
+        XCTAssertFalse(wc.lastSidebarTransitionUsedAnimation)
+        XCTAssertEqual(wc.lastSidebarTransitionDuration, 0)
+        wc.close()
+    }
+
+    func testWorkspaceTreeFiltersMarkdownSupportsExpandSwitchAndWatchesFileCreationAndDeletion() async throws {
+        let workspaceDir = tempDirectory.appendingPathComponent("MyWorkspace", isDirectory: true)
+        let notesDir = workspaceDir.appendingPathComponent("Notes", isDirectory: true)
+        let nestedDir = notesDir.appendingPathComponent("Deep", isDirectory: true)
+        let assetsDir = workspaceDir.appendingPathComponent("assets", isDirectory: true)
+        let hiddenDir = workspaceDir.appendingPathComponent(".git", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: hiddenDir, withIntermediateDirectories: true)
+
+        let readmeURL = workspaceDir.appendingPathComponent("README.md")
+        let guideURL = notesDir.appendingPathComponent("guide.md")
+        let deepDocURL = nestedDir.appendingPathComponent("spec.markdown")
+        let ignoredImageURL = assetsDir.appendingPathComponent("hero.png")
+        let ignoredTxtURL = workspaceDir.appendingPathComponent("scratch.txt")
+        let hiddenMDURL = workspaceDir.appendingPathComponent(".secret.md")
+        let gitMDURL = hiddenDir.appendingPathComponent("COMMIT.md")
+
+        try "# Readme\n".write(to: readmeURL, atomically: true, encoding: .utf8)
+        try "# Guide\n".write(to: guideURL, atomically: true, encoding: .utf8)
+        try "# Spec\n".write(to: deepDocURL, atomically: true, encoding: .utf8)
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: ignoredImageURL)
+        try "plain".write(to: ignoredTxtURL, atomically: true, encoding: .utf8)
+        try "# Hidden\n".write(to: hiddenMDURL, atomically: true, encoding: .utf8)
+        try "# Git\n".write(to: gitMDURL, atomically: true, encoding: .utf8)
+
+        let session = EditorSession(assetStore: FileSystemAssetStore(), documentURL: deepDocURL)
+        session.load(markdown: "# Spec\n", documentURL: deepDocURL)
+
+        let coordinator = WorkspaceCoordinator()
+        let wc = LeafWindowController(
+            session: session,
+            documentURL: deepDocURL,
+            workspaceCoordinator: coordinator,
+            onUserEdit: {}
+        )
+        defer { wc.close() }
+        wc.reduceMotionOverride = true
+
+        wc.openWorkspace(url: workspaceDir, revealSidebar: true, animated: false)
+
+        XCTAssertTrue(wc.isSidebarVisible)
+        XCTAssertEqual(wc.sidebarModel.activeTab, .workspace)
+        XCTAssertEqual(
+            session.workspaceURL.map { WorkspaceDirectoryScanner.canonicalURL($0) },
+            WorkspaceDirectoryScanner.canonicalURL(workspaceDir)
+        )
+
+        // New untitled windows must remain canvas-first (collapsed sidebar, no forced workspace).
+        let untitledSession = EditorSession(assetStore: InMemoryAssetStore())
+        let untitledWC = LeafWindowController(
+            session: untitledSession,
+            documentURL: nil,
+            workspaceCoordinator: coordinator,
+            onUserEdit: {}
+        )
+        defer { untitledWC.close() }
+        untitledWC.restoreWorkspacePresentationIfApplicable(for: nil)
+        XCTAssertFalse(untitledWC.isSidebarVisible)
+        XCTAssertNil(untitledWC.sidebarModel.workspaceStore.rootURL)
+
+        // Tree contains only Markdown files & folders containing Markdown (assets/, .git/, .secret.md, scratch.txt excluded).
+        let store = wc.sidebarModel.workspaceStore
+        XCTAssertEqual(store.nodes.map(\.name), ["Notes", "README.md"])
+        XCTAssertTrue(store.nodes[0].isFolder)
+        XCTAssertEqual(store.nodes[0].children.map(\.name), ["Deep", "guide.md"])
+        XCTAssertEqual(store.nodes[0].children[0].children.map(\.name), ["spec.markdown"])
+
+        // Ancestors of active document auto-expanded; toggling collapses and re-expands cleanly.
+        XCTAssertTrue(store.isFolderExpanded(notesDir))
+        XCTAssertTrue(store.isFolderExpanded(nestedDir))
+        store.toggleFolderExpanded(notesDir)
+        XCTAssertFalse(store.isFolderExpanded(notesDir))
+        store.toggleFolderExpanded(notesDir)
+        XCTAssertTrue(store.isFolderExpanded(notesDir))
+
+        // Active document highlight and quick document switching callback.
+        XCTAssertTrue(wc.sidebarModel.isActiveDocument(deepDocURL))
+        XCTAssertFalse(wc.sidebarModel.isActiveDocument(guideURL))
+
+        var openedURLs: [URL] = []
+        wc.onOpenDocumentURL = { url in
+            openedURLs.append(url)
+        }
+        wc.sidebarModel.selectDocument(at: guideURL)
+        XCTAssertEqual(openedURLs, [WorkspaceDirectoryScanner.canonicalURL(guideURL)])
+
+        // Live FSEvents detection: adding a new .md file in a nested folder refreshes the tree automatically.
+        let addedDocURL = notesDir.appendingPathComponent("alpha.md")
+        try "# Alpha\n".write(to: addedDocURL, atomically: true, encoding: .utf8)
+
+        let addedDetected = await waitUntil(timeoutSeconds: 3.0) {
+            store.nodes.first(where: { $0.name == "Notes" })?.children.contains(where: { $0.name == "alpha.md" }) == true
+        }
+        XCTAssertTrue(addedDetected, "Workspace watcher should detect newly created Markdown document")
+
+        // Live FSEvents detection: deleting a .md file removes it from the tree automatically.
+        try FileManager.default.removeItem(at: addedDocURL)
+
+        let deletedDetected = await waitUntil(timeoutSeconds: 3.0) {
+            store.nodes.first(where: { $0.name == "Notes" })?.children.contains(where: { $0.name == "alpha.md" }) == false
+        }
+        XCTAssertTrue(deletedDetected, "Workspace watcher should detect deleted Markdown document")
+    }
+
+    func testLiveOutlineSyncsEditsSmoothScrollsToHeadingFocusesCaretAndTracksReadingScroll() throws {
+        var lines: [String] = []
+        lines.append("# Chapter One")
+        for i in 1...18 {
+            lines.append("")
+            lines.append("Chapter one filler paragraph number \(i) with enough text to push subsequent chapters below the viewport.")
+        }
+        lines.append("")
+        lines.append("## Chapter Two")
+        for i in 1...18 {
+            lines.append("")
+            lines.append("Chapter two filler paragraph number \(i) extending the scrollable canvas height cleanly.")
+        }
+        lines.append("")
+        lines.append("### Chapter Three")
+        for i in 1...12 {
+            lines.append("")
+            lines.append("Chapter three closing paragraph \(i).")
+        }
+        let markdown = lines.joined(separator: "\n") + "\n"
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+
+        let coordinator = WorkspaceCoordinator()
+        let wc = LeafWindowController(
+            session: session,
+            workspaceCoordinator: coordinator,
+            onUserEdit: {}
+        )
+        defer { wc.close() }
+        let window = try XCTUnwrap(wc.window)
+        window.setFrame(NSRect(x: 0, y: 0, width: 880, height: 520), display: true)
+        window.layoutIfNeeded()
+        wc.canvasHost.layoutSubtreeIfNeeded()
+
+        // Initial outline populated immediately with 3 headings.
+        XCTAssertEqual(wc.sidebarModel.outline.items.map(\.title), ["Chapter One", "Chapter Two", "Chapter Three"])
+        XCTAssertEqual(wc.sidebarModel.outline.items.map(\.depth), [0, 1, 2])
+
+        // 1. Live update: editing first heading updates sidebar Outline immediately.
+        let flowView = try XCTUnwrap(wc.canvasHost.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+        flowView.setSelectedRange(NSRange(location: 11, length: 0))
+        flowView.insertText(" Revised", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(wc.sidebarModel.outline.items.map(\.title), ["Chapter One Revised", "Chapter Two", "Chapter Three"])
+
+        // 2. Clicking Chapter Two in Outline scrolls canvas smoothly, moves caret to heading start, and highlights it.
+        wc.reduceMotionOverride = true
+        wc.canvasHost.reduceMotionOverride = true
+        let chapterTwoItem = wc.sidebarModel.outline.items[1]
+        let chapterTwoY = try XCTUnwrap(wc.canvasHost.headingVerticalOffset(for: chapterTwoItem.id))
+        XCTAssertGreaterThan(chapterTwoY, 300)
+
+        wc.sidebarModel.selectOutlineItem(chapterTwoItem)
+        XCTAssertFalse(wc.canvasHost.lastOutlineScrollUsedAnimation)
+        XCTAssertEqual(wc.canvasHost.lastOutlineScrollDuration, 0)
+        XCTAssertEqual(
+            session.selection,
+            .collapsed(at: DocumentPosition(blockID: chapterTwoItem.id, utf16Offset: 0))
+        )
+        XCTAssertEqual(wc.sidebarModel.activeOutlineHeadingID, chapterTwoItem.id)
+        XCTAssertGreaterThan(wc.canvasHost.scrollView.contentView.bounds.minY, 150)
+
+        // With Reduce Motion off, outline jump uses 150ms smooth scroll animation.
+        wc.reduceMotionOverride = false
+        wc.canvasHost.reduceMotionOverride = false
+        let chapterThreeItem = wc.sidebarModel.outline.items[2]
+        wc.sidebarModel.selectOutlineItem(chapterThreeItem)
+        XCTAssertTrue(wc.canvasHost.lastOutlineScrollUsedAnimation)
+        XCTAssertEqual(wc.canvasHost.lastOutlineScrollDuration, 0.15, accuracy: 0.001)
+        XCTAssertEqual(
+            session.selection,
+            .collapsed(at: DocumentPosition(blockID: chapterThreeItem.id, utf16Offset: 0))
+        )
+        XCTAssertEqual(wc.sidebarModel.activeOutlineHeadingID, chapterThreeItem.id)
+
+        // 3. Reading scroll updates active section highlight automatically.
+        wc.canvasHost.reduceMotionOverride = true
+        wc.canvasHost.scrollToOutlineItem(blockID: wc.sidebarModel.outline.items[0].id, animated: false)
+        XCTAssertEqual(wc.sidebarModel.activeOutlineHeadingID, wc.sidebarModel.outline.items[0].id)
+
+        let targetReadY = chapterTwoY - 10
+        wc.canvasHost.scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetReadY))
+        wc.canvasHost.scrollView.reflectScrolledClipView(wc.canvasHost.scrollView.contentView)
+        XCTAssertEqual(wc.sidebarModel.activeOutlineHeadingID, chapterTwoItem.id)
+
+        // Scrolling all the way to the bottom highlights the final heading.
+        let maxY = max(0, wc.canvasHost.documentContainer.frame.height - wc.canvasHost.scrollView.contentSize.height)
+        wc.canvasHost.scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxY))
+        wc.canvasHost.scrollView.reflectScrolledClipView(wc.canvasHost.scrollView.contentView)
+        XCTAssertEqual(wc.sidebarModel.activeOutlineHeadingID, chapterThreeItem.id)
+
+        // 4. Outline navigation and reading-scroll highlight also work in Source Mode,
+        //    and empty Source Mode documents never crash when scrolling.
+        wc.canvasHost.setEditorMode(.source, animated: false)
+        let sourceChapterTwo = wc.sidebarModel.outline.items[1]
+        let sourceChapterThree = wc.sidebarModel.outline.items[2]
+        wc.sidebarModel.selectOutlineItem(sourceChapterTwo)
+        let expectedOffset = (session.sourceText as NSString).range(of: "## Chapter Two").location
+        XCTAssertEqual(wc.canvasHost.sourceEditorView.currentSelectedRange.location, expectedOffset)
+
+        // Source Mode reading scroll to bottom updates active section to Chapter Three.
+        let srcTextView = wc.canvasHost.sourceEditorView.textView
+        let srcScroll = wc.canvasHost.sourceEditorView.scrollView
+        let srcMaxY = max(0, srcTextView.frame.height - srcScroll.contentSize.height)
+        srcScroll.contentView.scroll(to: NSPoint(x: 0, y: srcMaxY))
+        srcScroll.reflectScrolledClipView(srcScroll.contentView)
+        XCTAssertEqual(wc.sidebarModel.activeOutlineHeadingID, sourceChapterThree.id)
+
+        // Empty Source Mode scroll safety check (must not throw NSRangeException).
+        wc.canvasHost.sourceEditorView.loadSourceText("", preservingScrollAndSelection: false)
+        wc.canvasHost.sourceEditorView.scrollToUTF16Offset(0, animated: false)
+    }
+
+    private func waitUntil(
+        timeoutSeconds: TimeInterval,
+        condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if condition() {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return condition()
     }
 }

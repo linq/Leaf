@@ -1,20 +1,66 @@
 import AppKit
 import LeafCore
+import QuartzCore
+import SwiftUI
+
+private final class LeafWindowRootView: NSView {
+    var onKeyEquivalent: ((NSEvent) -> Bool)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if onKeyEquivalent?(event) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
 
 final class LeafWindowController: NSWindowController, NSMenuItemValidation {
+    static let sidebarWidth: CGFloat = 244
+    static let sidebarAnimationDuration: TimeInterval = 0.15
+
     let canvasHost: EditorCanvasHost
+    let sidebarModel: SidebarViewModel
+    let sidebarToggleButton = NSButton()
+    let workspaceCoordinator: WorkspaceCoordinator
+
+    /// Optional test/automation override for Reduce Motion (falls back to canvasHost override, then macOS system setting).
+    var reduceMotionOverride: Bool?
+    /// Optional injectable document-switching handler; defaults to native NSDocumentController coordination.
+    var onOpenDocumentURL: ((URL) -> Void)?
+
+    private(set) var isSidebarVisible: Bool = false
+    private(set) var lastSidebarTransitionUsedAnimation: Bool = false
+    private(set) var lastSidebarTransitionDuration: TimeInterval = 0
+
+    private let rootView = LeafWindowRootView()
+    private let sidebarContainerView = NSVisualEffectView()
+    private let sidebarDividerView = NSView()
+    private let sidebarHostingView: NSHostingView<SidebarView>
+    private var sidebarWidthConstraint: NSLayoutConstraint?
+    private var sidebarTransitionToken: UInt64 = 0
 
     init(
         session: EditorSession,
+        documentURL: URL? = nil,
+        workspaceCoordinator: WorkspaceCoordinator = .shared,
         onUserEdit: @escaping () -> Void,
         onUndoRedoApplied: (() -> Void)? = nil,
         onReloadExternalDiskVersion: (() -> Void)? = nil,
         onKeepCurrentEdits: (() -> Void)? = nil
     ) {
+        self.workspaceCoordinator = workspaceCoordinator
         self.canvasHost = EditorCanvasHost(session: session, onUserEdit: onUserEdit)
         self.canvasHost.onUndoRedoApplied = onUndoRedoApplied
         self.canvasHost.onReloadExternalDiskVersion = onReloadExternalDiskVersion
         self.canvasHost.onKeepCurrentEdits = onKeepCurrentEdits
+
+        let workspaceStore = WorkspaceTreeStore(rootURL: session.workspaceURL)
+        self.sidebarModel = SidebarViewModel(
+            workspaceStore: workspaceStore,
+            activeDocumentURL: documentURL ?? session.documentURL
+        )
+        self.sidebarHostingView = NSHostingView(rootView: SidebarView(model: sidebarModel))
+
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 880, height: 680),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -26,16 +72,217 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
         window.toolbar = nil
         window.tabbingMode = .preferred
         window.minSize = NSSize(width: 480, height: 360)
-        window.contentView = canvasHost
+        window.contentView = rootView
         window.initialFirstResponder = canvasHost.initialFocusView
         window.center()
+
         super.init(window: window)
+
+        configureLayout()
+        wireCallbacks()
+        syncInitialOutlineAndDocumentState()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is unavailable")
     }
+
+    override func close() {
+        sidebarModel.workspaceStore.stopWatching()
+        super.close()
+    }
+
+    // MARK: - Sidebar Presentation & Tab Switching
+
+    @objc func toggleSidebar(_ sender: Any?) {
+        setSidebarVisible(!isSidebarVisible, animated: true)
+    }
+
+    @objc func showWorkspaceSidebar(_ sender: Any?) {
+        showSidebar(tab: .workspace)
+    }
+
+    @objc func showOutlineSidebar(_ sender: Any?) {
+        showSidebar(tab: .outline)
+    }
+
+    private func showSidebar(tab: SidebarTab) {
+        sidebarModel.selectTab(tab)
+        syncCoordinatorPresentation()
+        if !isSidebarVisible {
+            setSidebarVisible(true, animated: true)
+        }
+    }
+
+    func setSidebarVisible(_ visible: Bool, animated: Bool = true) {
+        guard isSidebarVisible != visible else { return }
+        isSidebarVisible = visible
+        syncCoordinatorPresentation()
+        updateSidebarToggleButtonState()
+
+        let useAnimation = animated && !shouldReduceMotion()
+        lastSidebarTransitionUsedAnimation = useAnimation
+        lastSidebarTransitionDuration = useAnimation ? Self.sidebarAnimationDuration : 0
+
+        sidebarTransitionToken &+= 1
+        let token = sidebarTransitionToken
+
+        let targetWidth: CGFloat = visible ? Self.sidebarWidth : 0
+        let wasHidden = sidebarContainerView.isHidden
+        if visible {
+            sidebarContainerView.isHidden = false
+            sidebarDividerView.isHidden = false
+        }
+
+        if useAnimation {
+            // Only fade in from 0 when opening from fully hidden; reversing mid-collapse keeps current alpha smoothly.
+            if visible && wasHidden {
+                sidebarContainerView.alphaValue = 0
+                sidebarDividerView.alphaValue = 0
+            }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = Self.sidebarAnimationDuration
+                ctx.allowsImplicitAnimation = true
+                // Expand uses subtle elastic spring settle; collapse uses non-overshooting ease-out so width never goes negative.
+                ctx.timingFunction = visible
+                    ? CAMediaTimingFunction(controlPoints: 0.22, 1.08, 0.36, 1.0)
+                    : CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                sidebarWidthConstraint?.animator().constant = targetWidth
+                sidebarContainerView.animator().alphaValue = visible ? 1 : 0
+                sidebarDividerView.animator().alphaValue = visible ? 1 : 0
+                rootView.layoutSubtreeIfNeeded()
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sidebarTransitionToken == token else { return }
+                    if !self.isSidebarVisible {
+                        self.sidebarContainerView.isHidden = true
+                        self.sidebarDividerView.isHidden = true
+                        self.sidebarContainerView.alphaValue = 1
+                        self.sidebarDividerView.alphaValue = 1
+                    }
+                }
+            })
+        } else {
+            sidebarWidthConstraint?.constant = targetWidth
+            sidebarContainerView.alphaValue = 1
+            sidebarDividerView.alphaValue = 1
+            sidebarContainerView.isHidden = !visible
+            sidebarDividerView.isHidden = !visible
+            rootView.layoutSubtreeIfNeeded()
+        }
+    }
+
+    // MARK: - Workspace Management
+
+    @objc func openWorkspace(_ sender: Any?) {
+        let initialDirectory = sidebarModel.workspaceStore.rootURL
+            ?? sidebarModel.activeDocumentURL?.deletingLastPathComponent()
+        Self.presentWorkspaceOpenPanel(for: window, initialDirectory: initialDirectory) { [weak self] folderURL in
+            self?.openWorkspace(url: folderURL, revealSidebar: true, animated: true)
+        }
+    }
+
+    static func presentWorkspaceOpenPanel(
+        for window: NSWindow?,
+        initialDirectory: URL?,
+        onSelect: @escaping @MainActor (URL) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = "打开 Workspace"
+        panel.message = "选择一个包含 Markdown 文档的本地文件夹"
+        panel.directoryURL = initialDirectory
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let folderURL = panel.url else { return }
+            onSelect(folderURL)
+        }
+
+        if let window {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            handleResponse(panel.runModal())
+        }
+    }
+
+    func openWorkspace(
+        url: URL,
+        revealSidebar: Bool = true,
+        animated: Bool = true,
+        preserveExpandedFolders: Set<URL>? = nil
+    ) {
+        let canonical = WorkspaceDirectoryScanner.canonicalURL(url)
+        canvasHost.session.setWorkspaceURL(canonical)
+        sidebarModel.workspaceStore.setRootURL(
+            canonical,
+            preserveExpandedFolders: preserveExpandedFolders
+        )
+        if let activeDoc = sidebarModel.activeDocumentURL {
+            sidebarModel.workspaceStore.expandAncestors(of: activeDoc)
+        }
+
+        if revealSidebar {
+            sidebarModel.selectTab(.workspace)
+            if !isSidebarVisible {
+                setSidebarVisible(true, animated: animated)
+            }
+        }
+        syncCoordinatorPresentation()
+    }
+
+    func updateActiveDocumentURL(_ url: URL?) {
+        sidebarModel.updateActiveDocumentURL(url)
+        if let url,
+           sidebarModel.workspaceStore.rootURL == nil,
+           let presentation = workspaceCoordinator.activePresentation,
+           WorkspaceDirectoryScanner.contains(documentURL: url, in: presentation.rootURL) {
+            openWorkspace(
+                url: presentation.rootURL,
+                revealSidebar: false,
+                animated: false,
+                preserveExpandedFolders: presentation.expandedFolderURLs
+            )
+        }
+    }
+
+    func restoreWorkspacePresentationIfApplicable(for documentURL: URL?) {
+        // New untitled windows stay canvas-first with sidebar collapsed by default.
+        guard let documentURL,
+              let presentation = workspaceCoordinator.activePresentation,
+              WorkspaceDirectoryScanner.contains(documentURL: documentURL, in: presentation.rootURL) else {
+            return
+        }
+        applyWorkspacePresentation(presentation)
+    }
+
+    func applyWorkspacePresentation(_ presentation: WorkspacePresentationState) {
+        openWorkspace(
+            url: presentation.rootURL,
+            revealSidebar: false,
+            animated: false,
+            preserveExpandedFolders: presentation.expandedFolderURLs
+        )
+        sidebarModel.selectTab(presentation.activeTab)
+        if presentation.isSidebarVisible && !isSidebarVisible {
+            setSidebarVisible(true, animated: false)
+        }
+    }
+
+    func currentWorkspacePresentation() -> WorkspacePresentationState? {
+        guard let rootURL = sidebarModel.workspaceStore.rootURL else { return nil }
+        return WorkspacePresentationState(
+            rootURL: rootURL,
+            isSidebarVisible: isSidebarVisible,
+            activeTab: sidebarModel.activeTab,
+            expandedFolderURLs: sidebarModel.workspaceStore.expandedFolderURLs
+        )
+    }
+
+    // MARK: - Canvas Menu Forwarding
 
     @objc func toggleSourceMode(_ sender: Any?) {
         canvasHost.toggleSourceMode(sender)
@@ -58,6 +305,231 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        canvasHost.validateMenuItem(menuItem)
+        if menuItem.action == #selector(toggleSidebar(_:)) {
+            menuItem.title = isSidebarVisible ? "Hide Sidebar" : "Show Sidebar"
+            return true
+        }
+        if menuItem.action == #selector(showWorkspaceSidebar(_:)) {
+            menuItem.state = (isSidebarVisible && sidebarModel.activeTab == .workspace) ? .on : .off
+            return true
+        }
+        if menuItem.action == #selector(showOutlineSidebar(_:)) {
+            menuItem.state = (isSidebarVisible && sidebarModel.activeTab == .outline) ? .on : .off
+            return true
+        }
+        if menuItem.action == #selector(openWorkspace(_:)) {
+            return true
+        }
+        return canvasHost.validateMenuItem(menuItem)
+    }
+
+    // MARK: - Private Setup & Coordination
+
+    private func configureLayout() {
+        rootView.translatesAutoresizingMaskIntoConstraints = true
+        rootView.wantsLayer = true
+
+        sidebarContainerView.translatesAutoresizingMaskIntoConstraints = false
+        sidebarContainerView.material = .sidebar
+        sidebarContainerView.blendingMode = .behindWindow
+        sidebarContainerView.state = .followsWindowActiveState
+        sidebarContainerView.wantsLayer = true
+        sidebarContainerView.layer?.masksToBounds = true
+        sidebarContainerView.isHidden = true
+        rootView.addSubview(sidebarContainerView)
+
+        sidebarHostingView.translatesAutoresizingMaskIntoConstraints = false
+        sidebarContainerView.addSubview(sidebarHostingView)
+
+        sidebarDividerView.translatesAutoresizingMaskIntoConstraints = false
+        sidebarDividerView.wantsLayer = true
+        sidebarDividerView.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        sidebarDividerView.isHidden = true
+        rootView.addSubview(sidebarDividerView)
+
+        canvasHost.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(canvasHost)
+
+        configureSidebarToggleButton()
+        rootView.addSubview(sidebarToggleButton)
+
+        let widthConstraint = sidebarContainerView.widthAnchor.constraint(equalToConstant: 0)
+        sidebarWidthConstraint = widthConstraint
+
+        NSLayoutConstraint.activate([
+            sidebarContainerView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            sidebarContainerView.topAnchor.constraint(equalTo: rootView.topAnchor),
+            sidebarContainerView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            widthConstraint,
+
+            // Pin SwiftUI sidebar content at constant width to trailing edge so 150ms slide never squishes text.
+            sidebarHostingView.trailingAnchor.constraint(equalTo: sidebarContainerView.trailingAnchor),
+            sidebarHostingView.topAnchor.constraint(equalTo: sidebarContainerView.topAnchor),
+            sidebarHostingView.bottomAnchor.constraint(equalTo: sidebarContainerView.bottomAnchor),
+            sidebarHostingView.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
+
+            sidebarDividerView.leadingAnchor.constraint(equalTo: sidebarContainerView.trailingAnchor),
+            sidebarDividerView.topAnchor.constraint(equalTo: rootView.topAnchor),
+            sidebarDividerView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            sidebarDividerView.widthAnchor.constraint(equalToConstant: 1),
+
+            canvasHost.leadingAnchor.constraint(equalTo: sidebarContainerView.trailingAnchor),
+            canvasHost.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            canvasHost.topAnchor.constraint(equalTo: rootView.topAnchor),
+            canvasHost.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+
+            // Minimal sidebar toggle sits unobtrusively beside the macOS traffic lights (no NSToolbar).
+            sidebarToggleButton.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 78),
+            sidebarToggleButton.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 6),
+            sidebarToggleButton.widthAnchor.constraint(equalToConstant: 26),
+            sidebarToggleButton.heightAnchor.constraint(equalToConstant: 24)
+        ])
+    }
+
+    private func configureSidebarToggleButton() {
+        sidebarToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        sidebarToggleButton.bezelStyle = .accessoryBarAction
+        sidebarToggleButton.isBordered = false
+        sidebarToggleButton.image = NSImage(
+            systemSymbolName: "sidebar.left",
+            accessibilityDescription: "Toggle Sidebar"
+        )
+        sidebarToggleButton.imagePosition = .imageOnly
+        sidebarToggleButton.contentTintColor = .secondaryLabelColor
+        sidebarToggleButton.toolTip = "显示或隐藏侧边栏 (⌃⌘S)"
+        sidebarToggleButton.target = self
+        sidebarToggleButton.action = #selector(toggleSidebar(_:))
+        sidebarToggleButton.setAccessibilityIdentifier("leaf.sidebar.toggle")
+        updateSidebarToggleButtonState()
+    }
+
+    private func updateSidebarToggleButtonState() {
+        sidebarToggleButton.contentTintColor = isSidebarVisible ? .controlAccentColor : .secondaryLabelColor
+    }
+
+    private func wireCallbacks() {
+        sidebarModel.onOpenWorkspaceFolder = { [weak self] in
+            self?.openWorkspace(nil)
+        }
+        sidebarModel.onSelectDocument = { [weak self] url in
+            self?.openDocumentFromWorkspace(at: url)
+        }
+        sidebarModel.onSelectOutlineItem = { [weak self] item, index in
+            self?.canvasHost.scrollToOutlineItem(
+                blockID: item.id,
+                outlineIndex: index,
+                animated: true
+            )
+        }
+        canvasHost.onOutlineChanged = { [weak self] outline, activeHeadingID in
+            self?.sidebarModel.syncOutline(outline, activeHeadingID: activeHeadingID)
+        }
+        canvasHost.onActiveOutlineHeadingChanged = { [weak self] activeHeadingID in
+            self?.sidebarModel.setActiveOutlineHeadingID(activeHeadingID)
+        }
+        rootView.onKeyEquivalent = { [weak self] event in
+            self?.handleSidebarKeyEquivalent(event) ?? false
+        }
+    }
+
+    private func handleSidebarKeyEquivalent(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags == [.command, .control],
+              let key = event.charactersIgnoringModifiers?.lowercased() else {
+            return false
+        }
+        switch key {
+        case "s":
+            toggleSidebar(nil)
+            return true
+        case "1":
+            showWorkspaceSidebar(nil)
+            return true
+        case "2":
+            showOutlineSidebar(nil)
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func syncInitialOutlineAndDocumentState() {
+        canvasHost.notifyOutlineDidChange()
+        if let docURL = sidebarModel.activeDocumentURL {
+            sidebarModel.workspaceStore.expandAncestors(of: docURL)
+        }
+    }
+
+    private func syncCoordinatorPresentation() {
+        if let state = currentWorkspacePresentation() {
+            workspaceCoordinator.activePresentation = state
+        }
+    }
+
+    private func openDocumentFromWorkspace(at url: URL) {
+        let canonical = WorkspaceDirectoryScanner.canonicalURL(url)
+        if sidebarModel.isActiveDocument(canonical) {
+            if let focusView = canvasHost.initialFocusView {
+                window?.makeFirstResponder(focusView)
+            }
+            return
+        }
+
+        if let onOpenDocumentURL {
+            onOpenDocumentURL(canonical)
+            return
+        }
+
+        let presentation = currentWorkspacePresentation()
+        if let presentation {
+            workspaceCoordinator.activePresentation = presentation
+        }
+
+        let currentDocument = document as? LeafDocument
+        let shouldCloseCleanUntitledPlaceholder = currentDocument?.isCleanUntitledPlaceholder ?? false
+        let currentWindow = window
+        let wasAlreadyOpen = (NSDocumentController.shared.document(for: canonical) != nil)
+
+        NSDocumentController.shared.openDocument(
+            withContentsOf: canonical,
+            display: true
+        ) { [weak self] openedDocument, documentWasAlreadyOpen, error in
+            guard error == nil, let self else { return }
+            Task { @MainActor in
+                guard let leafDoc = openedDocument as? LeafDocument,
+                      let openedController = leafDoc.windowControllers.first as? LeafWindowController else {
+                    return
+                }
+                let alreadyOpen = wasAlreadyOpen || documentWasAlreadyOpen
+                if let presentation, (!alreadyOpen || openedController.sidebarModel.workspaceStore.rootURL == nil) {
+                    openedController.applyWorkspacePresentation(presentation)
+                }
+                // Tab newly opened documents into the current window, while preserving existing
+                // side-by-side multi-window layouts for already-open documents.
+                if !alreadyOpen,
+                   let openedWindow = openedController.window,
+                   let currentWindow,
+                   openedWindow !== currentWindow,
+                   openedWindow.tabGroup !== currentWindow.tabGroup {
+                    currentWindow.addTabbedWindow(openedWindow, ordered: .above)
+                    openedWindow.makeKeyAndOrderFront(nil)
+                }
+                if shouldCloseCleanUntitledPlaceholder,
+                   let currentDocument,
+                   currentDocument !== leafDoc {
+                    currentDocument.close()
+                }
+            }
+        }
+    }
+
+    private func shouldReduceMotion() -> Bool {
+        if let reduceMotionOverride {
+            return reduceMotionOverride
+        }
+        if let canvasOverride = canvasHost.reduceMotionOverride {
+            return canvasOverride
+        }
+        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 }

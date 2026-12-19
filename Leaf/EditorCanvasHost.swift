@@ -42,6 +42,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     var onUndoRedoApplied: (() -> Void)?
     var onReloadExternalDiskVersion: (() -> Void)?
     var onKeepCurrentEdits: (() -> Void)?
+    var onOutlineChanged: ((DocumentOutline, BlockID?) -> Void)?
+    var onActiveOutlineHeadingChanged: ((BlockID?) -> Void)?
     var urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     /// Test hook to force Reduce Motion on or off; when `nil`, follows macOS accessibility setting.
     var reduceMotionOverride: Bool?
@@ -77,8 +79,17 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     private(set) var lastAnimationDuration: TimeInterval = 0
     private(set) var lastModeTransitionUsedAnimation: Bool = false
     private(set) var lastModeTransitionDuration: TimeInterval = 0
+    private(set) var lastOutlineScrollUsedAnimation: Bool = false
+    private(set) var lastOutlineScrollDuration: TimeInterval = 0
+    private(set) var currentActiveOutlineHeadingID: BlockID?
     private(set) var isExternalChangeBannerVisible: Bool = false
     private var modeTransitionToken: UInt64 = 0
+    private var programmaticScrollToken: UInt64 = 0
+    private var isProgrammaticOutlineScrolling: Bool = false
+    private var pinnedActiveOutlineHeadingID: BlockID?
+    private var lastProgrammaticScrollTargetY: CGFloat?
+    private var cachedOutline: DocumentOutline = .empty
+    private var cachedHeadingOffsets: [(BlockID, Double)] = []
     private var linkPopoverSession: ActiveLinkPopover?
     private var imagePopoverSession: ActiveImagePopover?
 
@@ -334,6 +345,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 }
             }
         }
+        notifyOutlineDidChange()
     }
 
     func setExternalChangeBannerVisible(_ visible: Bool, animated: Bool = true) {
@@ -413,6 +425,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             let clampedY = max(0, min(savedScrollOrigin.y, maxY))
             scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
             scrollView.reflectScrolledClipView(scrollView.contentView)
+            notifyOutlineDidChange()
 
         case .source:
             session.load(markdown: markdown, documentURL: documentURL)
@@ -422,12 +435,18 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 window?.makeFirstResponder(sourceEditorView.textView)
                 sourceEditorView.restoreScrollOrigin(preservedScroll)
             }
+            notifyOutlineDidChange()
         }
     }
 
     internal func applySessionSelectionToRenderedViews(makeFirstResponder: Bool) {
         isRestoringResponder = true
-        defer { isRestoringResponder = false }
+        defer {
+            isRestoringResponder = false
+            if !isProgrammaticOutlineScrolling {
+                syncActiveOutlineHeadingFromSelection()
+            }
+        }
 
         syncSelectionHighlights()
 
@@ -567,6 +586,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             focusPositionIfNeeded(caretPosition, forceResponderTransfer: structureChanged)
         }
         syncSelectionHighlights()
+        notifyOutlineDidChange()
     }
 
     // MARK: - Scroll View Setup
@@ -599,6 +619,17 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             self?.handleMouseUpForDragSelection(event) ?? true
         }
         scrollView.documentView = documentContainer
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScrollBoundsDidChangeNotification(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+    }
+
+    @objc private func handleScrollBoundsDidChangeNotification(_ notification: Notification) {
+        handleCanvasScrollDidChange()
     }
 
     private func configureSourceModeAndBanner() {
@@ -607,11 +638,15 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         sourceEditorView.onSourceTextChanged = { [weak self] text in
             guard let self else { return }
             if self.session.updateSourceText(text) {
+                self.notifyOutlineDidChange()
                 self.onUserEdit?()
             }
         }
         sourceEditorView.onComposingChanged = { [weak self] composing in
             self?.session.setComposing(composing)
+        }
+        sourceEditorView.onViewportOrSelectionChanged = { [weak self] utf16Offset, isAtBottom in
+            self?.handleSourceViewportOrSelectionChange(utf16Offset: utf16Offset, isAtBottom: isAtBottom)
         }
         sourceEditorView.highlightSpansProvider = { [weak self] in
             self?.session.sourceHighlightSpans() ?? []
@@ -653,6 +688,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             guard let self, !self.isRestoringResponder else { return }
             self.session.setSelection(selection)
             self.syncSelectionHighlights()
+            self.syncActiveOutlineHeadingFromSelection()
         }
         view.onReplaceText = { [weak self] selection, replacement in
             guard let self else { return selection.focus }
@@ -749,6 +785,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 guard let self, !self.isRestoringResponder else { return }
                 self.session.setSelection(.collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0)))
                 self.syncSelectionHighlights()
+                self.syncActiveOutlineHeadingFromSelection()
             }
             hrView.selectionCoordinator = self
             return hrView
@@ -842,6 +879,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     )
                 )
                 self.syncSelectionHighlights()
+                self.syncActiveOutlineHeadingFromSelection()
             }
             tableView.onTypingStyleQuery = { [weak self] blockID, coord, offset, isReplacing in
                 self?.session.currentTableCellTypingStyle(
@@ -957,6 +995,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 guard let self, !self.isRestoringResponder else { return }
                 self.session.setSelection(.collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0)))
                 self.syncSelectionHighlights()
+                self.syncActiveOutlineHeadingFromSelection()
             }
             imageView.onHeightChanged = { [weak self] animated in
                 self?.layoutCanvasItems(animated: animated, newlyInserted: [])
@@ -977,6 +1016,217 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let focus = DocumentPosition(blockID: blockID, utf16Offset: range.location + range.length)
         session.setSelection(DocumentSelection(anchor: anchor, focus: focus))
         syncSelectionHighlights()
+        syncActiveOutlineHeadingFromSelection()
+    }
+
+    // MARK: - Live Outline Navigation & Scroll Tracking
+
+    static func scrollClipView(
+        of scrollView: NSScrollView,
+        toY targetY: CGFloat,
+        animated: Bool,
+        duration: TimeInterval = transitionDuration,
+        onComplete: (@MainActor () -> Void)? = nil
+    ) {
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = duration
+                ctx.allowsImplicitAnimation = true
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: targetY))
+            }, completionHandler: {
+                Task { @MainActor in
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                    onComplete?()
+                }
+            })
+        } else {
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            onComplete?()
+        }
+    }
+
+    func headingVerticalOffset(for blockID: BlockID) -> CGFloat? {
+        for item in canvasItems {
+            guard case .flowSegment(let segment) = item,
+                  segment.blocks.contains(where: { $0.id == blockID }),
+                  let flowView = mountedViews[segment.id] as? FlowTextView else {
+                continue
+            }
+            let localRect = flowView.boundingRect(
+                for: .collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0))
+            )
+            let docRect = flowView.convert(localRect, to: documentContainer)
+            return docRect.minY
+        }
+        return nil
+    }
+
+    func activeOutlineHeadingIDForCurrentScroll() -> BlockID? {
+        guard !cachedOutline.isEmpty else { return nil }
+        if cachedHeadingOffsets.isEmpty {
+            rebuildCachedHeadingOffsets()
+        }
+        guard !cachedHeadingOffsets.isEmpty else {
+            return session.activeOutlineHeadingID()
+        }
+        let currentY = scrollView.contentView.bounds.minY
+        let maxY = max(0, documentContainer.frame.height - scrollView.contentSize.height)
+        let isAtBottom = maxY > 1 && currentY >= maxY - 2
+        return DocumentOutline.activeHeadingID(
+            forScrollY: Double(currentY),
+            headingOffsets: cachedHeadingOffsets,
+            activationMargin: 48,
+            isAtBottom: isAtBottom
+        )
+    }
+
+    /// Smoothly scrolls the canvas to the target heading Block and places the caret at its start.
+    @discardableResult
+    func scrollToOutlineItem(
+        blockID: BlockID,
+        outlineIndex: Int? = nil,
+        animated: Bool = true
+    ) -> Bool {
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        let useAnimation = animated && !shouldReduceMotion()
+        lastOutlineScrollUsedAnimation = useAnimation
+        lastOutlineScrollDuration = useAnimation ? Self.transitionDuration : 0
+
+        if session.mode == .source {
+            let resolvedIndex = outlineIndex ?? cachedOutline.items.firstIndex(where: { $0.id == blockID })
+            guard let resolvedIndex,
+                  let utf16Offset = session.sourceHeadingUTF16Offset(atOutlineIndex: resolvedIndex) else {
+                return false
+            }
+            pinnedActiveOutlineHeadingID = blockID
+            updateActiveOutlineHeading(blockID)
+            sourceEditorView.scrollToUTF16Offset(
+                utf16Offset,
+                animated: useAnimation,
+                duration: Self.transitionDuration
+            )
+            return true
+        }
+
+        guard session.navigateToOutlineItem(blockID: blockID) != nil else {
+            return false
+        }
+
+        layoutCanvasItems(animated: false, newlyInserted: [])
+        let headingY = headingVerticalOffset(for: blockID) ?? 0
+        let maxY = max(0, documentContainer.frame.height - scrollView.contentSize.height)
+        let targetY = max(0, min(headingY - 36, maxY))
+
+        let startingOrigin = scrollView.contentView.bounds.origin
+        pinnedActiveOutlineHeadingID = blockID
+        lastProgrammaticScrollTargetY = targetY
+        updateActiveOutlineHeading(blockID)
+
+        isProgrammaticOutlineScrolling = true
+        applySessionSelectionToRenderedViews(makeFirstResponder: true)
+        if scrollView.contentView.bounds.origin != startingOrigin {
+            scrollView.contentView.scroll(to: startingOrigin)
+        }
+
+        programmaticScrollToken &+= 1
+        let token = programmaticScrollToken
+
+        Self.scrollClipView(
+            of: scrollView,
+            toY: targetY,
+            animated: useAnimation,
+            duration: Self.transitionDuration
+        ) { [weak self] in
+            guard let self, self.programmaticScrollToken == token else { return }
+            self.isProgrammaticOutlineScrolling = false
+        }
+        return true
+    }
+
+    internal func notifyOutlineDidChange() {
+        let outline = session.outline
+        cachedOutline = outline
+        if session.mode == .rendered {
+            rebuildCachedHeadingOffsets()
+        } else {
+            cachedHeadingOffsets = []
+        }
+
+        let activeID: BlockID?
+        if let pinned = pinnedActiveOutlineHeadingID,
+           outline.items.contains(where: { $0.id == pinned }) {
+            activeID = pinned
+        } else if session.mode == .rendered {
+            pinnedActiveOutlineHeadingID = nil
+            activeID = session.activeOutlineHeadingID() ?? activeOutlineHeadingIDForCurrentScroll()
+        } else {
+            pinnedActiveOutlineHeadingID = nil
+            let caretOffset = sourceEditorView.currentSelectedRange.location
+            activeID = session.activeSourceOutlineHeadingID(
+                atUTF16Offset: caretOffset,
+                isAtBottom: sourceEditorView.isScrolledToBottom
+            )
+        }
+        currentActiveOutlineHeadingID = activeID
+        onOutlineChanged?(outline, activeID)
+    }
+
+    private func rebuildCachedHeadingOffsets() {
+        guard !cachedOutline.isEmpty else {
+            cachedHeadingOffsets = []
+            return
+        }
+        var offsets: [(BlockID, Double)] = []
+        offsets.reserveCapacity(cachedOutline.items.count)
+        for item in cachedOutline.items {
+            if let y = headingVerticalOffset(for: item.id) {
+                offsets.append((item.id, Double(y)))
+            }
+        }
+        cachedHeadingOffsets = offsets
+    }
+
+    private func syncActiveOutlineHeadingFromSelection() {
+        guard session.mode == .rendered else { return }
+        pinnedActiveOutlineHeadingID = nil
+        lastProgrammaticScrollTargetY = nil
+        let active = session.activeOutlineHeadingID() ?? activeOutlineHeadingIDForCurrentScroll()
+        updateActiveOutlineHeading(active)
+    }
+
+    private func handleCanvasScrollDidChange() {
+        guard session.mode == .rendered, !isProgrammaticOutlineScrolling else { return }
+        let currentY = scrollView.contentView.bounds.minY
+        if let pinned = pinnedActiveOutlineHeadingID, let targetY = lastProgrammaticScrollTargetY {
+            if abs(currentY - targetY) <= 2.0 {
+                updateActiveOutlineHeading(pinned)
+                return
+            }
+            pinnedActiveOutlineHeadingID = nil
+            lastProgrammaticScrollTargetY = nil
+        }
+        updateActiveOutlineHeading(activeOutlineHeadingIDForCurrentScroll())
+    }
+
+    private func handleSourceViewportOrSelectionChange(utf16Offset: Int, isAtBottom: Bool) {
+        guard session.mode == .source else { return }
+        pinnedActiveOutlineHeadingID = nil
+        lastProgrammaticScrollTargetY = nil
+        let active = session.activeSourceOutlineHeadingID(
+            atUTF16Offset: utf16Offset,
+            isAtBottom: isAtBottom
+        )
+        updateActiveOutlineHeading(active)
+    }
+
+    private func updateActiveOutlineHeading(_ headingID: BlockID?) {
+        guard currentActiveOutlineHeadingID != headingID else { return }
+        currentActiveOutlineHeadingID = headingID
+        onActiveOutlineHeadingChanged?(headingID)
     }
 
     // MARK: - Heavy Block Actions & Cross-Segment Focus Navigation
@@ -1433,6 +1683,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     for view in self.mountedViews.values {
                         (view as? FlowTextView)?.refreshViewportLayout()
                     }
+                    self.rebuildCachedHeadingOffsets()
                 }
             })
         } else {
@@ -1441,6 +1692,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 view.alphaValue = 1.0
                 (view as? FlowTextView)?.refreshViewportLayout()
             }
+            rebuildCachedHeadingOffsets()
         }
     }
 

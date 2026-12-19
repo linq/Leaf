@@ -26,6 +26,24 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    /// Fallback handler for File -> Open Workspace… when zero Document windows are currently open.
+    @MainActor
+    @objc func openWorkspace(_ sender: Any?) {
+        LeafWindowController.presentWorkspaceOpenPanel(
+            for: nil,
+            initialDirectory: WorkspaceCoordinator.shared.activeWorkspaceURL
+        ) { folderURL in
+            if let existingController = NSApplication.shared.keyWindow?.windowController as? LeafWindowController {
+                existingController.openWorkspace(url: folderURL, revealSidebar: true, animated: true)
+                return
+            }
+            if let document = (try? NSDocumentController.shared.openUntitledDocumentAndDisplay(true)) as? LeafDocument,
+               let controller = document.windowControllers.first as? LeafWindowController {
+                controller.openWorkspace(url: folderURL, revealSidebar: true, animated: true)
+            }
+        }
+    }
+
     private func installMainMenu() {
         let mainMenu = NSMenu()
 
@@ -48,6 +66,12 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(withTitle: "New", action: #selector(NSDocumentController.newDocument(_:)), keyEquivalent: "n")
         fileMenu.addItem(withTitle: "Open…", action: #selector(NSDocumentController.openDocument(_:)), keyEquivalent: "o")
+        let openWorkspace = fileMenu.addItem(
+            withTitle: "Open Workspace…",
+            action: #selector(LeafWindowController.openWorkspace(_:)),
+            keyEquivalent: "O"
+        )
+        openWorkspace.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileMenu.addItem(withTitle: "Save…", action: #selector(NSDocument.save(_:)), keyEquivalent: "s")
@@ -95,6 +119,25 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         // View menu
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
+        let toggleSidebarItem = viewMenu.addItem(
+            withTitle: "Show Sidebar",
+            action: #selector(LeafWindowController.toggleSidebar(_:)),
+            keyEquivalent: "s"
+        )
+        toggleSidebarItem.keyEquivalentModifierMask = [.command, .control]
+        let showWorkspaceItem = viewMenu.addItem(
+            withTitle: "Workspace Documents",
+            action: #selector(LeafWindowController.showWorkspaceSidebar(_:)),
+            keyEquivalent: "1"
+        )
+        showWorkspaceItem.keyEquivalentModifierMask = [.command, .control]
+        let showOutlineItem = viewMenu.addItem(
+            withTitle: "Document Outline",
+            action: #selector(LeafWindowController.showOutlineSidebar(_:)),
+            keyEquivalent: "2"
+        )
+        showOutlineItem.keyEquivalentModifierMask = [.command, .control]
+        viewMenu.addItem(.separator())
         viewMenu.addItem(
             withTitle: "Source Mode",
             action: #selector(EditorCanvasHost.toggleSourceMode(_:)),

@@ -26,6 +26,12 @@ public final class EditorSession {
     internal var lineEnding: String = "\n"
     internal var sourceBuffer: String = ""
     internal var hasSourceEdits: Bool = false
+    internal struct SourceOutlineCache {
+        let source: String
+        let outline: DocumentOutline
+        let headingUTF16Offsets: [Int]
+    }
+    internal var sourceOutlineCache: SourceOutlineCache?
     internal struct PendingTypingStyle: Equatable, Sendable {
         let style: TypingStyle
         let position: DocumentPosition
@@ -132,6 +138,7 @@ public final class EditorSession {
         self.lineEnding = parsed.lineEnding
         self.sourceBuffer = markdown
         self.hasSourceEdits = false
+        self.sourceOutlineCache = nil
         self.hasStructuralChanges = false
         self.isComposing = false
         self.activeTableCellSelection = nil
@@ -167,6 +174,7 @@ public final class EditorSession {
             self.trailingTrivia = parsed.trailingTrivia
             self.lineEnding = parsed.lineEnding
             self.hasSourceEdits = false
+            self.sourceOutlineCache = nil
             self.hasStructuralChanges = false
             syncFlowSegmentIDs(reset: true)
             return

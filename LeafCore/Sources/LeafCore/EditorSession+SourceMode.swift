@@ -18,6 +18,7 @@ extension EditorSession {
         case .source:
             sourceBuffer = serializeMarkdown()
             hasSourceEdits = false
+            sourceOutlineCache = nil
             mode = .source
             isComposing = false
             activeTableCellSelection = nil
@@ -30,6 +31,7 @@ extension EditorSession {
             trailingTrivia = parsed.trailingTrivia
             lineEnding = parsed.lineEnding
             hasSourceEdits = false
+            sourceOutlineCache = nil
             hasStructuralChanges = false
             isComposing = false
             activeTableCellSelection = nil
