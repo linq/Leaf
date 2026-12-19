@@ -8,8 +8,14 @@ private final class FlippedTableContainerView: NSView {
 
 // MARK: - Inline Code Pill Layout Manager for Table Cells
 
+/// Supplies the palette used to draw inline code pills; adopted by both the lightweight cell host and the cell editor.
+@MainActor
+protocol TableCellPaletteProviding: AnyObject, Sendable {
+    var themePalette: LeafThemePalette { get }
+}
+
 private final class TableCellLayoutManager: NSLayoutManager {
-    weak var ownerCellView: TableCellTextView?
+    weak var ownerCellView: (any TableCellPaletteProviding)?
 
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
@@ -73,7 +79,10 @@ private final class TableCellLayoutManager: NSLayoutManager {
 
 // MARK: - Table Cell Text View (Rich Inline Runs + IME Protection)
 
-final class TableCellTextView: NSTextView {
+final class TableCellTextView: NSTextView, TableCellPaletteProviding {
+    /// Padding between the cell edge and its text, shared with `TableCellHostView` so both measure and draw identically.
+    static let cellTextInset = NSSize(width: 13, height: 8)
+
     var rowIndex: Int {
         didSet {
             if rowIndex != oldValue {
@@ -94,6 +103,10 @@ final class TableCellTextView: NSTextView {
     private var isSyncingModel: Bool { modelSyncDepth > 0 }
     private var isSettingMarkedText = false
     private var preMarkedRange: NSRange?
+    /// Set once this editor has received a single click. When the first click of a double or triple click
+    /// landed on the display-only `TableCellHostView`, this view's gesture recognizers saw only the later
+    /// clicks and AppKit would just place the caret, so `mouseDown` selects the word or paragraph itself.
+    private var hasReceivedPrimaryClick = false
 
     var coordinate: TableCellCoordinate {
         TableCellCoordinate(row: rowIndex, column: columnIndex)
@@ -154,7 +167,7 @@ final class TableCellTextView: NSTextView {
         isAutomaticQuoteSubstitutionEnabled = false
         isAutomaticDashSubstitutionEnabled = false
         isAutomaticTextReplacementEnabled = false
-        textContainerInset = NSSize(width: 13, height: 8)
+        textContainerInset = TableCellTextView.cellTextInset
         insertionPointColor = palette.caretColor
         selectedTextAttributes = [.backgroundColor: palette.selectionFill]
 
@@ -351,6 +364,13 @@ final class TableCellTextView: NSTextView {
 
     override func mouseDown(with event: NSEvent) {
         let viewPoint = convert(event.locationInWindow, from: nil)
+        if event.clickCount == 1 {
+            hasReceivedPrimaryClick = true
+        } else if !hasReceivedPrimaryClick && !hasMarkedText() {
+            hasReceivedPrimaryClick = true
+            selectForMultiClick(clickCount: event.clickCount, atViewPoint: viewPoint)
+            return
+        }
         if !hasMarkedText() && event.clickCount == 1 && selectionCoordinator?.handleMouseDownForDragSelection(event) == true {
             return
         }
@@ -385,6 +405,26 @@ final class TableCellTextView: NSTextView {
         guard totalLen > 0 else { return 0 }
         let idx = characterIndexForInsertion(at: point)
         return max(0, min(idx, totalLen))
+    }
+
+    /// Word selection for a double click, paragraph selection for a triple click, matching NSTextView.
+    private func selectForMultiClick(clickCount: Int, atViewPoint point: NSPoint) {
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        let totalLen = (string as NSString).length
+        guard totalLen > 0, let lm = layoutManager, let tc = textContainer else { return }
+        lm.ensureLayout(for: tc)
+        let origin = textContainerOrigin
+        // The character whose glyph is under the pointer, not the insertion point after it.
+        let index = lm.characterIndex(
+            for: NSPoint(x: point.x - origin.x, y: point.y - origin.y),
+            in: tc,
+            fractionOfDistanceBetweenInsertionPoints: nil
+        )
+        let probe = NSRange(location: max(0, min(index, totalLen - 1)), length: 0)
+        let granularity: NSSelectionGranularity = clickCount >= 3 ? .selectByParagraph : .selectByWord
+        setSelectedRange(selectionRange(forProposedRange: probe, granularity: granularity))
     }
 
     func setSilentSelectedRange(_ range: NSRange) {
@@ -831,7 +871,7 @@ final class TableCellTextView: NSTextView {
         ]
     }
 
-    private static func renderAttributedString(
+    static func renderAttributedString(
         for cell: TableCell,
         isHeader: Bool,
         alignment: TableColumnAlignment,
@@ -860,6 +900,346 @@ final class TableCellTextView: NSTextView {
     }
 }
 
+// MARK: - Table Cell Host (Lightweight Display + On-Demand Editor)
+
+/// One table cell. Draws its text with a private TextKit 1 stack and only creates a
+/// `TableCellTextView` editor when the cell is focused, clicked, or otherwise needs editing.
+///
+/// Every `NSTextView` on macOS 26 installs about 15 gesture recognizers at init, roughly 70 KB per view,
+/// so giving each cell its own editor made table-heavy documents use hundreds of megabytes.
+final class TableCellHostView: NSView, TableCellPaletteProviding {
+    var rowIndex: Int {
+        didSet { editor?.rowIndex = rowIndex }
+    }
+    var columnIndex: Int {
+        didSet { editor?.columnIndex = columnIndex }
+    }
+    private(set) var isHeader: Bool
+    private(set) var columnAlignment: TableColumnAlignment
+    private(set) var currentCell: TableCell
+    private(set) var themePalette: LeafThemePalette
+    private(set) var editorPreferences: EditorPreferences
+    /// The live editor, present only while the cell is being edited.
+    private(set) var editor: TableCellTextView?
+
+    private var findMatchRanges: [Range<Int>] = []
+    private var activeFindMatchRange: Range<Int>?
+    private var displayTextIsStale = false
+
+    private let displayStorage = NSTextStorage()
+    private let displayLayoutManager = TableCellLayoutManager()
+    private let displayContainer = NSTextContainer(size: NSSize(width: 140, height: CGFloat.greatestFiniteMagnitude))
+
+    var onDisplayMouseDown: ((TableCellHostView, NSEvent) -> Void)?
+    var onDisplayMouseDragged: ((NSEvent) -> Void)?
+    var onDisplayMouseUp: ((TableCellHostView, NSEvent) -> Void)?
+    var onDisplayMenuRequest: ((TableCellHostView, NSEvent) -> NSMenu?)?
+    var onPointerEntered: ((TableCellHostView) -> Void)?
+    var onPointerExited: ((TableCellHostView) -> Void)?
+    /// Whether the pointer is over this cell; the table keeps hovered editors alive so real clicks land on them.
+    private(set) var isPointerInside = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    var coordinate: TableCellCoordinate {
+        TableCellCoordinate(row: rowIndex, column: columnIndex)
+    }
+
+    override var isFlipped: Bool { true }
+
+    init(
+        rowIndex: Int,
+        columnIndex: Int,
+        isHeader: Bool,
+        alignment: TableColumnAlignment,
+        cell: TableCell,
+        palette: LeafThemePalette,
+        preferences: EditorPreferences
+    ) {
+        self.rowIndex = rowIndex
+        self.columnIndex = columnIndex
+        self.isHeader = isHeader
+        self.columnAlignment = alignment
+        self.currentCell = cell
+        self.themePalette = palette
+        self.editorPreferences = preferences
+        super.init(frame: NSRect(x: 0, y: 0, width: 140, height: 34))
+
+        displayContainer.lineFragmentPadding = 0
+        displayLayoutManager.addTextContainer(displayContainer)
+        displayStorage.addLayoutManager(displayLayoutManager)
+        displayLayoutManager.ownerCellView = self
+        renderDisplayText()
+
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    // MARK: Editor lifecycle
+
+    func installEditor(_ newEditor: TableCellTextView) {
+        removeEditor(force: true)
+        newEditor.frame = bounds
+        newEditor.autoresizingMask = [.width, .height]
+        newEditor.rowIndex = rowIndex
+        newEditor.columnIndex = columnIndex
+        newEditor.setFindHighlights(ranges: findMatchRanges, activeRange: activeFindMatchRange)
+        addSubview(newEditor)
+        editor = newEditor
+        needsDisplay = true
+    }
+
+    /// Drops the editor and returns to drawing the text directly.
+    /// Without `force`, keeps an editor that is first responder or holds IME marked text.
+    @discardableResult
+    func removeEditor(force: Bool = false) -> Bool {
+        guard let current = editor else { return false }
+        if !force {
+            if current.hasMarkedText() { return false }
+            if let window = current.window, window.firstResponder === current { return false }
+        }
+        current.removeFromSuperview()
+        editor = nil
+        if displayTextIsStale {
+            renderDisplayText()
+        }
+        needsDisplay = true
+        return true
+    }
+
+    // MARK: Model sync
+
+    func apply(
+        cell: TableCell,
+        isHeader: Bool,
+        alignment: TableColumnAlignment,
+        caretOffset: Int?,
+        force: Bool = false
+    ) {
+        let changed = force
+            || cell != currentCell
+            || self.isHeader != isHeader
+            || columnAlignment != alignment
+        currentCell = cell
+        self.isHeader = isHeader
+        columnAlignment = alignment
+
+        if let editor {
+            editor.apply(cell: cell, isHeader: isHeader, alignment: alignment, caretOffset: caretOffset, force: force)
+            if changed { displayTextIsStale = true }
+            return
+        }
+        if changed || displayTextIsStale {
+            renderDisplayText()
+            needsDisplay = true
+        }
+    }
+
+    func applyAppearance(palette: LeafThemePalette, preferences: EditorPreferences) {
+        themePalette = palette
+        editorPreferences = preferences
+        if let editor {
+            editor.applyAppearance(palette: palette, preferences: preferences)
+            displayTextIsStale = true
+        } else {
+            renderDisplayText()
+            needsDisplay = true
+        }
+    }
+
+    func setFindHighlights(ranges: [Range<Int>], activeRange: Range<Int>?) {
+        let clamped = FindHighlightStyle.clamp(
+            ranges: ranges,
+            activeRange: activeRange,
+            utf16Length: (currentCell.plainText as NSString).length
+        )
+        guard findMatchRanges != clamped.ranges || activeFindMatchRange != clamped.activeRange else { return }
+        findMatchRanges = clamped.ranges
+        activeFindMatchRange = clamped.activeRange
+        if let editor {
+            editor.setFindHighlights(ranges: ranges, activeRange: activeRange)
+        } else {
+            applyDisplayFindHighlights()
+            needsDisplay = true
+        }
+    }
+
+    private func renderDisplayText() {
+        let attributed = TableCellTextView.renderAttributedString(
+            for: currentCell,
+            isHeader: isHeader,
+            alignment: columnAlignment,
+            preferences: editorPreferences,
+            palette: themePalette
+        )
+        displayStorage.setAttributedString(attributed)
+        displayTextIsStale = false
+        applyDisplayFindHighlights()
+        setAccessibilityValue(currentCell.plainText)
+    }
+
+    private func applyDisplayFindHighlights() {
+        FindHighlightStyle.applyTemporaryHighlights(
+            FindHighlightSet(ranges: findMatchRanges, activeRange: activeFindMatchRange),
+            to: displayLayoutManager,
+            utf16Length: displayStorage.length,
+            clearExisting: true,
+            matchColor: themePalette.findMatchFill,
+            activeColor: themePalette.findActiveFill
+        )
+    }
+
+    // MARK: Geometry
+
+    private var textOrigin: NSPoint {
+        NSPoint(x: TableCellTextView.cellTextInset.width, y: TableCellTextView.cellTextInset.height)
+    }
+
+    private func syncDisplayContainerWidth(toCellWidth width: CGFloat) {
+        let textWidth = max(36, width - TableCellTextView.cellTextInset.width * 2)
+        if abs(displayContainer.containerSize.width - textWidth) > 0.5 {
+            displayContainer.containerSize = NSSize(width: textWidth, height: CGFloat.greatestFiniteMagnitude)
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncDisplayContainerWidth(toCellWidth: newSize.width)
+    }
+
+    func computeRequiredHeight(forWidth width: CGFloat) -> CGFloat {
+        if let editor {
+            return editor.computeRequiredHeight(forWidth: width)
+        }
+        syncDisplayContainerWidth(toCellWidth: width)
+        displayLayoutManager.ensureLayout(for: displayContainer)
+        let usedHeight = displayLayoutManager.usedRect(for: displayContainer).height
+        return max(34, ceil(usedHeight) + TableCellTextView.cellTextInset.height * 2)
+    }
+
+    func boundingRect(forUTF16Range range: Range<Int>) -> NSRect {
+        if let editor {
+            return convert(editor.boundingRect(forUTF16Range: range), from: editor)
+        }
+        let origin = textOrigin
+        let lm = displayLayoutManager
+        let tc = displayContainer
+        lm.ensureLayout(for: tc)
+        let totalLen = displayStorage.length
+        let start = max(0, min(range.lowerBound, totalLen))
+        let end = max(start, min(range.upperBound, totalLen))
+        if end == start {
+            if totalLen == 0 {
+                return NSRect(x: origin.x, y: origin.y, width: 2, height: 18)
+            }
+            let glyphIndex = lm.glyphIndexForCharacter(at: min(start, totalLen - 1))
+            var rect = lm.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: tc)
+            rect = rect.offsetBy(dx: origin.x, dy: origin.y)
+            rect.size.width = max(2, rect.width)
+            return rect
+        }
+        let glyphRange = lm.glyphRange(forCharacterRange: NSRange(location: start, length: end - start), actualCharacterRange: nil)
+        var rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc).offsetBy(dx: origin.x, dy: origin.y)
+        rect.size.width = max(2, rect.width)
+        rect.size.height = max(16, rect.height)
+        return rect
+    }
+
+    func nearestUTF16Offset(atViewPoint point: NSPoint) -> Int {
+        if let editor {
+            return editor.nearestUTF16Offset(atViewPoint: convert(point, to: editor))
+        }
+        let totalLen = displayStorage.length
+        guard totalLen > 0 else { return 0 }
+        displayLayoutManager.ensureLayout(for: displayContainer)
+        let origin = textOrigin
+        var fraction: CGFloat = 0
+        let index = displayLayoutManager.characterIndex(
+            for: NSPoint(x: point.x - origin.x, y: point.y - origin.y),
+            in: displayContainer,
+            fractionOfDistanceBetweenInsertionPoints: &fraction
+        )
+        let insertion = fraction > 0.5 ? index + 1 : index
+        return max(0, min(insertion, totalLen))
+    }
+
+    // MARK: Drawing & events
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard editor == nil, displayStorage.length > 0 else { return }
+        let glyphRange = displayLayoutManager.glyphRange(for: displayContainer)
+        displayLayoutManager.drawBackground(forGlyphRange: glyphRange, at: textOrigin)
+        displayLayoutManager.drawGlyphs(forGlyphRange: glyphRange, at: textOrigin)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .iBeam)
+    }
+
+    // Hovering creates the editor before the click arrives, so every click of a double or triple click
+    // reaches the same NSTextView and its gesture recognizers, as they did when each cell was an editor.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard event.trackingArea === hoverTrackingArea else {
+            super.mouseEntered(with: event)
+            return
+        }
+        pointerDidEnter()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard event.trackingArea === hoverTrackingArea else {
+            super.mouseExited(with: event)
+            return
+        }
+        pointerDidExit()
+    }
+
+    func pointerDidEnter() {
+        isPointerInside = true
+        onPointerEntered?(self)
+    }
+
+    func pointerDidExit() {
+        isPointerInside = false
+        onPointerExited?(self)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onDisplayMouseDown?(self, event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        onDisplayMouseDragged?(event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        onDisplayMouseUp?(self, event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onDisplayMenuRequest?(self, event) ?? super.menu(for: event)
+    }
+}
+
 // MARK: - Table Row View (Incremental Reuse Container)
 
 final class TableRowView: NSView {
@@ -884,7 +1264,7 @@ final class TableRowView: NSView {
             }
         }
     }
-    private(set) var cellViews: [TableCellTextView] = []
+    private(set) var cellHosts: [TableCellHostView] = []
     var themePalette: LeafThemePalette = LeafTheme.palette(for: .system) {
         didSet { needsDisplay = true }
     }
@@ -903,27 +1283,27 @@ final class TableRowView: NSView {
         fatalError("init(coder:) is unavailable")
     }
 
-    func appendCell(_ cellView: TableCellTextView) {
-        cellView.rowIndex = rowIndex
-        cellView.columnIndex = cellViews.count
-        cellViews.append(cellView)
-        addSubview(cellView)
+    func appendCell(_ cellHost: TableCellHostView) {
+        cellHost.rowIndex = rowIndex
+        cellHost.columnIndex = cellHosts.count
+        cellHosts.append(cellHost)
+        addSubview(cellHost)
         needsLayout = true
         needsDisplay = true
     }
 
-    func insertCell(_ cellView: TableCellTextView, at column: Int) {
-        let clamped = max(0, min(column, cellViews.count))
-        cellViews.insert(cellView, at: clamped)
-        addSubview(cellView)
+    func insertCell(_ cellHost: TableCellHostView, at column: Int) {
+        let clamped = max(0, min(column, cellHosts.count))
+        cellHosts.insert(cellHost, at: clamped)
+        addSubview(cellHost)
         reindexCells()
         needsLayout = true
         needsDisplay = true
     }
 
     func removeCell(at column: Int) {
-        guard column >= 0 && column < cellViews.count else { return }
-        let removed = cellViews.remove(at: column)
+        guard column >= 0 && column < cellHosts.count else { return }
+        let removed = cellHosts.remove(at: column)
         removed.removeFromSuperview()
         reindexCells()
         needsLayout = true
@@ -931,33 +1311,33 @@ final class TableRowView: NSView {
     }
 
     func reindexCells() {
-        for (col, cellView) in cellViews.enumerated() {
-            cellView.rowIndex = rowIndex
-            cellView.columnIndex = col
+        for (col, cellHost) in cellHosts.enumerated() {
+            cellHost.rowIndex = rowIndex
+            cellHost.columnIndex = col
         }
     }
 
     func computeRequiredHeight(forWidth width: CGFloat) -> CGFloat {
-        let count = max(1, cellViews.count)
+        let count = max(1, cellHosts.count)
         let colWidth = width / CGFloat(count)
         var maxHeight: CGFloat = 36
-        for cellView in cellViews {
-            maxHeight = max(maxHeight, cellView.computeRequiredHeight(forWidth: colWidth))
+        for cellHost in cellHosts {
+            maxHeight = max(maxHeight, cellHost.computeRequiredHeight(forWidth: colWidth))
         }
         return maxHeight
     }
 
     override func layout() {
         super.layout()
-        let count = cellViews.count
+        let count = cellHosts.count
         guard count > 0 else { return }
         let totalWidth = bounds.width
         let height = bounds.height
         let colWidth = totalWidth / CGFloat(count)
-        for (idx, cellView) in cellViews.enumerated() {
+        for (idx, cellHost) in cellHosts.enumerated() {
             let x = floor(CGFloat(idx) * colWidth)
             let nextX = idx == count - 1 ? totalWidth : floor(CGFloat(idx + 1) * colWidth)
-            cellView.frame = NSRect(x: x, y: 0, width: max(20, nextX - x), height: height)
+            cellHost.frame = NSRect(x: x, y: 0, width: max(20, nextX - x), height: height)
         }
     }
 
@@ -979,7 +1359,7 @@ final class TableRowView: NSView {
         }
 
         // Vertical dividers between columns
-        let count = cellViews.count
+        let count = cellHosts.count
         if count > 1 {
             let colWidth = bounds.width / CGFloat(count)
             for idx in 1..<count {
@@ -988,6 +1368,26 @@ final class TableRowView: NSView {
             }
         }
     }
+}
+
+// MARK: - Table Toolbar Controls
+
+/// Floating micro-bar controls for one table, created only while the toolbar is shown.
+/// On macOS 26 each NSButton costs about 55 KB even when hidden.
+@MainActor
+final class TableToolbarControls {
+    let view = NSView()
+    let addRowButton = NSButton()
+    let deleteRowButton = NSButton()
+    let addColumnButton = NSButton()
+    let deleteColumnButton = NSButton()
+    let alignLeftButton = NSButton()
+    let alignCenterButton = NSButton()
+    let alignRightButton = NSButton()
+    let alignmentControl = NSSegmentedControl()
+    let deleteTableButton = NSButton()
+    let dividerLeft = NSView()
+    let dividerRight = NSView()
 }
 
 // MARK: - Interactive GFM Table Heavy Block View
@@ -1003,18 +1403,20 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
 
     private let gridContainer = FlippedTableContainerView()
     private let crossBlockSelectionOverlay = CALayer()
-    let toolbarView = NSView()
-    let addRowButton = NSButton()
-    let deleteRowButton = NSButton()
-    let addColumnButton = NSButton()
-    let deleteColumnButton = NSButton()
-    let alignLeftButton = NSButton()
-    let alignCenterButton = NSButton()
-    let alignRightButton = NSButton()
-    let alignmentControl = NSSegmentedControl()
-    let deleteTableButton = NSButton()
-    private let toolbarDividerLeft = NSView()
-    private let toolbarDividerRight = NSView()
+    private var toolbar: TableToolbarControls?
+    /// Accessing any toolbar control creates the toolbar; internal code checks `toolbar` instead so that
+    /// tables nobody hovers or focuses never allocate controls.
+    var toolbarView: NSView { ensureToolbar().view }
+    var addRowButton: NSButton { ensureToolbar().addRowButton }
+    var deleteRowButton: NSButton { ensureToolbar().deleteRowButton }
+    var addColumnButton: NSButton { ensureToolbar().addColumnButton }
+    var deleteColumnButton: NSButton { ensureToolbar().deleteColumnButton }
+    var alignLeftButton: NSButton { ensureToolbar().alignLeftButton }
+    var alignCenterButton: NSButton { ensureToolbar().alignCenterButton }
+    var alignRightButton: NSButton { ensureToolbar().alignRightButton }
+    var alignmentControl: NSSegmentedControl { ensureToolbar().alignmentControl }
+    var deleteTableButton: NSButton { ensureToolbar().deleteTableButton }
+    var hasToolbarControls: Bool { toolbar != nil }
 
     private var hoverTrackingArea: NSTrackingArea?
 
@@ -1042,8 +1444,8 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     weak var selectionCoordinator: (any CanvasSelectionCoordinating)? {
         didSet {
             for rowView in rowViews {
-                for cellView in rowView.cellViews {
-                    cellView.selectionCoordinator = selectionCoordinator
+                for cellHost in rowView.cellHosts {
+                    cellHost.editor?.selectionCoordinator = selectionCoordinator
                 }
             }
         }
@@ -1079,8 +1481,8 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         wantsLayer = true
 
         setupGridContainer()
-        setupToolbar()
         syncRowsIncrementally(to: tableData)
+        applyAppearanceColors()
         updateToolbarControls()
         updateToolbarState(animated: false)
     }
@@ -1097,8 +1499,8 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             self.applyAppearanceColors()
             for rowView in self.rowViews {
                 rowView.themePalette = palette
-                for cellView in rowView.cellViews {
-                    cellView.applyAppearance(palette: palette, preferences: preferences)
+                for cellHost in rowView.cellHosts {
+                    cellHost.applyAppearance(palette: palette, preferences: preferences)
                 }
             }
         }
@@ -1109,7 +1511,9 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             self.applyAppearanceColors()
             for rowView in self.rowViews {
-                for cellView in rowView.cellViews {
+                for cellHost in rowView.cellHosts {
+                    cellHost.needsDisplay = true
+                    guard let cellView = cellHost.editor else { continue }
                     cellView.insertionPointColor = self.themePalette.caretColor
                     cellView.selectedTextAttributes = [.backgroundColor: self.themePalette.selectionFill]
                 }
@@ -1168,7 +1572,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         isCrossBlockSelected = selected
         if selected {
             for rowView in rowViews {
-                for cellView in rowView.cellViews where cellView.selectedRange().length > 0 {
+                for cellView in rowView.cellHosts.compactMap(\.editor) where cellView.selectedRange().length > 0 {
                     cellView.setSilentSelectedRange(NSRange(location: cellView.selectedRange().location, length: 0))
                 }
             }
@@ -1178,27 +1582,27 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
 
     func setFindHighlights(_ highlightsByCell: [TableCellCoordinate: FindHighlightSet]) {
         for rowView in rowViews {
-            for cellView in rowView.cellViews {
-                let entry = highlightsByCell[cellView.coordinate] ?? .empty
-                cellView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
+            for cellHost in rowView.cellHosts {
+                let entry = highlightsByCell[cellHost.coordinate] ?? .empty
+                cellHost.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
             }
         }
     }
 
     func boundingRectInSelf(forCell coordinate: TableCellCoordinate, utf16Range: Range<Int>) -> NSRect? {
-        guard let cellView = cellView(at: coordinate) else { return nil }
-        let cellRect = cellView.boundingRect(forUTF16Range: utf16Range)
-        return convert(cellRect, from: cellView)
+        guard let cellHost = cellHost(at: coordinate) else { return nil }
+        let cellRect = cellHost.boundingRect(forUTF16Range: utf16Range)
+        return convert(cellRect, from: cellHost)
     }
 
     func cellLocation(atTablePoint point: NSPoint) -> (coordinate: TableCellCoordinate, utf16Offset: Int)? {
         for rowView in rowViews {
-            for cellView in rowView.cellViews {
-                let rectInTable = convert(cellView.bounds, from: cellView)
+            for cellHost in rowView.cellHosts {
+                let rectInTable = convert(cellHost.bounds, from: cellHost)
                 if rectInTable.contains(point) {
-                    let pointInCell = convert(point, to: cellView)
-                    let offset = cellView.nearestUTF16Offset(atViewPoint: pointInCell)
-                    return (cellView.coordinate, offset)
+                    let pointInCell = convert(point, to: cellHost)
+                    let offset = cellHost.nearestUTF16Offset(atViewPoint: pointInCell)
+                    return (cellHost.coordinate, offset)
                 }
             }
         }
@@ -1256,18 +1660,45 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         target.setSelectedRange(NSRange(location: lower, length: upper - lower))
     }
 
+    /// Returns the cell's editor, creating it on demand. Use `cellHost(at:)` for read-only geometry
+    /// so that measuring or hit-testing a cell does not allocate an `NSTextView`.
     func cellView(at coordinate: TableCellCoordinate) -> TableCellTextView? {
+        guard let host = cellHost(at: coordinate) else { return nil }
+        if let editor = host.editor {
+            return editor
+        }
+        let editor = makeCellEditor(for: host)
+        host.installEditor(editor)
+        return editor
+    }
+
+    func cellHost(at coordinate: TableCellCoordinate) -> TableCellHostView? {
         guard coordinate.row >= 0 && coordinate.row < rowViews.count else { return nil }
         let rowView = rowViews[coordinate.row]
-        guard coordinate.column >= 0 && coordinate.column < rowView.cellViews.count else { return nil }
-        return rowView.cellViews[coordinate.column]
+        guard coordinate.column >= 0 && coordinate.column < rowView.cellHosts.count else { return nil }
+        return rowView.cellHosts[coordinate.column]
+    }
+
+    /// Number of cells that currently hold a live editor.
+    var liveEditorCount: Int {
+        rowViews.reduce(0) { $0 + $1.cellHosts.filter { $0.editor != nil }.count }
+    }
+
+    /// Drops editors that are neither first responder, composing, nor under the pointer,
+    /// once the table no longer has focus.
+    func releaseIdleCellEditors() {
+        for rowView in rowViews {
+            for cellHost in rowView.cellHosts where !cellHost.isPointerInside {
+                cellHost.removeEditor()
+            }
+        }
     }
 
     func refreshCell(at coordinate: TableCellCoordinate, with cell: TableCell, caretOffset: Int?) {
         tableData.setCell(cell, at: coordinate)
-        guard let cellView = cellView(at: coordinate) else { return }
+        guard let cellHost = cellHost(at: coordinate) else { return }
         let alignment = tableData.alignments[coordinate.column]
-        cellView.apply(
+        cellHost.apply(
             cell: cell,
             isHeader: coordinate.row == 0,
             alignment: alignment,
@@ -1281,7 +1712,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     override func hitTest(_ point: NSPoint) -> NSView? {
         let localPoint = convert(point, from: superview)
         if localPoint.y < toolbarStripHeight {
-            if !toolbarView.isHidden && toolbarView.alphaValue > 0.01 && toolbarView.frame.contains(localPoint) {
+            if let toolbar, !toolbar.view.isHidden && toolbar.view.alphaValue > 0.01 && toolbar.view.frame.contains(localPoint) {
                 return super.hitTest(point)
             }
             return nil
@@ -1294,10 +1725,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         let w = bounds.width
 
         // Floating minimalist top micro-bar aligned top-right
-        let barHeight: CGFloat = 22
-        let barWidth = min(w, 236)
-        toolbarView.frame = NSRect(x: max(0, w - barWidth), y: 0, width: barWidth, height: barHeight)
-        layoutToolbarButtons()
+        layoutToolbar()
 
         // Flipped grid container below the reserved top strip (row 0 header at top, body rows downward)
         let gridWidth = max(120, w)
@@ -1361,24 +1789,24 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             rowView.isLastRow = (r == targetRowCount - 1)
             let targetCells = cellsForRow(r, in: data)
 
-            while rowView.cellViews.count > targetColCount {
-                rowView.removeCell(at: rowView.cellViews.count - 1)
+            while rowView.cellHosts.count > targetColCount {
+                rowView.removeCell(at: rowView.cellHosts.count - 1)
             }
-            while rowView.cellViews.count < targetColCount {
-                let c = rowView.cellViews.count
-                let cellView = makeCellView(
+            while rowView.cellHosts.count < targetColCount {
+                let c = rowView.cellHosts.count
+                let cellHost = makeCellHost(
                     rowIndex: r,
                     columnIndex: c,
                     isHeader: r == 0,
                     alignment: data.alignments[c],
                     cell: targetCells[c]
                 )
-                rowView.appendCell(cellView)
+                rowView.appendCell(cellHost)
             }
 
             rowView.reindexCells()
             for c in 0..<targetColCount {
-                rowView.cellViews[c].apply(
+                rowView.cellHosts[c].apply(
                     cell: targetCells[c],
                     isHeader: r == 0,
                     alignment: data.alignments[c],
@@ -1400,31 +1828,86 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         let rowView = TableRowView(rowIndex: rowIndex, isHeader: rowIndex == 0)
         rowView.themePalette = themePalette
         for (col, cell) in cells.enumerated() {
-            let cellView = makeCellView(
+            let cellHost = makeCellHost(
                 rowIndex: rowIndex,
                 columnIndex: col,
                 isHeader: rowIndex == 0,
                 alignment: alignments[col],
                 cell: cell
             )
-            rowView.appendCell(cellView)
+            rowView.appendCell(cellHost)
         }
         return rowView
     }
 
-    private func makeCellView(
+    private func makeCellHost(
         rowIndex: Int,
         columnIndex: Int,
         isHeader: Bool,
         alignment: TableColumnAlignment,
         cell: TableCell
-    ) -> TableCellTextView {
-        let cellView = TableCellTextView(
+    ) -> TableCellHostView {
+        let host = TableCellHostView(
             rowIndex: rowIndex,
             columnIndex: columnIndex,
             isHeader: isHeader,
             alignment: alignment,
             cell: cell,
+            palette: themePalette,
+            preferences: editorPreferences
+        )
+        host.onDisplayMouseDown = { [weak self] host, event in
+            self?.handleDisplayCellMouseDown(host, event: event)
+        }
+        host.onDisplayMouseDragged = { [weak self] event in
+            self?.selectionCoordinator?.handleMouseDraggedForDragSelection(event)
+        }
+        host.onDisplayMouseUp = { [weak self] host, event in
+            self?.handleDisplayCellMouseUp(host, event: event)
+        }
+        host.onDisplayMenuRequest = { [weak self] host, event in
+            guard let self, let editor = self.cellView(at: host.coordinate) else { return nil }
+            self.focusCell(at: host.coordinate, utf16Offset: host.nearestUTF16Offset(atViewPoint: host.convert(event.locationInWindow, from: nil)))
+            return editor.menu(for: event)
+        }
+        host.onPointerEntered = { [weak self] host in
+            // Adding views mid-drag is harmless, but there is no click to prepare for.
+            guard let self, host.editor == nil, NSEvent.pressedMouseButtons == 0 else { return }
+            _ = self.cellView(at: host.coordinate)
+        }
+        host.onPointerExited = { host in
+            // Never remove the view that owns an in-progress mouse drag; blur releases it later.
+            guard NSEvent.pressedMouseButtons == 0 else { return }
+            host.removeEditor()
+        }
+        return host
+    }
+
+    /// Mirrors `TableCellTextView.mouseDown`: single clicks start a canvas drag selection; anything the
+    /// coordinator declines places the caret in a freshly created editor.
+    private func handleDisplayCellMouseDown(_ host: TableCellHostView, event: NSEvent) {
+        if event.clickCount == 1, selectionCoordinator?.handleMouseDownForDragSelection(event) == true {
+            return
+        }
+        let point = host.convert(event.locationInWindow, from: nil)
+        focusCell(at: host.coordinate, utf16Offset: host.nearestUTF16Offset(atViewPoint: point))
+    }
+
+    private func handleDisplayCellMouseUp(_ host: TableCellHostView, event: NSEvent) {
+        guard let coordinator = selectionCoordinator else { return }
+        let wasSimpleClick = coordinator.handleMouseUpForDragSelection(event)
+        guard wasSimpleClick, event.clickCount == 1,
+              let editor = host.editor, editor.selectedRange().length == 0 else { return }
+        _ = editor.handleLinkClick(atViewPoint: editor.convert(event.locationInWindow, from: nil))
+    }
+
+    private func makeCellEditor(for host: TableCellHostView) -> TableCellTextView {
+        let cellView = TableCellTextView(
+            rowIndex: host.rowIndex,
+            columnIndex: host.columnIndex,
+            isHeader: host.isHeader,
+            alignment: host.columnAlignment,
+            cell: host.currentCell,
             palette: themePalette,
             preferences: editorPreferences
         )
@@ -1478,6 +1961,9 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
                     if !stillInside && self.isFocused {
                         self.isFocused = false
                         self.updateToolbarState(animated: true)
+                    }
+                    if !stillInside {
+                        self.releaseIdleCellEditors()
                     }
                 }
             }
@@ -1624,14 +2110,14 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         let insertedCol = targetCoord.column
         for (r, rowView) in rowViews.enumerated() {
             let cell = cellsForRow(r, in: updatedTable)[insertedCol]
-            let cellView = makeCellView(
+            let cellHost = makeCellHost(
                 rowIndex: r,
                 columnIndex: insertedCol,
                 isHeader: r == 0,
                 alignment: updatedTable.alignments[insertedCol],
                 cell: cell
             )
-            rowView.insertCell(cellView, at: insertedCol)
+            rowView.insertCell(cellHost, at: insertedCol)
         }
         needsLayout = true
         onHeightChanged?(true)
@@ -1682,8 +2168,8 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         guard let updatedTable = onSetColumnAlignment?(blockID, col, alignment) else { return }
         tableData = updatedTable
         // Reuse every existing row and cell view: only update alignment in the affected column
-        for (r, rowView) in rowViews.enumerated() where col < rowView.cellViews.count {
-            rowView.cellViews[col].apply(
+        for (r, rowView) in rowViews.enumerated() where col < rowView.cellHosts.count {
+            rowView.cellHosts[col].apply(
                 cell: cellsForRow(r, in: updatedTable)[col],
                 isHeader: r == 0,
                 alignment: alignment,
@@ -1712,66 +2198,105 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         gridContainer.layer?.addSublayer(crossBlockSelectionOverlay)
     }
 
-    private func setupToolbar() {
+    private func ensureToolbar() -> TableToolbarControls {
+        if let toolbar {
+            return toolbar
+        }
+        let controls = TableToolbarControls()
+        toolbar = controls
+        setupToolbar(controls)
+        let visible = isToolbarVisible
+        controls.view.alphaValue = visible ? 1.0 : 0.0
+        controls.view.isHidden = !visible
+        applyAppearanceColors()
+        updateToolbarControls()
+        layoutToolbar()
+        return controls
+    }
+
+    private func teardownToolbar() {
+        toolbar?.view.removeFromSuperview()
+        toolbar = nil
+    }
+
+    private func layoutToolbar() {
+        guard let toolbar else { return }
+        let w = bounds.width
+        let barHeight: CGFloat = 22
+        let barWidth = min(w, 236)
+        toolbar.view.frame = NSRect(x: max(0, w - barWidth), y: 0, width: barWidth, height: barHeight)
+        layoutToolbarButtons(toolbar)
+    }
+
+    private func setupToolbar(_ controls: TableToolbarControls) {
+        let toolbarView = controls.view
         toolbarView.wantsLayer = true
         toolbarView.layer?.cornerRadius = 5
         toolbarView.layer?.borderWidth = 0.75
         addSubview(toolbarView)
 
         configureIconButton(
-            addRowButton,
+            controls.addRowButton,
+            in: toolbarView,
             symbol: "plus.rectangle.on.rectangle",
             fallbackTitle: "+R",
             toolTip: "Add Row",
             action: #selector(addRowAction(_:))
         )
         configureIconButton(
-            deleteRowButton,
+            controls.deleteRowButton,
+            in: toolbarView,
             symbol: "minus.rectangle",
             fallbackTitle: "-R",
             toolTip: "Delete Row",
             action: #selector(deleteRowAction(_:))
         )
         configureIconButton(
-            addColumnButton,
+            controls.addColumnButton,
+            in: toolbarView,
             symbol: "rectangle.split.2x1",
             fallbackTitle: "+C",
             toolTip: "Add Column",
             action: #selector(addColumnAction(_:))
         )
         configureIconButton(
-            deleteColumnButton,
+            controls.deleteColumnButton,
+            in: toolbarView,
             symbol: "rectangle.badge.minus",
             fallbackTitle: "-C",
             toolTip: "Delete Column",
             action: #selector(deleteColumnAction(_:))
         )
 
-        toolbarDividerLeft.wantsLayer = true
-        toolbarView.addSubview(toolbarDividerLeft)
+        controls.dividerLeft.wantsLayer = true
+        toolbarView.addSubview(controls.dividerLeft)
 
         configureAlignmentButton(
-            alignLeftButton,
+            controls.alignLeftButton,
+            in: toolbarView,
             symbol: "text.alignleft",
             fallbackTitle: "L",
             toolTip: "Align Left",
             action: #selector(alignLeftAction(_:))
         )
         configureAlignmentButton(
-            alignCenterButton,
+            controls.alignCenterButton,
+            in: toolbarView,
             symbol: "text.aligncenter",
             fallbackTitle: "C",
             toolTip: "Align Center",
             action: #selector(alignCenterAction(_:))
         )
         configureAlignmentButton(
-            alignRightButton,
+            controls.alignRightButton,
+            in: toolbarView,
             symbol: "text.alignright",
             fallbackTitle: "R",
             toolTip: "Align Right",
             action: #selector(alignRightAction(_:))
         )
 
+        let alignmentControl = controls.alignmentControl
         alignmentControl.segmentCount = 3
         alignmentControl.trackingMode = .selectOne
         alignmentControl.controlSize = .small
@@ -1780,22 +2305,22 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         alignmentControl.isHidden = true
         toolbarView.addSubview(alignmentControl)
 
-        toolbarDividerRight.wantsLayer = true
-        toolbarView.addSubview(toolbarDividerRight)
+        controls.dividerRight.wantsLayer = true
+        toolbarView.addSubview(controls.dividerRight)
 
         configureIconButton(
-            deleteTableButton,
+            controls.deleteTableButton,
+            in: toolbarView,
             symbol: "trash",
             fallbackTitle: "×",
             toolTip: "Delete Table",
             action: #selector(deleteTableAction(_:))
         )
-
-        applyAppearanceColors()
     }
 
     private func configureAlignmentButton(
         _ button: NSButton,
+        in toolbarView: NSView,
         symbol: String,
         fallbackTitle: String,
         toolTip: String,
@@ -1803,6 +2328,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     ) {
         configureIconButton(
             button,
+            in: toolbarView,
             symbol: symbol,
             fallbackTitle: fallbackTitle,
             toolTip: toolTip,
@@ -1815,6 +2341,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
 
     private func configureIconButton(
         _ button: NSButton,
+        in toolbarView: NSView,
         symbol: String,
         fallbackTitle: String,
         toolTip: String,
@@ -1838,8 +2365,8 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         toolbarView.addSubview(button)
     }
 
-    private func layoutToolbarButtons() {
-        let h = toolbarView.bounds.height
+    private func layoutToolbarButtons(_ controls: TableToolbarControls) {
+        let h = controls.view.bounds.height
         let btnY: CGFloat = 1
         let btnH = h - 2
         let btnW: CGFloat = 24
@@ -1849,29 +2376,29 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         let dividerY = floor((h - dividerH) / 2.0)
 
         var x: CGFloat = 6
-        for button in [addRowButton, deleteRowButton, addColumnButton, deleteColumnButton] {
+        for button in [controls.addRowButton, controls.deleteRowButton, controls.addColumnButton, controls.deleteColumnButton] {
             button.frame = NSRect(x: x, y: btnY, width: btnW, height: btnH)
             x += btnW + tightGap
         }
         x -= tightGap
 
         x += dividerGap
-        toolbarDividerLeft.frame = NSRect(x: x, y: dividerY, width: 1, height: dividerH)
+        controls.dividerLeft.frame = NSRect(x: x, y: dividerY, width: 1, height: dividerH)
         x += 1 + dividerGap
 
         let alignStartX = x
-        for button in [alignLeftButton, alignCenterButton, alignRightButton] {
+        for button in [controls.alignLeftButton, controls.alignCenterButton, controls.alignRightButton] {
             button.frame = NSRect(x: x, y: btnY, width: btnW, height: btnH)
             x += btnW + tightGap
         }
         x -= tightGap
-        alignmentControl.frame = NSRect(x: alignStartX, y: btnY, width: x - alignStartX, height: btnH)
+        controls.alignmentControl.frame = NSRect(x: alignStartX, y: btnY, width: x - alignStartX, height: btnH)
 
         x += dividerGap
-        toolbarDividerRight.frame = NSRect(x: x, y: dividerY, width: 1, height: dividerH)
+        controls.dividerRight.frame = NSRect(x: x, y: dividerY, width: 1, height: dividerH)
         x += 1 + dividerGap
 
-        deleteTableButton.frame = NSRect(x: x, y: btnY, width: btnW, height: btnH)
+        controls.deleteTableButton.frame = NSRect(x: x, y: btnY, width: btnW, height: btnH)
     }
 
     private func applyAppearanceColors() {
@@ -1882,14 +2409,16 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         gridContainer.layer?.backgroundColor = themePalette.canvasBackground.cgColor
         crossBlockSelectionOverlay.isHidden = !isCrossBlockSelected
         crossBlockSelectionOverlay.backgroundColor = themePalette.selectionFill.withAlphaComponent(0.32).cgColor
-        toolbarView.layer?.backgroundColor = themePalette.canvasBackground.withAlphaComponent(0.96).cgColor
-        toolbarView.layer?.borderColor = themePalette.tableBorder.cgColor
-        toolbarDividerLeft.layer?.backgroundColor = themePalette.tableBorder.cgColor
-        toolbarDividerRight.layer?.backgroundColor = themePalette.tableBorder.cgColor
-        for button in [addRowButton, deleteRowButton, addColumnButton, deleteColumnButton] {
-            button.contentTintColor = themePalette.secondaryText
+        if let toolbar {
+            toolbar.view.layer?.backgroundColor = themePalette.canvasBackground.withAlphaComponent(0.96).cgColor
+            toolbar.view.layer?.borderColor = themePalette.tableBorder.cgColor
+            toolbar.dividerLeft.layer?.backgroundColor = themePalette.tableBorder.cgColor
+            toolbar.dividerRight.layer?.backgroundColor = themePalette.tableBorder.cgColor
+            for button in [toolbar.addRowButton, toolbar.deleteRowButton, toolbar.addColumnButton, toolbar.deleteColumnButton] {
+                button.contentTintColor = themePalette.secondaryText
+            }
+            toolbar.deleteTableButton.contentTintColor = NSColor.systemRed.withAlphaComponent(0.72)
         }
-        deleteTableButton.contentTintColor = NSColor.systemRed.withAlphaComponent(0.72)
         updateAlignmentButtonAppearance()
         for rowView in rowViews {
             rowView.themePalette = themePalette
@@ -1898,6 +2427,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     }
 
     private func updateAlignmentButtonAppearance() {
+        guard let toolbar else { return }
         let activeAlignment: TableColumnAlignment
         if activeCell.column >= 0 && activeCell.column < tableData.alignments.count {
             activeAlignment = tableData.alignments[activeCell.column]
@@ -1905,9 +2435,9 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             activeAlignment = .left
         }
         let buttons: [(NSButton, TableColumnAlignment)] = [
-            (alignLeftButton, .left),
-            (alignCenterButton, .center),
-            (alignRightButton, .right)
+            (toolbar.alignLeftButton, .left),
+            (toolbar.alignCenterButton, .center),
+            (toolbar.alignRightButton, .right)
         ]
         for (button, alignment) in buttons {
             let isSelected = (alignment == activeAlignment)
@@ -1922,22 +2452,32 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
 
     private func updateToolbarControls() {
         clampActiveCell()
-        deleteRowButton.isEnabled = activeCell.row > 0 && !tableData.rows.isEmpty
-        deleteColumnButton.isEnabled = tableData.columnCount > 1
+        guard let toolbar else { return }
+        toolbar.deleteRowButton.isEnabled = activeCell.row > 0 && !tableData.rows.isEmpty
+        toolbar.deleteColumnButton.isEnabled = tableData.columnCount > 1
         let alignment = tableData.alignments[activeCell.column]
         switch alignment {
         case .left:
-            alignmentControl.selectedSegment = 0
+            toolbar.alignmentControl.selectedSegment = 0
         case .center:
-            alignmentControl.selectedSegment = 1
+            toolbar.alignmentControl.selectedSegment = 1
         case .right:
-            alignmentControl.selectedSegment = 2
+            toolbar.alignmentControl.selectedSegment = 2
         }
         updateAlignmentButtonAppearance()
     }
 
+    /// Shows the toolbar (creating its controls) or hides it and releases the controls once hidden.
     private func updateToolbarState(animated: Bool) {
         let visible = isToolbarVisible
+        let toolbarView: NSView
+        if visible {
+            toolbarView = ensureToolbar().view
+        } else if let existing = toolbar?.view {
+            toolbarView = existing
+        } else {
+            return
+        }
         let reduceMotion = reduceMotionProvider?() ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if visible {
             toolbarView.isHidden = false
@@ -1951,13 +2491,16 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if !self.isToolbarVisible {
-                        self.toolbarView.isHidden = true
+                        self.teardownToolbar()
                     }
                 }
             })
         } else {
             toolbarView.alphaValue = visible ? 1.0 : 0.0
             toolbarView.isHidden = !visible
+            if !visible {
+                teardownToolbar()
+            }
         }
     }
 

@@ -750,14 +750,17 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     private var isEditorFocused = false
     private var hoverTrackingArea: NSTrackingArea?
 
-    private let headerBar = NSView()
-    let languagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    let lineNumbersButton = NSButton(title: "#", target: nil, action: nil)
+    private var header: CodeBlockHeaderControls?
+    /// Accessing a header control creates the header; internal code checks `header` instead so that code
+    /// blocks nobody hovers or focuses never allocate controls.
+    var languagePopup: NSPopUpButton { ensureHeader().languagePopup }
+    var lineNumbersButton: NSButton { ensureHeader().lineNumbersButton }
     private let gutterField = NSTextField(labelWithString: "1")
     let codeTextView: CodeEditorTextView
 
     var isControlsVisible: Bool {
-        !headerBar.isHidden && headerBar.alphaValue > 0.01
+        guard let header else { return false }
+        return !header.bar.isHidden && header.bar.alphaValue > 0.01
     }
 
     var onCodeChanged: ((BlockID, String) -> Void)?
@@ -808,7 +811,6 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         applyAppearanceColors()
 
         setupEditor(initialCode: block.plainText)
-        setupHeader()
         updateControlsVisibility()
     }
 
@@ -874,8 +876,8 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     func setShowLineNumbers(_ visible: Bool) {
         guard showLineNumbers != visible else { return }
         showLineNumbers = visible
-        lineNumbersButton.state = visible ? .on : .off
-        lineNumbersButton.contentTintColor = showLineNumbers ? themePalette.accent : themePalette.secondaryText
+        header?.lineNumbersButton.state = visible ? .on : .off
+        header?.lineNumbersButton.contentTintColor = showLineNumbers ? themePalette.accent : themePalette.secondaryText
         updateGutter()
         needsLayout = true
         onHeightChanged?(true)
@@ -910,12 +912,61 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
 
     private func updateControlsVisibility() {
         let shouldShow = isHovered || isEditorFocused
-        headerBar.isHidden = !shouldShow
-        headerBar.alphaValue = shouldShow ? 1.0 : 0.0
-        languagePopup.isHidden = !shouldShow
-        languagePopup.alphaValue = shouldShow ? 1.0 : 0.0
-        lineNumbersButton.isHidden = !shouldShow
-        lineNumbersButton.alphaValue = shouldShow ? 1.0 : 0.0
+        if shouldShow {
+            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(teardownHeaderIfIdle), object: nil)
+            setHeaderVisible(true, on: ensureHeader())
+        } else if let header {
+            setHeaderVisible(false, on: header)
+            // Release the controls a moment later, outside menu tracking, so an open language menu is never torn down.
+            perform(#selector(teardownHeaderIfIdle), with: nil, afterDelay: 1.0, inModes: [.default])
+        }
+    }
+
+    private func setHeaderVisible(_ visible: Bool, on header: CodeBlockHeaderControls) {
+        for view in [header.bar, header.languagePopup, header.lineNumbersButton] as [NSView] {
+            view.isHidden = !visible
+            view.alphaValue = visible ? 1.0 : 0.0
+        }
+    }
+
+    @objc private func teardownHeaderIfIdle() {
+        guard !(isHovered || isEditorFocused), let header else { return }
+        for view in [header.bar, header.languagePopup, header.lineNumbersButton] as [NSView] {
+            view.removeFromSuperview()
+        }
+        self.header = nil
+    }
+
+    private func ensureHeader() -> CodeBlockHeaderControls {
+        if let header {
+            return header
+        }
+        let controls = CodeBlockHeaderControls()
+        header = controls
+        setupHeader(controls)
+        setHeaderVisible(isHovered || isEditorFocused, on: controls)
+        layoutHeader()
+        return controls
+    }
+
+    private func layoutHeader() {
+        guard let header else { return }
+        let w = bounds.width
+        let popupWidth: CGFloat = 108
+        header.languagePopup.frame = NSRect(x: max(8, w - popupWidth - 8), y: 5, width: popupWidth, height: 22)
+
+        header.lineNumbersButton.sizeToFit()
+        let lnWidth = max(22, header.lineNumbersButton.frame.width + 6)
+        header.lineNumbersButton.frame = NSRect(
+            x: max(8, header.languagePopup.frame.minX - lnWidth - 4),
+            y: 5,
+            width: lnWidth,
+            height: 22
+        )
+
+        let pillMinX = header.lineNumbersButton.frame.minX - 4
+        let pillWidth = header.languagePopup.frame.maxX - pillMinX + 4
+        header.bar.frame = NSRect(x: pillMinX, y: 4, width: pillWidth, height: 24)
     }
 
     func computeRequiredHeight(forWidth width: CGFloat) -> CGFloat {
@@ -935,16 +986,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         let w = bounds.width
 
         // Floating lightweight language selector + line numbers toggle in top-right corner
-        let popupWidth: CGFloat = 108
-        languagePopup.frame = NSRect(x: max(8, w - popupWidth - 8), y: 5, width: popupWidth, height: 22)
-
-        lineNumbersButton.sizeToFit()
-        let lnWidth = max(22, lineNumbersButton.frame.width + 6)
-        lineNumbersButton.frame = NSRect(x: max(8, languagePopup.frame.minX - lnWidth - 4), y: 5, width: lnWidth, height: 22)
-
-        let pillMinX = lineNumbersButton.frame.minX - 4
-        let pillWidth = languagePopup.frame.maxX - pillMinX + 4
-        headerBar.frame = NSRect(x: pillMinX, y: 4, width: pillWidth, height: 24)
+        layoutHeader()
 
         let gutterWidth: CGFloat = showLineNumbers ? 40 : 4
         let editorHeight = max(32, bounds.height)
@@ -1125,12 +1167,17 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             ? themePalette.accent.cgColor
             : themePalette.codeBlockBorder.cgColor
         layer?.backgroundColor = themePalette.codeBlockBackground.cgColor
-        headerBar.layer?.backgroundColor = themePalette.codeBlockBackground.withAlphaComponent(0.92).cgColor
-        headerBar.layer?.borderColor = themePalette.codeBlockBorder.cgColor
-        lineNumbersButton.contentTintColor = showLineNumbers ? themePalette.accent : themePalette.secondaryText
+        if let header {
+            header.bar.layer?.backgroundColor = themePalette.codeBlockBackground.withAlphaComponent(0.92).cgColor
+            header.bar.layer?.borderColor = themePalette.codeBlockBorder.cgColor
+            header.lineNumbersButton.contentTintColor = showLineNumbers ? themePalette.accent : themePalette.secondaryText
+        }
     }
 
-    private func setupHeader() {
+    private func setupHeader(_ controls: CodeBlockHeaderControls) {
+        let headerBar = controls.bar
+        let languagePopup = controls.languagePopup
+        let lineNumbersButton = controls.lineNumbersButton
         headerBar.wantsLayer = true
         headerBar.layer?.cornerRadius = 4
         headerBar.layer?.borderWidth = 0.75
@@ -1149,7 +1196,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         }
         syncLanguagePopupSelection()
         languagePopup.target = self
-        languagePopup.action = #selector(languagePopupChanged)
+        languagePopup.action = #selector(languagePopupChanged(_:))
         addSubview(languagePopup)
 
         lineNumbersButton.setButtonType(.pushOnPushOff)
@@ -1159,11 +1206,13 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         lineNumbersButton.toolTip = "Toggle Line Numbers"
         lineNumbersButton.state = showLineNumbers ? .on : .off
         lineNumbersButton.target = self
-        lineNumbersButton.action = #selector(lineNumbersToggled)
+        lineNumbersButton.action = #selector(lineNumbersToggled(_:))
         addSubview(lineNumbersButton)
+        lineNumbersButton.contentTintColor = showLineNumbers ? themePalette.accent : themePalette.secondaryText
     }
 
     private func syncLanguagePopupSelection() {
+        guard let languagePopup = header?.languagePopup else { return }
         let resolved = SyntaxLanguage.resolve(language)
         if resolved != .plainText || language.isEmpty {
             if let match = languagePopup.itemArray.first(where: { ($0.representedObject as? String) == resolved.canonicalIdentifier }) {
@@ -1306,12 +1355,21 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         gutterField.isHidden = !showLineNumbers
     }
 
-    @objc private func languagePopupChanged() {
-        let identifier = (languagePopup.selectedItem?.representedObject as? String) ?? ""
+    @objc private func languagePopupChanged(_ sender: NSPopUpButton) {
+        let identifier = (sender.selectedItem?.representedObject as? String) ?? ""
         selectLanguage(identifier)
     }
 
-    @objc private func lineNumbersToggled() {
-        setShowLineNumbers(lineNumbersButton.state == .on)
+    @objc private func lineNumbersToggled(_ sender: NSButton) {
+        setShowLineNumbers(sender.state == .on)
     }
+}
+
+/// Hover/focus header controls for one code block, created only while shown.
+/// On macOS 26 each NSPopUpButton or NSButton costs about 50 KB even when hidden.
+@MainActor
+final class CodeBlockHeaderControls {
+    let bar = NSView()
+    let languagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let lineNumbersButton = NSButton(title: "#", target: nil, action: nil)
 }

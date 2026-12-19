@@ -403,7 +403,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
                     applySessionSelectionToRenderedViews(makeFirstResponder: true)
                     return
                 }
-                if let cellView = tableView.cellView(at: startCell.coordinate) {
+                if let cellView = tableView.cellHost(at: startCell.coordinate) {
                     let cellPoint = cellView.convert(docPoint, from: documentContainer)
                     let clampedOffset = cellView.nearestUTF16Offset(atViewPoint: cellPoint)
                     let lower = min(startCell.offset, clampedOffset)

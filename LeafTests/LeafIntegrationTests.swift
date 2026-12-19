@@ -1095,6 +1095,146 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === host.flowTextViews.last)
     }
 
+    func testTableCellEditorsAndHoverControlsAreCreatedOnDemandAndReleasedOnBlur() throws {
+        let original = """
+        Intro paragraph
+
+        | Name | Value |
+        | --- | --- |
+        | alpha | one |
+        | beta | two words |
+
+        ```swift
+        let x = 1
+        ```
+
+        Outro paragraph
+        """ + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("lazy-cells.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 680)
+        host.layoutSubtreeIfNeeded()
+
+        let tableView = try XCTUnwrap(host.tableBlockViews.first)
+        let codeView = try XCTUnwrap(host.codeBlockViews.first)
+        tableView.layoutSubtreeIfNeeded()
+
+        // Opening the document allocates no cell editors and no hover-only controls.
+        XCTAssertEqual(tableView.liveEditorCount, 0)
+        XCTAssertFalse(tableView.hasToolbarControls)
+        XCTAssertFalse(codeView.isControlsVisible)
+        XCTAssertGreaterThan(tableView.computeRequiredHeight(forWidth: 600), 3 * 34)
+        XCTAssertEqual(tableView.liveEditorCount, 0)
+
+        // A click on a display-only cell goes through canvas drag selection and lands in a fresh editor.
+        let coordinate = TableCellCoordinate(row: 1, column: 0)
+        let cellHost = try XCTUnwrap(tableView.cellHost(at: coordinate))
+        let endRect = cellHost.boundingRect(forUTF16Range: 5..<5)
+        let clickPoint = cellHost.convert(NSPoint(x: endRect.maxX + 40, y: endRect.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: type,
+                location: clickPoint,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            ))
+            if type == .leftMouseDown {
+                cellHost.mouseDown(with: event)
+            } else {
+                cellHost.mouseUp(with: event)
+            }
+        }
+        let editor = try XCTUnwrap(cellHost.editor)
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(editor.string, "alpha")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 0))
+        XCTAssertEqual(tableView.liveEditorCount, 1)
+        XCTAssertTrue(tableView.hasToolbarControls)
+        XCTAssertFalse(tableView.toolbarView.isHidden)
+
+        // Typing through the editor keeps the display text in sync once the editor is gone.
+        editor.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(tableView.tableData.cell(at: coordinate)?.plainText, "alpha!")
+
+        // Leaving the table releases its editor and toolbar.
+        XCTAssertTrue(window.makeFirstResponder(host.flowTextViews[0]))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(tableView.liveEditorCount, 0)
+        XCTAssertFalse(tableView.hasToolbarControls)
+        XCTAssertEqual(cellHost.nearestUTF16Offset(atViewPoint: cellHost.convert(clickPoint, from: nil)), 6)
+
+        // Hovering a cell prepares its editor so real clicks reach NSTextView; leaving releases it again.
+        let hoverHost = try XCTUnwrap(tableView.cellHost(at: TableCellCoordinate(row: 1, column: 1)))
+        hoverHost.pointerDidEnter()
+        XCTAssertNotNil(hoverHost.editor)
+        XCTAssertEqual(tableView.liveEditorCount, 1)
+        tableView.releaseIdleCellEditors()
+        XCTAssertNotNil(hoverHost.editor, "A hovered editor survives table blur")
+        hoverHost.pointerDidExit()
+        XCTAssertNil(hoverHost.editor)
+        XCTAssertEqual(tableView.liveEditorCount, 0)
+
+        // Double click whose first click hit the display-only cell still selects the word under the pointer.
+        let wordsHost = try XCTUnwrap(tableView.cellHost(at: TableCellCoordinate(row: 2, column: 1)))
+        let wordsRect = wordsHost.boundingRect(forUTF16Range: 5..<8)
+        let wordsPoint = wordsHost.convert(NSPoint(x: wordsRect.midX, y: wordsRect.midY), to: nil)
+        func click(_ count: Int, deliverTo target: NSView) throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type,
+                    location: wordsPoint,
+                    modifierFlags: [],
+                    timestamp: 0,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: 0,
+                    clickCount: count,
+                    pressure: 1
+                ))
+                if type == .leftMouseDown {
+                    target.mouseDown(with: event)
+                } else {
+                    target.mouseUp(with: event)
+                }
+            }
+        }
+        try click(1, deliverTo: wordsHost)
+        let wordsEditor = try XCTUnwrap(wordsHost.editor)
+        XCTAssertTrue(window.firstResponder === wordsEditor)
+        try click(2, deliverTo: wordsEditor)
+        XCTAssertEqual(wordsEditor.selectedRange(), NSRange(location: 4, length: 5))
+        XCTAssertEqual(
+            document.session.activeTableCellSelection?.utf16Range,
+            4..<9
+        )
+        XCTAssertTrue(window.makeFirstResponder(host.flowTextViews[0]))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(tableView.liveEditorCount, 0)
+
+        // Focusing the code block shows its header; leaving it hides the header again.
+        XCTAssertTrue(window.makeFirstResponder(codeView.codeTextView))
+        XCTAssertTrue(codeView.isControlsVisible)
+        XCTAssertEqual(codeView.languagePopup.selectedItem?.title, "Swift")
+        XCTAssertTrue(window.makeFirstResponder(host.flowTextViews[0]))
+        XCTAssertFalse(codeView.isControlsVisible)
+
+        XCTAssertEqual(document.session.serializeMarkdown(), original.replacingOccurrences(of: "| alpha |", with: "| alpha! |"))
+    }
+
     func testTableCellInlineRunsIMELinkPopoverToolbarReuseAndDeleteMerge() throws {
         let original = """
         #   Kept Title  ###
