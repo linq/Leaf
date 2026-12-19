@@ -18,6 +18,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     private(set) var loadState: ImageLoadState = .idle
     private(set) var decodedImage: DecodedImage?
     private(set) var isSelected: Bool = false
+    private(set) var isCrossBlockSelected: Bool = false
     private(set) var isPopoverPresented: Bool = false
 
     private let pipeline: ImageAssetPipeline
@@ -33,6 +34,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     var onFocusGained: ((BlockID) -> Void)?
     var onHeightChanged: ((Bool) -> Void)?
     var onRequestEditPopover: ((ImageBlockView, NSRect) -> Void)?
+    weak var selectionCoordinator: (any CanvasSelectionCoordinating)?
 
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
@@ -42,6 +44,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
 
     private let imageFrameView = NSView()
     private let imageLayer = CALayer()
+    private let crossBlockSelectionOverlay = CALayer()
     private let spinner = NSProgressIndicator()
     private let statusIconView = NSImageView()
     private let statusTitleLabel = NSTextField(labelWithString: "")
@@ -195,6 +198,17 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         applyAppearanceColors()
     }
 
+    func setCrossBlockSelection(_ highlight: BlockSelectionHighlight) {
+        setCrossBlockSelected(highlight == .wholeBlock)
+    }
+
+    func setCrossBlockSelected(_ selected: Bool) {
+        guard isCrossBlockSelected != selected else { return }
+        isCrossBlockSelected = selected
+        updateMicroBarVisibility(animated: false)
+        applyAppearanceColors()
+    }
+
     func applyScalePreset(_ scale: Double) {
         let clamped = ImageData.clampedScale(scale)
         guard abs(clamped - imageData.scale) > 0.0001 else { return }
@@ -240,6 +254,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         let imageFrame = NSRect(x: imageX, y: imageY, width: imageSize.width, height: imageSize.height)
         imageFrameView.frame = imageFrame
         imageLayer.frame = imageFrameView.bounds
+        crossBlockSelectionOverlay.frame = imageFrameView.bounds
 
         layoutStatusOverlays(in: imageFrame.size)
         layoutCaption(below: imageFrame, contentWidth: contentWidth)
@@ -525,7 +540,29 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
             super.mouseDown(with: event)
             return
         }
+        if event.clickCount == 1 && selectionCoordinator?.handleMouseDownForDragSelection(event) == true {
+            return
+        }
         selectImage()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let coordinator = selectionCoordinator {
+            coordinator.handleMouseDraggedForDragSelection(event)
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let coordinator = selectionCoordinator {
+            let wasSimpleClick = coordinator.handleMouseUpForDragSelection(event)
+            if wasSimpleClick && !isCrossBlockSelected {
+                selectImage()
+            }
+            return
+        }
+        super.mouseUp(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -534,6 +571,32 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
             return
         }
         interpretKeyEvents([event])
+    }
+
+    override func insertText(_ insertString: Any) {
+        guard selectionCoordinator?.hasCanvasCrossSegmentSelection == true else { return }
+        if let text = insertString as? String, !text.isEmpty {
+            selectionCoordinator?.replaceCrossBlockSelection(with: text)
+        } else if let attributed = insertString as? NSAttributedString, !attributed.string.isEmpty {
+            selectionCoordinator?.replaceCrossBlockSelection(with: attributed.string)
+        }
+    }
+
+    override func selectAll(_ sender: Any?) {
+        selectionCoordinator?.selectAllDocument()
+    }
+
+    @objc func copy(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+        }
+    }
+
+    @objc func cut(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+            selectionCoordinator?.deleteCrossBlockSelection()
+        }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -545,22 +608,66 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     }
 
     override func moveUp(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
         _ = onNavigateOut?(blockID, .up)
     }
 
     override func moveDown(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
         _ = onNavigateOut?(blockID, .down)
     }
 
+    override func moveLeft(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
+        _ = onNavigateOut?(blockID, .up)
+    }
+
+    override func moveRight(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
+        _ = onNavigateOut?(blockID, .down)
+    }
+
+    override func moveUpAndModifySelection(_ sender: Any?) {
+        selectionCoordinator?.extendSelectionVertically(.up)
+    }
+
+    override func moveDownAndModifySelection(_ sender: Any?) {
+        selectionCoordinator?.extendSelectionVertically(.down)
+    }
+
     override func insertNewline(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.insertParagraphBreakOverCrossBlockSelection()
+            return
+        }
         onExitBelow?(blockID)
     }
 
     override func deleteBackward(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
+            return
+        }
         onDeleteBlock?(blockID)
     }
 
     override func deleteForward(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
+            return
+        }
         onDeleteBlock?(blockID)
     }
 
@@ -575,6 +682,10 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
 
         imageLayer.contentsGravity = .resizeAspect
         imageFrameView.layer?.addSublayer(imageLayer)
+
+        crossBlockSelectionOverlay.isHidden = true
+        crossBlockSelectionOverlay.zPosition = 10
+        imageFrameView.layer?.addSublayer(crossBlockSelectionOverlay)
 
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -699,7 +810,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     }
 
     private func updateMicroBarVisibility(animated: Bool) {
-        let shouldShow = isSelected || isPopoverPresented
+        let shouldShow = (isSelected || isPopoverPresented) && !isCrossBlockSelected
         let reduceMotion = reduceMotionProvider?() ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         if shouldShow {
@@ -731,7 +842,7 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
     }
 
     private func applyAppearanceColors() {
-        let highlighted = isSelected || isPopoverPresented
+        let highlighted = isSelected || isPopoverPresented || isCrossBlockSelected
         switch loadState {
         case .loaded:
             imageFrameView.layer?.backgroundColor = NSColor.clear.cgColor
@@ -742,6 +853,8 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         imageFrameView.layer?.borderColor = highlighted
             ? NSColor.controlAccentColor.cgColor
             : NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        crossBlockSelectionOverlay.isHidden = !isCrossBlockSelected
+        crossBlockSelectionOverlay.backgroundColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.35).cgColor
 
         microBar.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.92).cgColor
         microBar.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.65).cgColor

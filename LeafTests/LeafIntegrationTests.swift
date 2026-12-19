@@ -2014,4 +2014,381 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertEqual(document.session.serializeMarkdown(), externalV2)
         XCTAssertEqual(host.flowTextViews[0].string, "Draft\nNewer disk version from collaborator.")
     }
+
+    func testMouseDragSelectionShiftArrowsCmdAAndCrossBlockDeleteMergeInCanvasHost() throws {
+        let original = """
+        Intro alpha
+
+        | Col A | Col B |
+        | --- | --- |
+        | 1 | 2 |
+
+        ![Pic](assets/pic.png)
+
+        ---
+
+        Outro omega
+        """ + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("cross-select.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+        defer { document.close() }
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        window.setContentSize(NSSize(width: 820, height: 760))
+        host.frame = NSRect(x: 0, y: 0, width: 820, height: 760)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(host.flowTextViews.count, 2)
+        XCTAssertEqual(host.tableBlockViews.count, 1)
+        XCTAssertEqual(host.imageBlockViews.count, 1)
+        XCTAssertEqual(host.thematicBreakViews.count, 1)
+
+        let topFlow = host.flowTextViews[0]
+        let tableView = host.tableBlockViews[0]
+        let imageView = host.imageBlockViews[0]
+        let hrView = host.thematicBreakViews[0]
+        let bottomFlow = host.flowTextViews[1]
+
+        // 1. Real mouseDown -> mouseDragged -> mouseUp from topFlow across Table, Image, HR into bottomFlow
+        let startWindowPt = topFlow.convert(NSPoint(x: 24, y: topFlow.bounds.midY), to: nil)
+        let endWindowPt = bottomFlow.convert(NSPoint(x: 34, y: bottomFlow.bounds.midY), to: nil)
+
+        guard let downEvent = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: startWindowPt,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ), let dragEvent = NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: endWindowPt,
+            modifierFlags: [],
+            timestamp: 0.02,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1.0
+        ), let upEvent = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: endWindowPt,
+            modifierFlags: [],
+            timestamp: 0.04,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 1,
+            pressure: 0.0
+        ) else {
+            return XCTFail("Expected synthetic mouse events")
+        }
+
+        topFlow.mouseDown(with: downEvent)
+        topFlow.mouseDragged(with: dragEvent)
+        topFlow.mouseUp(with: upEvent)
+
+        XCTAssertTrue(document.session.hasCrossBlockSelection)
+        XCTAssertNotNil(topFlow.crossBlockSelectedRange)
+        XCTAssertTrue(tableView.isCrossBlockSelected)
+        XCTAssertTrue(imageView.isCrossBlockSelected)
+        XCTAssertTrue(hrView.isCrossBlockSelected)
+        XCTAssertNotNil(bottomFlow.crossBlockSelectedRange)
+        XCTAssertNotNil(topFlow.textLayoutManager, "Cross-block selection must stay on TextKit 2")
+
+        // 2. Dragging inside a single Table cell stays in cell selection; dragging outside promotes to whole-table highlight
+        guard let headerCell = tableView.cellView(at: TableCellCoordinate(row: 0, column: 0)) else {
+            return XCTFail("Expected table header cell")
+        }
+        let cellStartDocPt = host.documentPoint(from: NSPoint(x: 10, y: headerCell.bounds.midY), in: headerCell)
+        let cellInsideDocPt = host.documentPoint(from: NSPoint(x: 36, y: headerCell.bounds.midY), in: headerCell)
+        let outsideTableDocPt = host.documentPoint(from: NSPoint(x: 24, y: bottomFlow.bounds.midY), in: bottomFlow)
+
+        host.beginDragSelection(atDocumentPoint: cellStartDocPt)
+        host.updateDragSelection(toDocumentPoint: cellInsideDocPt)
+        XCTAssertFalse(tableView.isCrossBlockSelected)
+        XCTAssertNotNil(document.session.activeTableCellSelection)
+
+        host.updateDragSelection(toDocumentPoint: outsideTableDocPt)
+        XCTAssertTrue(tableView.isCrossBlockSelected)
+        XCTAssertNil(document.session.activeTableCellSelection)
+        XCTAssertTrue(imageView.isCrossBlockSelected)
+        XCTAssertTrue(hrView.isCrossBlockSelected)
+        XCTAssertNotNil(bottomFlow.crossBlockSelectedRange)
+        _ = host.endDragSelection()
+
+        // 3. Shift+Down from topFlow crosses into Table and Image; Cmd+A selects whole Document
+        XCTAssertTrue(window.makeFirstResponder(topFlow))
+        topFlow.setSelectedRange(NSRange(location: 6, length: 0)) // "Intro |alpha"
+        topFlow.moveDownAndModifySelection(nil)
+        XCTAssertTrue(document.session.hasCrossBlockSelection)
+        XCTAssertTrue(tableView.isCrossBlockSelected)
+        XCTAssertFalse(imageView.isCrossBlockSelected)
+
+        // Cmd+A via performKeyEquivalent selects entire Document
+        guard let cmdA = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: 0
+        ) else {
+            return XCTFail("Expected synthetic Cmd+A NSEvent")
+        }
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdA))
+        XCTAssertEqual(topFlow.crossBlockSelectedRange, 0..<("Intro alpha" as NSString).length)
+        XCTAssertTrue(tableView.isCrossBlockSelected)
+        XCTAssertTrue(imageView.isCrossBlockSelected)
+        XCTAssertTrue(hrView.isCrossBlockSelected)
+        XCTAssertEqual(bottomFlow.crossBlockSelectedRange, 0..<("Outro omega" as NSString).length)
+
+        // 4. Selecting from "Intro |alpha" to "Outro |omega" and pressing Backspace deletes Heavy Blocks & merges into 1 Flow Segment
+        let introID = document.session.blocks[0].id
+        let outroID = document.session.blocks[4].id
+        document.session.setSelection(
+            DocumentSelection(
+                anchor: DocumentPosition(blockID: introID, utf16Offset: 6),
+                focus: DocumentPosition(blockID: outroID, utf16Offset: 6)
+            )
+        )
+        host.applySessionSelectionToRenderedViews(makeFirstResponder: true)
+        (window.firstResponder as? NSResponder)?.deleteBackward(nil)
+
+        XCTAssertEqual(host.flowTextViews.count, 1)
+        XCTAssertEqual(host.tableBlockViews.count, 0)
+        XCTAssertEqual(host.imageBlockViews.count, 0)
+        XCTAssertEqual(host.thematicBreakViews.count, 0)
+        XCTAssertEqual(host.flowTextViews[0].string, "Intro omega")
+        XCTAssertEqual(document.session.serializeMarkdown(), "Intro omega\n")
+        XCTAssertTrue(window.firstResponder === host.flowTextViews[0])
+    }
+
+    func testGlobalUndoRedoRestoresCrossBlockDeletionTableFocusAndEditedState() throws {
+        let original = """
+        First block
+
+        | H1 | H2 |
+        | --- | --- |
+        | A | B |
+
+        Second block
+        """ + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("global-undo.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+        defer { document.close() }
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        window.setContentSize(NSSize(width: 820, height: 700))
+        host.frame = NSRect(x: 0, y: 0, width: 820, height: 700)
+        host.layoutSubtreeIfNeeded()
+
+        let undoItem = NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        XCTAssertFalse(wc.validateMenuItem(undoItem))
+        XCTAssertFalse(wc.validateMenuItem(redoItem))
+
+        guard let cmdZ = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "z",
+            charactersIgnoringModifiers: "z",
+            isARepeat: false,
+            keyCode: 6
+        ), let cmdShiftZ = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "Z",
+            charactersIgnoringModifiers: "z",
+            isARepeat: false,
+            keyCode: 6
+        ) else {
+            return XCTFail("Expected synthetic Undo/Redo key events")
+        }
+
+        // Step 1: Edit table cell (1, 0) ("A" -> "A1")
+        let tableView = host.tableBlockViews[0]
+        let cell10 = TableCellCoordinate(row: 1, column: 0)
+        tableView.focusCell(at: cell10, utf16Offset: 1)
+        tableView.cellView(at: cell10)?.insertText("1", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(tableView.cellView(at: cell10)?.string, "A1")
+        XCTAssertTrue(document.isDocumentEdited)
+        XCTAssertTrue(wc.validateMenuItem(undoItem))
+
+        // Step 2: Drag across First block -> Table -> Second block and delete (merges into 1 Flow Segment)
+        let topFlow = host.flowTextViews[0]
+        let bottomFlow = host.flowTextViews[1]
+        let startPt = host.documentPoint(from: NSPoint(x: 0, y: topFlow.bounds.midY), in: topFlow)
+        let endPt = host.documentPoint(from: NSPoint(x: 500, y: bottomFlow.bounds.midY), in: bottomFlow)
+        host.beginDragSelection(atDocumentPoint: startPt)
+        host.updateDragSelection(toDocumentPoint: endPt)
+        _ = host.endDragSelection()
+        XCTAssertTrue(document.session.hasCrossBlockSelection)
+        XCTAssertTrue(tableView.isCrossBlockSelected)
+
+        host.deleteCrossBlockSelection()
+        XCTAssertEqual(host.flowTextViews.count, 1)
+        XCTAssertEqual(host.tableBlockViews.count, 0)
+        XCTAssertEqual(host.flowTextViews[0].string, "")
+
+        // Cmd+Z #1: Restores Table + both Flow Segments + pre-deletion cross-block highlight + canvas focus!
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdZ))
+        XCTAssertEqual(host.flowTextViews.count, 2)
+        XCTAssertEqual(host.tableBlockViews.count, 1)
+        XCTAssertTrue(document.session.hasCrossBlockSelection)
+        XCTAssertTrue(host.tableBlockViews[0].isCrossBlockSelected)
+        XCTAssertTrue((window.firstResponder as? NSView)?.isDescendant(of: host) == true)
+        XCTAssertTrue(wc.validateMenuItem(redoItem))
+
+        // Cmd+Z #2: Undoes table cell edit ("A1" -> "A"), restores focus right into table cell (1, 0), and clears edited state!
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdZ))
+        XCTAssertEqual(host.tableBlockViews[0].cellView(at: cell10)?.string, "A")
+        XCTAssertTrue(window.firstResponder === host.tableBlockViews[0].cellView(at: cell10))
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.session.hasDirtyBlocks)
+        XCTAssertFalse(document.isDocumentEdited)
+        XCTAssertFalse(wc.validateMenuItem(undoItem))
+
+        // Active IME composition blocks Cmd+Shift+Z (Redo)
+        let activeCellView = host.tableBlockViews[0].cellView(at: cell10)
+        activeCellView?.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(wc.validateMenuItem(redoItem))
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdShiftZ))
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        activeCellView?.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+
+        // Cmd+Shift+Z #1 & #2: Re-applies cell edit and cross-block deletion cleanly
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdShiftZ))
+        XCTAssertEqual(host.tableBlockViews[0].cellView(at: cell10)?.string, "A1")
+        XCTAssertTrue(document.isDocumentEdited)
+
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdShiftZ))
+        XCTAssertEqual(host.flowTextViews.count, 1)
+        XCTAssertEqual(host.tableBlockViews.count, 0)
+        XCTAssertEqual(host.flowTextViews[0].string, "")
+    }
+
+    func testIntraSegmentNativeSelectionTableRow0ShiftDownMarginExitCodeCaretAndIMEOverCrossBlock() throws {
+        let original = """
+        # Heading
+
+        Paragraph body
+
+        | H1 | H2 |
+        | --- | --- |
+        | A | B |
+
+        ```swift
+        let x = 1
+        ```
+
+        Tail paragraph
+        """ + "\n"
+        let fileURL = tempDirectory.appendingPathComponent("edge-cases.md")
+        try original.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+        defer { document.close() }
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            return XCTFail("Expected LeafWindowController with window")
+        }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        window.setContentSize(NSSize(width: 820, height: 760))
+        host.frame = NSRect(x: 0, y: 0, width: 820, height: 760)
+        host.layoutSubtreeIfNeeded()
+
+        // 1. Multi-block selection inside ONE Flow Segment stays on native TextKit 2 (no custom overlay)
+        let topFlow = host.flowTextViews[0]
+        XCTAssertTrue(window.makeFirstResponder(topFlow))
+        topFlow.setSelectedRange(NSRange(location: 2, length: 12)) // spans Heading into Paragraph body
+        XCTAssertFalse(document.session.usesCanvasCrossSegmentHighlight)
+        XCTAssertNil(topFlow.crossBlockSelectedRange)
+        XCTAssertEqual(topFlow.selectedRange().length, 12)
+
+        // Pressing Return over intra-segment selection undoes in ONE step
+        topFlow.insertNewline(nil)
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.blocks[0].plainText, "Heading")
+        XCTAssertEqual(document.session.blocks[1].plainText, "Paragraph body")
+        XCTAssertFalse(document.session.canUndo)
+
+        // 2. Shift+Down from Table header row (row 0) promotes to whole-table + CodeBlock
+        let tableView = host.tableBlockViews[0]
+        let row0Cell = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 0, column: 0)))
+        tableView.focusCell(at: TableCellCoordinate(row: 0, column: 0), utf16Offset: 2)
+        row0Cell.moveDownAndModifySelection(nil)
+        XCTAssertTrue(tableView.isCrossBlockSelected)
+        XCTAssertNil(document.session.activeTableCellSelection)
+
+        // 3. Dragging out of Table into horizontal left margin promotes to whole-table selection
+        let cellDocPt = host.documentPoint(from: NSPoint(x: 10, y: row0Cell.bounds.midY), in: row0Cell)
+        let leftMarginDocPt = NSPoint(x: 4, y: tableView.frame.midY)
+        host.beginDragSelection(atDocumentPoint: cellDocPt)
+        XCTAssertFalse(tableView.isCrossBlockSelected)
+        host.updateDragSelection(toDocumentPoint: leftMarginDocPt)
+        XCTAssertTrue(tableView.isCrossBlockSelected)
+        XCTAssertNil(document.session.activeTableCellSelection)
+        _ = host.endDragSelection()
+
+        // 4. Selecting [Tail paragraph -> CodeBlock] focuses CodeBlock; IME commit replaces cross-segment selection and restores exact CodeBlock caret
+        let codeView = host.codeBlockViews[0]
+        let codeID = document.session.blocks[3].id
+        let tailID = document.session.blocks[4].id
+        document.session.setSelection(
+            DocumentSelection(
+                anchor: DocumentPosition(blockID: tailID, utf16Offset: 5),   // "Tail |paragraph"
+                focus: DocumentPosition(blockID: codeID, utf16Offset: 4)     // "let |x = 1"
+            )
+        )
+        host.applySessionSelectionToRenderedViews(makeFirstResponder: true)
+        XCTAssertTrue(window.firstResponder === codeView.codeTextView)
+
+        // Commit IME text over cross-segment selection while CodeEditorTextView has marked text
+        codeView.codeTextView.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(codeView.codeTextView.hasMarkedText(), "Expected marked text after setMarkedText")
+        XCTAssertTrue(document.session.usesCanvasCrossSegmentHighlight, "Expected cross-segment selection preserved during setMarkedText")
+        XCTAssertEqual(document.session.blocks[3].plainText, "let x = 1", "setMarkedText must not commit into session")
+        codeView.codeTextView.insertText("y = 2", replacementRange: codeView.codeTextView.markedRange())
+        XCTAssertEqual(document.session.blocks[3].plainText, "let y = 2")
+        XCTAssertEqual(document.session.blocks[4].plainText, "paragraph")
+        XCTAssertEqual(codeView.codeTextView.selectedRange(), NSRange(location: 9, length: 0))
+    }
 }

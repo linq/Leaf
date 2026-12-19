@@ -4,7 +4,7 @@ import Foundation
 /// Encapsulates Markdown parsing, Block AST mutations, Flow Segment projection,
 /// Document Selection, IME composing gating, and Dirty-Block serialization behind a narrow public interface.
 public final class EditorSession {
-    private struct NormalizedBlockRange {
+    internal struct NormalizedBlockRange {
         let startIndex: Int
         let startOffset: Int
         let endIndex: Int
@@ -26,12 +26,12 @@ public final class EditorSession {
     internal var lineEnding: String = "\n"
     internal var sourceBuffer: String = ""
     internal var hasSourceEdits: Bool = false
-    internal struct PendingTypingStyle {
+    internal struct PendingTypingStyle: Equatable, Sendable {
         let style: TypingStyle
         let position: DocumentPosition
     }
 
-    internal struct PendingTableCellTypingStyle {
+    internal struct PendingTableCellTypingStyle: Equatable, Sendable {
         let style: TypingStyle
         let blockID: BlockID
         let coordinate: TableCellCoordinate
@@ -39,9 +39,12 @@ public final class EditorSession {
     }
 
     internal var hasStructuralChanges: Bool = false
-    private var flowSegmentTracker: [(id: UUID, blockIDs: [BlockID])] = []
+    internal var flowSegmentTracker: [FlowSegmentEntry] = []
     internal var pendingTypingStyle: PendingTypingStyle?
     internal var pendingTableCellTypingStyle: PendingTableCellTypingStyle?
+    internal var undoStack: [EditorHistorySnapshot] = []
+    internal var redoStack: [EditorHistorySnapshot] = []
+    internal var undoTransactionDepth: Int = 0
 
     public init(
         assetStore: any AssetStore = InMemoryAssetStore(),
@@ -134,6 +137,7 @@ public final class EditorSession {
         self.activeTableCellSelection = nil
         pendingTypingStyle = nil
         pendingTableCellTypingStyle = nil
+        clearHistory()
         syncFlowSegmentIDs(reset: true)
         if let firstBlock = storedBlocks.first?.block {
             self.selection = .collapsed(at: DocumentPosition(blockID: firstBlock.id, utf16Offset: 0))
@@ -186,6 +190,7 @@ public final class EditorSession {
         }
         hasStructuralChanges = false
         hasSourceEdits = false
+        markHistoryDirtyAfterSave()
     }
 
     // MARK: - Selection, IME State & Editing
@@ -193,9 +198,10 @@ public final class EditorSession {
     public func setSelection(_ selection: DocumentSelection?) {
         self.selection = selection
         if let selection,
+           selection.isCollapsed,
            let currentCell = activeTableCellSelection,
            selection.focus.blockID == currentCell.blockID {
-            // Keep active table cell selection when selection remains on the same table block.
+            // Keep active table cell selection only when selection remains collapsed on the same table block.
         } else {
             activeTableCellSelection = nil
         }
@@ -234,9 +240,16 @@ public final class EditorSession {
 
     @discardableResult
     public func replaceText(in selection: DocumentSelection, with replacement: String) -> DocumentPosition {
+        recordUndoMutation {
+            replaceTextUnrecorded(in: selection, with: replacement)
+        }
+    }
+
+    private func replaceTextUnrecorded(in selection: DocumentSelection, with replacement: String) -> DocumentPosition {
         guard let range = normalizedRange(for: selection) else {
             return selection.focus
         }
+        activeTableCellSelection = nil
 
         let normalizedReplacement = replacement.replacingOccurrences(of: "\r\n", with: "\n")
 
@@ -244,6 +257,9 @@ public final class EditorSession {
             switch storedBlocks[range.startIndex].block.kind {
             case .thematicBreak, .table, .image:
                 pendingTypingStyle = nil
+                if range.startOffset != range.endOffset {
+                    return replaceSelectedAtomicHeavyBlock(at: range.startIndex, with: normalizedReplacement)
+                }
                 let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: 0)
                 self.selection = .collapsed(at: caret)
                 return caret
@@ -259,6 +275,10 @@ public final class EditorSession {
                 return caret
             case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
                 break
+            }
+        } else {
+            if let crossCaret = replaceCrossBlockRange(range, with: normalizedReplacement) {
+                return crossCaret
             }
         }
 
@@ -296,6 +316,8 @@ public final class EditorSession {
 
             if range.endIndex > range.startIndex {
                 storedBlocks.removeSubrange((range.startIndex + 1)...range.endIndex)
+                normalizeSeparatorAfterDeletion(at: range.startIndex + 1)
+                renumberFollowingOrderedSiblings(after: range.startIndex)
                 hasStructuralChanges = true
                 syncFlowSegmentIDs()
             }
@@ -338,6 +360,7 @@ public final class EditorSession {
 
             if range.endIndex > range.startIndex {
                 storedBlocks.removeSubrange((range.startIndex + 1)...range.endIndex)
+                normalizeSeparatorAfterDeletion(at: range.startIndex + 1)
             }
 
             var inserted: [StoredBlock] = []
@@ -418,6 +441,12 @@ public final class EditorSession {
 
     @discardableResult
     public func insertParagraphBreak(at position: DocumentPosition) -> DocumentPosition {
+        recordUndoMutation {
+            insertParagraphBreakUnrecorded(at: position)
+        }
+    }
+
+    private func insertParagraphBreakUnrecorded(at position: DocumentPosition) -> DocumentPosition {
         guard let index = blockIndex(for: position.blockID) else {
             return position
         }
@@ -554,6 +583,12 @@ public final class EditorSession {
 
     @discardableResult
     public func deleteBackward(at position: DocumentPosition) -> DocumentPosition {
+        recordUndoMutation {
+            deleteBackwardUnrecorded(at: position)
+        }
+    }
+
+    private func deleteBackwardUnrecorded(at position: DocumentPosition) -> DocumentPosition {
         guard let index = blockIndex(for: position.blockID) else {
             return position
         }
@@ -697,23 +732,27 @@ public final class EditorSession {
     // MARK: - Heavy Block & Code Block Operations
 
     public func updateCodeBlock(at blockID: BlockID, code: String) {
-        guard let index = blockIndex(for: blockID),
-              case .codeBlock = storedBlocks[index].block.kind else {
-            return
+        recordUndoMutation {
+            guard let index = blockIndex(for: blockID),
+                  case .codeBlock = storedBlocks[index].block.kind else {
+                return
+            }
+            let normalized = code.replacingOccurrences(of: "\r\n", with: "\n")
+            guard storedBlocks[index].block.plainText != normalized else { return }
+            storedBlocks[index].markDirty(runs: [InlineRun(text: normalized)])
         }
-        let normalized = code.replacingOccurrences(of: "\r\n", with: "\n")
-        guard storedBlocks[index].block.plainText != normalized else { return }
-        storedBlocks[index].markDirty(runs: [InlineRun(text: normalized)])
     }
 
     public func setCodeBlockLanguage(_ language: String, at blockID: BlockID) {
-        guard let index = blockIndex(for: blockID),
-              case .codeBlock(let current) = storedBlocks[index].block.kind else {
-            return
+        recordUndoMutation {
+            guard let index = blockIndex(for: blockID),
+                  case .codeBlock(let current) = storedBlocks[index].block.kind else {
+                return
+            }
+            let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed != current else { return }
+            storedBlocks[index].markDirty(kind: .codeBlock(language: trimmed))
         }
-        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed != current else { return }
-        storedBlocks[index].markDirty(kind: .codeBlock(language: trimmed))
     }
 
     public func syntaxHighlightSpans(forBlockID blockID: BlockID) -> [SyntaxHighlightSpan] {
@@ -729,25 +768,33 @@ public final class EditorSession {
 
     @discardableResult
     public func exitHeavyBlockBelow(at blockID: BlockID) -> DocumentPosition {
-        guard let index = blockIndex(for: blockID) else {
-            return selection?.focus ?? DocumentPosition(blockID: blockID, utf16Offset: 0)
+        recordUndoMutation {
+            guard let index = blockIndex(for: blockID) else {
+                return selection?.focus ?? DocumentPosition(blockID: blockID, utf16Offset: 0)
+            }
+            pendingTypingStyle = nil
+            let newBlock = StoredBlock(
+                block: Block(kind: .paragraph, runs: [InlineRun(text: "")], isDirty: true),
+                rawMarkdown: nil,
+                separatorBefore: nil
+            )
+            storedBlocks.insert(newBlock, at: index + 1)
+            hasStructuralChanges = true
+            syncFlowSegmentIDs()
+            let caret = DocumentPosition(blockID: newBlock.block.id, utf16Offset: 0)
+            self.selection = .collapsed(at: caret)
+            return caret
         }
-        pendingTypingStyle = nil
-        let newBlock = StoredBlock(
-            block: Block(kind: .paragraph, runs: [InlineRun(text: "")], isDirty: true),
-            rawMarkdown: nil,
-            separatorBefore: nil
-        )
-        storedBlocks.insert(newBlock, at: index + 1)
-        hasStructuralChanges = true
-        syncFlowSegmentIDs()
-        let caret = DocumentPosition(blockID: newBlock.block.id, utf16Offset: 0)
-        self.selection = .collapsed(at: caret)
-        return caret
     }
 
     @discardableResult
     public func deleteHeavyBlock(at blockID: BlockID) -> DocumentPosition {
+        recordUndoMutation {
+            deleteHeavyBlockUnrecorded(at: blockID)
+        }
+    }
+
+    private func deleteHeavyBlockUnrecorded(at blockID: BlockID) -> DocumentPosition {
         guard let index = blockIndex(for: blockID),
               storedBlocks[index].block.kind.isHeavyBlock else {
             return selection?.focus ?? DocumentPosition(blockID: blockID, utf16Offset: 0)
@@ -790,37 +837,43 @@ public final class EditorSession {
 
     @discardableResult
     public func indentBlock(at blockID: BlockID) -> Bool {
-        guard let index = blockIndex(for: blockID),
-              case .listItem(_, let depth) = storedBlocks[index].block.kind else {
-            return false
+        recordUndoMutation {
+            guard let index = blockIndex(for: blockID),
+                  case .listItem(_, let depth) = storedBlocks[index].block.kind else {
+                return false
+            }
+            let maxDepth = 6
+            let maxAllowedDepth = min(maxDepth, maxIndentDepth(forListItemAt: index))
+            guard depth < maxAllowedDepth else { return true }
+            adjustListDepth(at: index, to: depth + 1)
+            return true
         }
-        let maxDepth = 6
-        let maxAllowedDepth = min(maxDepth, maxIndentDepth(forListItemAt: index))
-        guard depth < maxAllowedDepth else { return true }
-        adjustListDepth(at: index, to: depth + 1)
-        return true
     }
 
     @discardableResult
     public func outdentBlock(at blockID: BlockID) -> Bool {
-        guard let index = blockIndex(for: blockID),
-              case .listItem(_, let depth) = storedBlocks[index].block.kind else {
-            return false
+        recordUndoMutation {
+            guard let index = blockIndex(for: blockID),
+                  case .listItem(_, let depth) = storedBlocks[index].block.kind else {
+                return false
+            }
+            guard depth > 0 else { return true }
+            adjustListDepth(at: index, to: depth - 1)
+            return true
         }
-        guard depth > 0 else { return true }
-        adjustListDepth(at: index, to: depth - 1)
-        return true
     }
 
     @discardableResult
     public func toggleTaskItem(at blockID: BlockID) -> Bool {
-        guard let index = blockIndex(for: blockID),
-              case .listItem(let kind, let depth) = storedBlocks[index].block.kind,
-              case .task(let checked) = kind else {
-            return false
+        recordUndoMutation {
+            guard let index = blockIndex(for: blockID),
+                  case .listItem(let kind, let depth) = storedBlocks[index].block.kind,
+                  case .task(let checked) = kind else {
+                return false
+            }
+            storedBlocks[index].markDirty(kind: .listItem(kind: .task(checked: !checked), depth: depth))
+            return true
         }
-        storedBlocks[index].markDirty(kind: .listItem(kind: .task(checked: !checked), depth: depth))
-        return true
     }
 
     // MARK: - Link Inspection & Editing
@@ -860,12 +913,17 @@ public final class EditorSession {
     public func plainText(in selection: DocumentSelection) -> String {
         guard let range = normalizedRange(for: selection) else { return "" }
         if range.startIndex == range.endIndex {
-            let runs = storedBlocks[range.startIndex].block.runs
-            return runs.sliced(utf16Start: range.startOffset, utf16End: range.endOffset).map(\.text).joined()
+            let block = storedBlocks[range.startIndex].block
+            guard !block.kind.isAtomicHeavyBlock else { return "" }
+            return block.runs.sliced(utf16Start: range.startOffset, utf16End: range.endOffset).map(\.text).joined()
         }
         var parts: [String] = []
         for idx in range.startIndex...range.endIndex {
-            let runs = storedBlocks[idx].block.runs
+            let block = storedBlocks[idx].block
+            if block.kind.isAtomicHeavyBlock {
+                continue
+            }
+            let runs = block.runs
             let len = runs.utf16Length
             let start = (idx == range.startIndex) ? range.startOffset : 0
             let end = (idx == range.endIndex) ? range.endOffset : len
@@ -876,6 +934,16 @@ public final class EditorSession {
 
     @discardableResult
     public func setLink(
+        in selection: DocumentSelection,
+        text: String,
+        destination: String
+    ) -> DocumentPosition {
+        recordUndoMutation {
+            setLinkUnrecorded(in: selection, text: text, destination: destination)
+        }
+    }
+
+    private func setLinkUnrecorded(
         in selection: DocumentSelection,
         text: String,
         destination: String
@@ -907,6 +975,12 @@ public final class EditorSession {
 
     @discardableResult
     public func removeLink(in selection: DocumentSelection) -> DocumentPosition {
+        recordUndoMutation {
+            removeLinkUnrecorded(in: selection)
+        }
+    }
+
+    private func removeLinkUnrecorded(in selection: DocumentSelection) -> DocumentPosition {
         guard let range = normalizedRange(for: selection),
               range.startIndex == range.endIndex,
               storedBlocks[range.startIndex].block.kind.supportsInlineFormatting else {
@@ -1195,7 +1269,7 @@ public final class EditorSession {
     internal func syncFlowSegmentIDs(reset: Bool = false) {
         let previous = reset ? [] : flowSegmentTracker
         var claimedIDs = Set<UUID>()
-        var updated: [(id: UUID, blockIDs: [BlockID])] = []
+        var updated: [FlowSegmentEntry] = []
 
         for partition in partitionedBlocks() {
             guard case .flow(let flowBlocks) = partition else { continue }
@@ -1205,7 +1279,7 @@ public final class EditorSession {
                 !claimedIDs.contains(entry.id) && entry.blockIDs.contains(where: runSet.contains)
             }?.id ?? UUID()
             claimedIDs.insert(matchedID)
-            updated.append((id: matchedID, blockIDs: runIDs))
+            updated.append(FlowSegmentEntry(id: matchedID, blockIDs: runIDs))
         }
         flowSegmentTracker = updated
     }
@@ -1214,14 +1288,18 @@ public final class EditorSession {
         storedBlocks.firstIndex { $0.block.id == blockID }
     }
 
-    private func normalizedRange(for selection: DocumentSelection) -> NormalizedBlockRange? {
+    internal func maxSelectionOffset(for block: Block) -> Int {
+        block.kind.isAtomicHeavyBlock ? AtomicBlockEdge.trailing : block.runs.utf16Length
+    }
+
+    internal func normalizedRange(for selection: DocumentSelection) -> NormalizedBlockRange? {
         guard let anchorIdx = blockIndex(for: selection.anchor.blockID),
               let focusIdx = blockIndex(for: selection.focus.blockID) else {
             return nil
         }
 
-        let anchorLen = storedBlocks[anchorIdx].block.runs.utf16Length
-        let focusLen = storedBlocks[focusIdx].block.runs.utf16Length
+        let anchorLen = maxSelectionOffset(for: storedBlocks[anchorIdx].block)
+        let focusLen = maxSelectionOffset(for: storedBlocks[focusIdx].block)
         let clampedAnchor = max(0, min(selection.anchor.utf16Offset, anchorLen))
         let clampedFocus = max(0, min(selection.focus.utf16Offset, focusLen))
 

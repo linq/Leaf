@@ -1,0 +1,397 @@
+import AppKit
+import LeafCore
+
+extension EditorCanvasHost: CanvasSelectionCoordinating {
+    internal struct DragSelectionSession {
+        let startDocumentPoint: NSPoint
+        let anchorPosition: DocumentPosition
+        let startedInTableCell: (blockID: BlockID, coordinate: TableCellCoordinate, offset: Int)?
+        var didDrag: Bool
+    }
+
+    var hasCanvasCrossSegmentSelection: Bool {
+        session.usesCanvasCrossSegmentHighlight
+    }
+
+    // MARK: - Global Undo / Redo
+
+    @objc func undo(_ sender: Any?) {
+        _ = performUndo()
+    }
+
+    @objc func redo(_ sender: Any?) {
+        _ = performRedo()
+    }
+
+    @discardableResult
+    func performUndo() -> Bool {
+        performHistoryStep(isUndo: true)
+    }
+
+    @discardableResult
+    func performRedo() -> Bool {
+        performHistoryStep(isUndo: false)
+    }
+
+    private func performHistoryStep(isUndo: Bool) -> Bool {
+        if session.mode == .source {
+            guard !sourceEditorView.textView.hasMarkedText(),
+                  let undoManager = sourceEditorView.textView.undoManager else {
+                return false
+            }
+            if isUndo {
+                guard undoManager.canUndo else { return false }
+                undoManager.undo()
+            } else {
+                guard undoManager.canRedo else { return false }
+                undoManager.redo()
+            }
+            return true
+        }
+
+        guard !session.isComposing && !isAnyTextViewComposing() else {
+            return false
+        }
+
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        let previousIDs = canvasItems.map(\.id)
+        let didApply = isUndo ? session.undo() : session.redo()
+        guard didApply else { return false }
+
+        let structureChanged = previousIDs != session.canvasProjection.items.map(\.id)
+        reloadFromSession(caretPosition: nil, animated: structureChanged)
+        applySessionSelectionToRenderedViews(makeFirstResponder: true)
+        onUndoRedoApplied?()
+        return true
+    }
+
+    // MARK: - Document-Wide Select All & Vertical Selection Extension
+
+    func selectAllDocument() {
+        if session.mode == .source {
+            sourceEditorView.textView.selectAll(nil)
+            return
+        }
+        guard !session.isComposing && !isAnyTextViewComposing() else { return }
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        guard session.selectAll() != nil else { return }
+        applySessionSelectionToRenderedViews(makeFirstResponder: true)
+    }
+
+    func extendSelectionVertically(_ direction: SelectionVerticalDirection) {
+        guard session.mode == .rendered, !session.isComposing && !isAnyTextViewComposing() else { return }
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        guard session.extendSelectionVertically(direction) != nil else { return }
+        applySessionSelectionToRenderedViews(makeFirstResponder: true)
+    }
+
+    func collapseCrossBlockSelection(toStart: Bool) {
+        guard session.mode == .rendered else { return }
+        guard session.collapseSelection(toStart: toStart) != nil else { return }
+        applySessionSelectionToRenderedViews(makeFirstResponder: true)
+    }
+
+    func replaceCrossBlockSelection(with text: String) {
+        guard let current = session.selection else { return }
+        applyCrossBlockEdit { session in
+            session.replaceText(in: current, with: text)
+        }
+    }
+
+    func deleteCrossBlockSelection() {
+        guard session.hasCrossBlockSelection else { return }
+        applyCrossBlockEdit { session in
+            session.deleteSelection()
+        }
+    }
+
+    func insertParagraphBreakOverCrossBlockSelection() {
+        guard session.hasCrossBlockSelection else { return }
+        applyCrossBlockEdit { session in
+            session.replaceSelectionWithParagraphBreak()
+        }
+    }
+
+    private func applyCrossBlockEdit(_ mutation: (EditorSession) -> DocumentPosition?) {
+        guard session.mode == .rendered else { return }
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        let previousIDs = canvasItems.map(\.id)
+        let caret = mutation(session)
+        let structureChanged = previousIDs != session.canvasProjection.items.map(\.id)
+        reloadFromSession(caretPosition: caret, animated: structureChanged)
+        syncSelectionHighlights()
+        onUserEdit?()
+    }
+
+    func copyCrossBlockSelectionToPasteboard(_ pasteboard: NSPasteboard = .general) {
+        guard let current = session.selection else { return }
+        let text = session.plainText(in: current)
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    // MARK: - Selection Highlight Synchronization
+
+    func syncSelectionHighlights() {
+        let useCanvasOverlay = session.usesCanvasCrossSegmentHighlight
+        for item in canvasItems {
+            switch item {
+            case .flowSegment(let segment):
+                guard let flowView = mountedViews[segment.id] as? FlowTextView else { continue }
+                if useCanvasOverlay {
+                    flowView.setCrossBlockSelectedRange(session.flowSegmentSelectedRange(for: segment))
+                } else {
+                    flowView.setCrossBlockSelectedRange(nil)
+                }
+
+            case .heavyBlock(let block):
+                guard let heavyView = mountedViews[item.id] as? HeavyBlockViewProtocol else { continue }
+                let highlight = useCanvasOverlay ? session.selectionHighlight(forBlockID: block.id) : .none
+                heavyView.setCrossBlockSelection(highlight)
+            }
+        }
+    }
+
+    // MARK: - Mouse Drag Selection Across Flow Segments & Heavy Blocks
+
+    @discardableResult
+    func handleMouseDownForDragSelection(_ event: NSEvent) -> Bool {
+        guard session.mode == .rendered, !session.isComposing && !isAnyTextViewComposing() else {
+            return false
+        }
+        let docPoint = documentContainer.convert(event.locationInWindow, from: nil)
+        let extending = event.modifierFlags.contains(.shift)
+        beginDragSelection(atDocumentPoint: docPoint, extending: extending)
+        return true
+    }
+
+    func handleMouseDraggedForDragSelection(_ event: NSEvent) {
+        guard session.mode == .rendered, activeDragSelection != nil else { return }
+        documentContainer.autoscroll(with: event)
+        let docPoint = documentContainer.convert(event.locationInWindow, from: nil)
+        updateDragSelection(toDocumentPoint: docPoint)
+    }
+
+    @discardableResult
+    func handleMouseUpForDragSelection(_ event: NSEvent) -> Bool {
+        guard session.mode == .rendered, activeDragSelection != nil else {
+            return true
+        }
+        return endDragSelection()
+    }
+
+    /// Starts a mouse drag selection (or Shift-click extension) at a point in `documentContainer` coordinates.
+    func beginDragSelection(atDocumentPoint docPoint: NSPoint, extending: Bool = false) {
+        dismissLinkPopover()
+        dismissImagePopover(restoreFocus: false)
+
+        guard let targetPos = documentPosition(atDocumentPoint: docPoint) else { return }
+
+        if extending {
+            if let existingCell = session.activeTableCellSelection,
+               let cellHit = tableCellLocation(atDocumentPoint: docPoint),
+               cellHit.blockID == existingCell.blockID,
+               cellHit.coordinate == existingCell.coordinate {
+                let anchorOffset = existingCell.utf16Range.lowerBound
+                let lower = min(anchorOffset, cellHit.offset)
+                let upper = max(anchorOffset, cellHit.offset)
+                session.setTableCellSelection(
+                    TableCellSelection(
+                        blockID: cellHit.blockID,
+                        coordinate: cellHit.coordinate,
+                        utf16Range: lower..<upper
+                    )
+                )
+                applySessionSelectionToRenderedViews(makeFirstResponder: true)
+                activeDragSelection = DragSelectionSession(
+                    startDocumentPoint: docPoint,
+                    anchorPosition: DocumentPosition(blockID: cellHit.blockID, utf16Offset: 0),
+                    startedInTableCell: (cellHit.blockID, cellHit.coordinate, anchorOffset),
+                    didDrag: true
+                )
+                return
+            }
+
+            _ = session.extendSelection(to: targetPos)
+            applySessionSelectionToRenderedViews(makeFirstResponder: true)
+            activeDragSelection = DragSelectionSession(
+                startDocumentPoint: docPoint,
+                anchorPosition: session.selection?.anchor ?? targetPos,
+                startedInTableCell: nil,
+                didDrag: true
+            )
+            return
+        }
+
+        if let cellHit = tableCellLocation(atDocumentPoint: docPoint) {
+            activeDragSelection = DragSelectionSession(
+                startDocumentPoint: docPoint,
+                anchorPosition: DocumentPosition(blockID: cellHit.blockID, utf16Offset: 0),
+                startedInTableCell: cellHit,
+                didDrag: false
+            )
+            session.setTableCellSelection(
+                TableCellSelection(
+                    blockID: cellHit.blockID,
+                    coordinate: cellHit.coordinate,
+                    utf16Range: cellHit.offset..<cellHit.offset
+                )
+            )
+            applySessionSelectionToRenderedViews(makeFirstResponder: true)
+            return
+        }
+
+        activeDragSelection = DragSelectionSession(
+            startDocumentPoint: docPoint,
+            anchorPosition: targetPos,
+            startedInTableCell: nil,
+            didDrag: false
+        )
+        session.setSelection(.collapsed(at: targetPos))
+        applySessionSelectionToRenderedViews(makeFirstResponder: true)
+    }
+
+    /// Updates the active mouse drag selection to `docPoint` in `documentContainer` coordinates.
+    func updateDragSelection(toDocumentPoint docPoint: NSPoint) {
+        guard var drag = activeDragSelection else { return }
+        if hypot(docPoint.x - drag.startDocumentPoint.x, docPoint.y - drag.startDocumentPoint.y) > 2.0 {
+            drag.didDrag = true
+            activeDragSelection = drag
+        }
+
+        // Case 1: Drag originated inside a Table cell.
+        if let startCell = drag.startedInTableCell,
+           let tableView = mountedViews[startCell.blockID.rawValue] as? TableBlockView {
+            if tableView.frame.contains(docPoint) {
+                let tablePoint = tableView.convert(docPoint, from: documentContainer)
+                if let cellHit = tableView.cellLocation(atTablePoint: tablePoint),
+                   cellHit.coordinate == startCell.coordinate {
+                    let lower = min(startCell.offset, cellHit.utf16Offset)
+                    let upper = max(startCell.offset, cellHit.utf16Offset)
+                    session.setTableCellSelection(
+                        TableCellSelection(
+                            blockID: startCell.blockID,
+                            coordinate: startCell.coordinate,
+                            utf16Range: lower..<upper
+                        )
+                    )
+                    applySessionSelectionToRenderedViews(makeFirstResponder: true)
+                    return
+                }
+                if let cellView = tableView.cellView(at: startCell.coordinate) {
+                    let cellPoint = cellView.convert(docPoint, from: documentContainer)
+                    let clampedOffset = cellView.nearestUTF16Offset(atViewPoint: cellPoint)
+                    let lower = min(startCell.offset, clampedOffset)
+                    let upper = max(startCell.offset, clampedOffset)
+                    session.setTableCellSelection(
+                        TableCellSelection(
+                            blockID: startCell.blockID,
+                            coordinate: startCell.coordinate,
+                            utf16Range: lower..<upper
+                        )
+                    )
+                    applySessionSelectionToRenderedViews(makeFirstResponder: true)
+                }
+                return
+            }
+
+            // Pointer exited the Table bounds (above, below, or horizontal margins) -> promote to whole-table selection.
+            guard let targetPos = documentPosition(atDocumentPoint: docPoint) else { return }
+            _ = session.promoteTableDragToCrossBlock(tableBlockID: startCell.blockID, target: targetPos)
+            applySessionSelectionToRenderedViews(makeFirstResponder: true)
+            return
+        }
+
+        // Case 2: Drag originated in a Flow Segment or non-table Heavy Block.
+        guard let targetPos = documentPosition(atDocumentPoint: docPoint) else { return }
+        _ = session.updateDragSelection(anchor: drag.anchorPosition, focus: targetPos, didDrag: drag.didDrag)
+        applySessionSelectionToRenderedViews(makeFirstResponder: true)
+    }
+
+    /// Finishes the active drag selection and returns `true` when it was a simple click (no drag).
+    @discardableResult
+    func endDragSelection() -> Bool {
+        let wasSimpleClick = !(activeDragSelection?.didDrag ?? false)
+        activeDragSelection = nil
+        if session.usesCanvasCrossSegmentHighlight {
+            applySessionSelectionToRenderedViews(makeFirstResponder: true)
+        }
+        return wasSimpleClick
+    }
+
+    /// Converts a point in `documentContainer` coordinates into the nearest `DocumentPosition`.
+    func documentPosition(atDocumentPoint docPoint: NSPoint) -> DocumentPosition? {
+        guard !canvasItems.isEmpty else { return nil }
+
+        var chosenItem: CanvasItem?
+        var chosenView: NSView?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+
+        for item in canvasItems {
+            guard let view = mountedViews[item.id] else { continue }
+            let frame = view.frame
+            let dist: CGFloat
+            if docPoint.y < frame.minY {
+                dist = frame.minY - docPoint.y
+            } else if docPoint.y > frame.maxY {
+                dist = docPoint.y - frame.maxY
+            } else {
+                dist = 0
+            }
+            if dist < bestDistance {
+                bestDistance = dist
+                chosenItem = item
+                chosenView = view
+                if dist == 0 { break }
+            }
+        }
+
+        guard let item = chosenItem, let view = chosenView else { return nil }
+        switch item {
+        case .flowSegment(let segment):
+            guard let flowView = view as? FlowTextView else {
+                return segment.blocks.first.map { DocumentPosition(blockID: $0.id, utf16Offset: 0) }
+            }
+            let localPoint = flowView.convert(docPoint, from: documentContainer)
+            return flowView.nearestDocumentPosition(atViewPoint: localPoint)
+                ?? segment.blocks.first.map { DocumentPosition(blockID: $0.id, utf16Offset: 0) }
+
+        case .heavyBlock(let block):
+            if let codeView = view as? CodeBlockView {
+                let localPoint = codeView.convert(docPoint, from: documentContainer)
+                let offset = codeView.nearestUTF16Offset(atViewPoint: localPoint)
+                return DocumentPosition(blockID: block.id, utf16Offset: offset)
+            }
+            return DocumentPosition(blockID: block.id, utf16Offset: 0)
+        }
+    }
+
+    func tableCellLocation(atDocumentPoint docPoint: NSPoint) -> (blockID: BlockID, coordinate: TableCellCoordinate, offset: Int)? {
+        for item in canvasItems {
+            guard case .heavyBlock(let block) = item,
+                  case .table = block.kind,
+                  let tableView = mountedViews[item.id] as? TableBlockView,
+                  tableView.frame.contains(docPoint) else {
+                continue
+            }
+            let tablePoint = tableView.convert(docPoint, from: documentContainer)
+            if let hit = tableView.cellLocation(atTablePoint: tablePoint) {
+                return (block.id, hit.coordinate, hit.utf16Offset)
+            }
+        }
+        return nil
+    }
+
+    /// Helper for tests and views to convert a view-local point into `documentContainer` coordinates.
+    func documentPoint(from point: NSPoint, in view: NSView) -> NSPoint {
+        documentContainer.convert(point, from: view)
+    }
+}

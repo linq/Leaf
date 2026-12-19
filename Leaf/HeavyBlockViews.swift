@@ -24,6 +24,21 @@ extension NSEvent {
         primaryCommandModifiers == .command
             && (keyCode == 44 || charactersIgnoringModifiers == "/")
     }
+
+    var isCommandZ: Bool {
+        primaryCommandModifiers == .command
+            && (keyCode == 6 || charactersIgnoringModifiers?.lowercased() == "z")
+    }
+
+    var isCommandShiftZ: Bool {
+        primaryCommandModifiers == [.command, .shift]
+            && (keyCode == 6 || charactersIgnoringModifiers?.lowercased() == "z")
+    }
+
+    var isCommandA: Bool {
+        primaryCommandModifiers == .command
+            && (keyCode == 0 || charactersIgnoringModifiers?.lowercased() == "a")
+    }
 }
 
 extension NSTextView {
@@ -66,6 +81,40 @@ extension NSTextView {
         _ = lm.lineFragmentRect(forGlyphAt: min(glyphIndex, lm.numberOfGlyphs - 1), effectiveRange: &lineRange)
         return NSMaxRange(lineRange) >= lm.numberOfGlyphs
     }
+
+    func resolvedVerticalSelectionAnchor(
+        for range: NSRange,
+        existingAnchor: Int?,
+        extendingUp: Bool
+    ) -> Int {
+        if range.length == 0 {
+            return range.location
+        }
+        if let existingAnchor,
+           existingAnchor == range.location || existingAnchor == NSMaxRange(range) {
+            return existingAnchor
+        }
+        return extendingUp ? NSMaxRange(range) : range.location
+    }
+}
+
+/// Shared coordinator protocol implemented by EditorCanvasHost to avoid repeating
+/// selection/drag closure clumps across FlowTextView and Heavy Block views.
+@MainActor
+protocol CanvasSelectionCoordinating: AnyObject {
+    var hasCanvasCrossSegmentSelection: Bool { get }
+    func extendSelectionVertically(_ direction: SelectionVerticalDirection)
+    func collapseCrossBlockSelection(toStart: Bool)
+    func replaceCrossBlockSelection(with text: String)
+    func deleteCrossBlockSelection()
+    func insertParagraphBreakOverCrossBlockSelection()
+    func selectAllDocument()
+    func copyCrossBlockSelectionToPasteboard(_ pasteboard: NSPasteboard)
+    @discardableResult
+    func handleMouseDownForDragSelection(_ event: NSEvent) -> Bool
+    func handleMouseDraggedForDragSelection(_ event: NSEvent)
+    @discardableResult
+    func handleMouseUpForDragSelection(_ event: NSEvent) -> Bool
 }
 
 @MainActor
@@ -76,6 +125,7 @@ protocol HeavyBlockViewProtocol: NSView {
     func focusFromAbove()
     func focusFromBelow()
     func update(with block: Block)
+    func setCrossBlockSelection(_ highlight: BlockSelectionHighlight)
 }
 
 // MARK: - Thematic Break Heavy Block View (`---`)
@@ -83,11 +133,13 @@ protocol HeavyBlockViewProtocol: NSView {
 final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
     let blockID: BlockID
     private var isFocused = false
+    private(set) var isCrossBlockSelected = false
 
     var onDeleteBlock: ((BlockID) -> Void)?
     var onExitBelow: ((BlockID) -> Void)?
     var onNavigateOut: ((BlockID, CanvasNavigationDirection) -> Bool)?
     var onFocusGained: ((BlockID) -> Void)?
+    weak var selectionCoordinator: (any CanvasSelectionCoordinating)?
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -110,6 +162,16 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
 
     func update(with block: Block) {
         // Thematic breaks have no editable text content.
+    }
+
+    func setCrossBlockSelection(_ highlight: BlockSelectionHighlight) {
+        setCrossBlockSelected(highlight == .wholeBlock)
+    }
+
+    func setCrossBlockSelected(_ selected: Bool) {
+        guard isCrossBlockSelected != selected else { return }
+        isCrossBlockSelected = selected
+        needsDisplay = true
     }
 
     func focusFromAbove() {
@@ -142,14 +204,39 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 1 && selectionCoordinator?.handleMouseDownForDragSelection(event) == true {
+            return
+        }
         window?.makeFirstResponder(self)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let coordinator = selectionCoordinator {
+            coordinator.handleMouseDraggedForDragSelection(event)
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let coordinator = selectionCoordinator {
+            _ = coordinator.handleMouseUpForDragSelection(event)
+            return
+        }
+        super.mouseUp(with: event)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let context = NSGraphicsContext.current?.cgContext else { return }
 
-        if isFocused {
+        if isCrossBlockSelected {
+            let highlightRect = bounds.insetBy(dx: 0, dy: 2)
+            let highlightPath = CGPath(roundedRect: highlightRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+            context.setFillColor(NSColor.selectedTextBackgroundColor.withAlphaComponent(0.65).cgColor)
+            context.addPath(highlightPath)
+            context.fillPath()
+        } else if isFocused {
             let highlightRect = bounds.insetBy(dx: 0, dy: 4)
             let highlightPath = CGPath(roundedRect: highlightRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
             context.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor)
@@ -157,11 +244,12 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
             context.fillPath()
         }
 
-        let lineHeight: CGFloat = isFocused ? 2.0 : 1.0
+        let highlighted = isFocused || isCrossBlockSelected
+        let lineHeight: CGFloat = highlighted ? 2.0 : 1.0
         let lineY = floor((bounds.height - lineHeight) / 2.0)
         let lineRect = CGRect(x: 0, y: lineY, width: bounds.width, height: lineHeight)
-        let lineColor = isFocused
-            ? NSColor.controlAccentColor.withAlphaComponent(0.75)
+        let lineColor = highlighted
+            ? NSColor.controlAccentColor.withAlphaComponent(0.85)
             : NSColor.separatorColor
         context.setFillColor(lineColor.cgColor)
         let linePath = CGPath(roundedRect: lineRect, cornerWidth: lineHeight / 2.0, cornerHeight: lineHeight / 2.0, transform: nil)
@@ -177,6 +265,32 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
         interpretKeyEvents([event])
     }
 
+    override func insertText(_ insertString: Any) {
+        guard selectionCoordinator?.hasCanvasCrossSegmentSelection == true else { return }
+        if let text = insertString as? String, !text.isEmpty {
+            selectionCoordinator?.replaceCrossBlockSelection(with: text)
+        } else if let attributed = insertString as? NSAttributedString, !attributed.string.isEmpty {
+            selectionCoordinator?.replaceCrossBlockSelection(with: attributed.string)
+        }
+    }
+
+    override func selectAll(_ sender: Any?) {
+        selectionCoordinator?.selectAllDocument()
+    }
+
+    @objc func copy(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+        }
+    }
+
+    @objc func cut(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+            selectionCoordinator?.deleteCrossBlockSelection()
+        }
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.isCommandReturn, window?.firstResponder === self {
             onExitBelow?(blockID)
@@ -186,22 +300,66 @@ final class ThematicBreakView: NSView, HeavyBlockViewProtocol {
     }
 
     override func moveUp(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
         _ = onNavigateOut?(blockID, .up)
     }
 
     override func moveDown(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
         _ = onNavigateOut?(blockID, .down)
     }
 
+    override func moveLeft(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
+        _ = onNavigateOut?(blockID, .up)
+    }
+
+    override func moveRight(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
+        _ = onNavigateOut?(blockID, .down)
+    }
+
+    override func moveUpAndModifySelection(_ sender: Any?) {
+        selectionCoordinator?.extendSelectionVertically(.up)
+    }
+
+    override func moveDownAndModifySelection(_ sender: Any?) {
+        selectionCoordinator?.extendSelectionVertically(.down)
+    }
+
     override func insertNewline(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.insertParagraphBreakOverCrossBlockSelection()
+            return
+        }
         onExitBelow?(blockID)
     }
 
     override func deleteBackward(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
+            return
+        }
         onDeleteBlock?(blockID)
     }
 
     override func deleteForward(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
+            return
+        }
         onDeleteBlock?(blockID)
     }
 }
@@ -215,6 +373,11 @@ final class CodeEditorTextView: NSTextView {
     var onFocusGained: (() -> Void)?
     var onComposingChanged: ((Bool) -> Void)?
     var onCompositionCommitted: (() -> Void)?
+    var onDirectionalSelectionSync: ((Int, Int) -> Void)?
+    weak var selectionCoordinator: (any CanvasSelectionCoordinating)?
+    private var markedTextMutationDepth = 0
+    var isSettingMarkedText: Bool { markedTextMutationDepth > 0 }
+    private var verticalSelectionAnchorOffset: Int?
 
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
@@ -224,18 +387,115 @@ final class CodeEditorTextView: NSTextView {
         return ok
     }
 
+    override func selectAll(_ sender: Any?) {
+        if let coordinator = selectionCoordinator {
+            coordinator.selectAllDocument()
+            return
+        }
+        super.selectAll(sender)
+    }
+
+    override func copy(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+            return
+        }
+        super.copy(sender)
+    }
+
+    override func cut(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+            selectionCoordinator?.deleteCrossBlockSelection()
+            return
+        }
+        super.cut(sender)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        verticalSelectionAnchorOffset = nil
+        if !hasMarkedText() && event.clickCount == 1 && selectionCoordinator?.handleMouseDownForDragSelection(event) == true {
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if !hasMarkedText(), let coordinator = selectionCoordinator {
+            coordinator.handleMouseDraggedForDragSelection(event)
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if !hasMarkedText(), let coordinator = selectionCoordinator {
+            _ = coordinator.handleMouseUpForDragSelection(event)
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        markedTextMutationDepth += 1
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        markedTextMutationDepth -= 1
         onComposingChanged?(hasMarkedText())
     }
 
     override func unmarkText() {
+        guard !isSettingMarkedText else {
+            super.unmarkText()
+            return
+        }
         let wasMarked = hasMarkedText()
+        let marked = markedRange()
+        let committedText: String?
+        if wasMarked && marked.location != NSNotFound && marked.length > 0 {
+            let ns = string as NSString
+            committedText = NSMaxRange(marked) <= ns.length ? ns.substring(with: marked) : nil
+        } else {
+            committedText = nil
+        }
+        markedTextMutationDepth += 1
         super.unmarkText()
+        markedTextMutationDepth -= 1
         onComposingChanged?(false)
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true,
+           let committedText, !committedText.isEmpty {
+            selectionCoordinator?.replaceCrossBlockSelection(with: committedText)
+            return
+        }
         if wasMarked {
             onCompositionCommitted?()
         }
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        guard !isSettingMarkedText else {
+            super.insertText(string, replacementRange: replacementRange)
+            return
+        }
+        // Note: during AppKit IME commit, `hasMarkedText()` is still `true` when `insertText` fires.
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            let text: String
+            if let plain = string as? String {
+                text = plain
+            } else if let attributed = string as? NSAttributedString {
+                text = attributed.string
+            } else {
+                return
+            }
+            if hasMarkedText() {
+                markedTextMutationDepth += 1
+                super.unmarkText()
+                markedTextMutationDepth -= 1
+            }
+            onComposingChanged?(false)
+            selectionCoordinator?.replaceCrossBlockSelection(with: text)
+            return
+        }
+        super.insertText(string, replacementRange: replacementRange)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -259,10 +519,26 @@ final class CodeEditorTextView: NSTextView {
             super.insertTab(sender)
             return
         }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.replaceCrossBlockSelection(with: "    ")
+            return
+        }
         insertText("    ", replacementRange: selectedRange())
     }
 
+    override func insertNewline(_ sender: Any?) {
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.insertParagraphBreakOverCrossBlockSelection()
+            return
+        }
+        super.insertNewline(sender)
+    }
+
     override func deleteBackward(_ sender: Any?) {
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
+            return
+        }
         if !hasMarkedText() && string.isEmpty && selectedRange().location == 0 && selectedRange().length == 0 {
             onDeleteEmptyBlock?()
             return
@@ -270,7 +546,20 @@ final class CodeEditorTextView: NSTextView {
         super.deleteBackward(sender)
     }
 
+    override func deleteForward(_ sender: Any?) {
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
+            return
+        }
+        super.deleteForward(sender)
+    }
+
     override func moveUp(_ sender: Any?) {
+        verticalSelectionAnchorOffset = nil
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
         let sel = selectedRange()
         if !hasMarkedText() && sel.length == 0 && isCaretOnFirstVisualLine(at: sel.location) {
             if onNavigateOut?(.up) == true {
@@ -281,6 +570,11 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func moveDown(_ sender: Any?) {
+        verticalSelectionAnchorOffset = nil
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
         let sel = selectedRange()
         if !hasMarkedText() && sel.length == 0 && isCaretOnLastVisualLine(at: sel.location) {
             if onNavigateOut?(.down) == true {
@@ -288,6 +582,72 @@ final class CodeEditorTextView: NSTextView {
             }
         }
         super.moveDown(sender)
+    }
+
+    override func moveLeft(_ sender: Any?) {
+        verticalSelectionAnchorOffset = nil
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
+        super.moveLeft(sender)
+    }
+
+    override func moveRight(_ sender: Any?) {
+        verticalSelectionAnchorOffset = nil
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
+        super.moveRight(sender)
+    }
+
+    override func moveUpAndModifySelection(_ sender: Any?) {
+        guard !hasMarkedText() else {
+            super.moveUpAndModifySelection(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.extendSelectionVertically(.up)
+            return
+        }
+        let before = selectedRange()
+        let anchor = resolvedVerticalSelectionAnchor(for: before, existingAnchor: verticalSelectionAnchorOffset, extendingUp: true)
+        let focus = (anchor == before.location) ? NSMaxRange(before) : before.location
+        if isCaretOnFirstVisualLine(at: focus) {
+            onDirectionalSelectionSync?(anchor, focus)
+            selectionCoordinator?.extendSelectionVertically(.up)
+            return
+        }
+        verticalSelectionAnchorOffset = anchor
+        super.moveUpAndModifySelection(sender)
+        let after = selectedRange()
+        let nextFocus = (anchor <= after.location) ? NSMaxRange(after) : after.location
+        onDirectionalSelectionSync?(anchor, nextFocus)
+    }
+
+    override func moveDownAndModifySelection(_ sender: Any?) {
+        guard !hasMarkedText() else {
+            super.moveDownAndModifySelection(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.extendSelectionVertically(.down)
+            return
+        }
+        let before = selectedRange()
+        let anchor = resolvedVerticalSelectionAnchor(for: before, existingAnchor: verticalSelectionAnchorOffset, extendingUp: false)
+        let focus = (anchor == before.location) ? NSMaxRange(before) : before.location
+        if isCaretOnLastVisualLine(at: focus) {
+            onDirectionalSelectionSync?(anchor, focus)
+            selectionCoordinator?.extendSelectionVertically(.down)
+            return
+        }
+        verticalSelectionAnchorOffset = anchor
+        super.moveDownAndModifySelection(sender)
+        let after = selectedRange()
+        let nextFocus = (anchor >= NSMaxRange(after)) ? after.location : NSMaxRange(after)
+        onDirectionalSelectionSync?(anchor, nextFocus)
     }
 
     func isCaretOnFirstVisualLine(at utf16Offset: Int) -> Bool {
@@ -303,6 +663,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     let blockID: BlockID
     private(set) var language: String
     private(set) var showLineNumbers: Bool = true
+    private(set) var crossBlockSelectionHighlight: BlockSelectionHighlight = .none
     private var isApplyingHighlight = false
 
     private let headerBar = NSView()
@@ -472,10 +833,67 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         codeTextView.setSelectedRange(NSRange(location: lower, length: upper - lower))
     }
 
+    func setCrossBlockSelection(_ highlight: BlockSelectionHighlight) {
+        guard crossBlockSelectionHighlight != highlight else { return }
+        crossBlockSelectionHighlight = highlight
+        applyCrossBlockSelectionAppearance()
+    }
+
+    func nearestUTF16Offset(atViewPoint pointInCodeBlock: NSPoint) -> Int {
+        let pointInText = codeTextView.convert(pointInCodeBlock, from: self)
+        let totalLen = (codeTextView.string as NSString).length
+        guard totalLen > 0 else { return 0 }
+        let idx = codeTextView.characterIndexForInsertion(at: pointInText)
+        return max(0, min(idx, totalLen))
+    }
+
+    private func applyCrossBlockSelectionAppearance() {
+        applyAppearanceColors()
+        guard let lm = codeTextView.layoutManager else { return }
+        let totalLen = (codeTextView.string as NSString).length
+        let fullRange = NSRange(location: 0, length: totalLen)
+        if totalLen > 0 {
+            lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
+        }
+
+        switch crossBlockSelectionHighlight {
+        case .none:
+            break
+        case .wholeBlock:
+            if totalLen > 0 {
+                lm.addTemporaryAttribute(.backgroundColor, value: NSColor.selectedTextBackgroundColor, forCharacterRange: fullRange)
+            }
+            if codeTextView.selectedRange().length > 0 {
+                isApplyingHighlight = true
+                codeTextView.setSelectedRange(NSRange(location: codeTextView.selectedRange().location, length: 0))
+                isApplyingHighlight = false
+            }
+        case .textRange(let range):
+            let lower = max(0, min(range.lowerBound, totalLen))
+            let upper = max(lower, min(range.upperBound, totalLen))
+            if upper > lower {
+                lm.addTemporaryAttribute(
+                    .backgroundColor,
+                    value: NSColor.selectedTextBackgroundColor,
+                    forCharacterRange: NSRange(location: lower, length: upper - lower)
+                )
+            }
+            if codeTextView.selectedRange().length > 0 {
+                isApplyingHighlight = true
+                codeTextView.setSelectedRange(NSRange(location: codeTextView.selectedRange().location, length: 0))
+                isApplyingHighlight = false
+            }
+        }
+        codeTextView.needsDisplay = true
+    }
+
     // MARK: - NSTextViewDelegate
 
     func textDidChange(_ notification: Notification) {
         guard !isApplyingHighlight else { return }
+        if codeTextView.selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            return
+        }
         let code = codeTextView.string
         if codeTextView.hasMarkedText() {
             updateGutter()
@@ -486,7 +904,10 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
-        guard !isApplyingHighlight && !codeTextView.hasMarkedText() else { return }
+        guard !isApplyingHighlight && !codeTextView.isSettingMarkedText && !codeTextView.hasMarkedText() else { return }
+        if codeTextView.selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            return
+        }
         onSelectionChanged?(blockID, codeTextView.selectedRange())
     }
 
@@ -503,7 +924,11 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     // MARK: - Setup & Syntax Highlighting
 
     private func applyAppearanceColors() {
-        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        let isHighlighted = crossBlockSelectionHighlight != .none
+        layer?.borderWidth = isHighlighted ? 1.5 : 1.0
+        layer?.borderColor = isHighlighted
+            ? NSColor.controlAccentColor.cgColor
+            : NSColor.separatorColor.withAlphaComponent(0.55).cgColor
         layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.68).cgColor
         headerBar.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.14).cgColor
     }

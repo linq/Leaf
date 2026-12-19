@@ -3,8 +3,34 @@ import LeafCore
 import QuartzCore
 import SwiftUI
 
-private final class FlippedCanvasDocumentView: NSView {
+internal final class FlippedCanvasDocumentView: NSView {
     override var isFlipped: Bool { true }
+    var onMouseDown: ((NSEvent) -> Bool)?
+    var onMouseDragged: ((NSEvent) -> Void)?
+    var onMouseUp: ((NSEvent) -> Bool)?
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 1 && onMouseDown?(event) == true {
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let onMouseDragged {
+            onMouseDragged(event)
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let onMouseUp {
+            _ = onMouseUp(event)
+            return
+        }
+        super.mouseUp(with: event)
+    }
 }
 
 /// Native AppKit hybrid canvas host projecting EditorSession's Flow Segments and Heavy Blocks
@@ -13,6 +39,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     let session: EditorSession
     let imagePipeline: ImageAssetPipeline
     var onUserEdit: (() -> Void)?
+    var onUndoRedoApplied: (() -> Void)?
     var onReloadExternalDiskVersion: (() -> Void)?
     var onKeepCurrentEdits: (() -> Void)?
     var urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
@@ -37,11 +64,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     let scrollView = NSScrollView()
     let sourceEditorView = SourceModeEditorView()
     let externalChangeBanner = ExternalChangeBannerView()
-    private let documentContainer = FlippedCanvasDocumentView()
+    internal let documentContainer = FlippedCanvasDocumentView()
     private var renderedTopConstraint: NSLayoutConstraint?
     private var sourceTopConstraint: NSLayoutConstraint?
     private(set) var canvasItems: [CanvasItem] = []
-    private var mountedViews: [UUID: NSView] = [:]
+    internal var mountedViews: [UUID: NSView] = [:]
+    internal var activeDragSelection: DragSelectionSession?
+    internal var isRestoringResponder: Bool = false
     private(set) var lastLayoutUsedAnimation: Bool = false
     private(set) var lastAnimationDuration: TimeInterval = 0
     private(set) var lastModeTransitionUsedAnimation: Bool = false
@@ -132,28 +161,63 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.isCommandSlash,
-           let first = window?.firstResponder as? NSView,
-           first.isDescendant(of: self) {
+        let isResponderInCanvas = (window?.firstResponder as? NSView)?.isDescendant(of: self) == true
+        if event.isCommandSlash, isResponderInCanvas {
             if isAnyTextViewComposing() || session.isComposing {
                 return true
             }
             toggleSourceMode(nil)
             return true
         }
-        if event.isCommandOptionT,
-           let first = window?.firstResponder as? NSView,
-           first.isDescendant(of: self) {
+        if event.isCommandOptionT, isResponderInCanvas {
             if isAnyTextViewComposing() || session.isComposing {
                 return super.performKeyEquivalent(with: event)
             }
             insertTable(nil)
             return true
         }
+        if session.mode == .rendered, isResponderInCanvas {
+            if event.isCommandZ {
+                if isAnyTextViewComposing() || session.isComposing {
+                    return true
+                }
+                _ = performUndo()
+                return true
+            }
+            if event.isCommandShiftZ {
+                if isAnyTextViewComposing() || session.isComposing {
+                    return true
+                }
+                _ = performRedo()
+                return true
+            }
+            if event.isCommandA {
+                if isAnyTextViewComposing() || session.isComposing {
+                    return true
+                }
+                selectAllDocument()
+                return true
+            }
+        }
         return super.performKeyEquivalent(with: event)
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(undo(_:)) {
+            if session.mode == .source {
+                return !sourceEditorView.textView.hasMarkedText() && (sourceEditorView.textView.undoManager?.canUndo ?? false)
+            }
+            return session.canUndo && !session.isComposing && !isAnyTextViewComposing()
+        }
+        if menuItem.action == #selector(redo(_:)) {
+            if session.mode == .source {
+                return !sourceEditorView.textView.hasMarkedText() && (sourceEditorView.textView.undoManager?.canRedo ?? false)
+            }
+            return session.canRedo && !session.isComposing && !isAnyTextViewComposing()
+        }
+        if menuItem.action == #selector(selectAll(_:)) {
+            return !session.isComposing && !isAnyTextViewComposing()
+        }
         if menuItem.action == #selector(toggleSourceMode(_:)) {
             menuItem.state = session.mode == .source ? .on : .off
             return !session.isComposing && !isAnyTextViewComposing()
@@ -164,7 +228,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         return true
     }
 
-    private func isAnyTextViewComposing() -> Bool {
+    internal func isAnyTextViewComposing() -> Bool {
         if sourceEditorView.textView.hasMarkedText() {
             return true
         }
@@ -178,6 +242,10 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
     @objc func toggleSourceMode(_ sender: Any?) {
         setEditorMode(session.mode == .rendered ? .source : .rendered, animated: true)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        selectAllDocument()
     }
 
     func setEditorMode(_ targetMode: EditorMode, animated: Bool = true) {
@@ -345,7 +413,12 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
     }
 
-    private func applySessionSelectionToRenderedViews(makeFirstResponder: Bool) {
+    internal func applySessionSelectionToRenderedViews(makeFirstResponder: Bool) {
+        isRestoringResponder = true
+        defer { isRestoringResponder = false }
+
+        syncSelectionHighlights()
+
         if let cellSel = session.activeTableCellSelection,
            let tableView = mountedViews[cellSel.blockID.rawValue] as? TableBlockView {
             tableView.restoreCellSelection(
@@ -357,6 +430,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
 
         guard let selection = session.selection else { return }
+
+        if session.usesCanvasCrossSegmentHighlight {
+            guard makeFirstResponder else { return }
+            focusResponderViewWithoutMutatingSelection(forBlockID: selection.focus.blockID)
+            return
+        }
+
         for item in canvasItems {
             switch item {
             case .flowSegment(let segment):
@@ -383,6 +463,28 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 }
                 return
             }
+        }
+    }
+
+    private func focusResponderViewWithoutMutatingSelection(forBlockID blockID: BlockID) {
+        for item in canvasItems {
+            switch item {
+            case .flowSegment(let segment):
+                if segment.blocks.contains(where: { $0.id == blockID }),
+                   let flowView = mountedViews[segment.id] as? FlowTextView {
+                    window?.makeFirstResponder(flowView)
+                    return
+                }
+            case .heavyBlock(let block):
+                guard block.id == blockID, let heavyView = mountedViews[item.id] as? HeavyBlockViewProtocol else {
+                    continue
+                }
+                window?.makeFirstResponder(heavyView.focusableResponderView)
+                return
+            }
+        }
+        if let initial = initialFocusView {
+            window?.makeFirstResponder(initial)
         }
     }
 
@@ -452,6 +554,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         if let caretPosition {
             focusPositionIfNeeded(caretPosition, forceResponderTransfer: structureChanged)
         }
+        syncSelectionHighlights()
     }
 
     // MARK: - Scroll View Setup
@@ -474,6 +577,15 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
+        documentContainer.onMouseDown = { [weak self] event in
+            self?.handleMouseDownForDragSelection(event) ?? false
+        }
+        documentContainer.onMouseDragged = { [weak self] event in
+            self?.handleMouseDraggedForDragSelection(event)
+        }
+        documentContainer.onMouseUp = { [weak self] event in
+            self?.handleMouseUpForDragSelection(event) ?? true
+        }
         scrollView.documentView = documentContainer
     }
 
@@ -526,7 +638,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let view = FlowTextView(segment: segment)
         view.translatesAutoresizingMaskIntoConstraints = true
         view.onSelectionChanged = { [weak self] selection in
-            self?.session.setSelection(selection)
+            guard let self, !self.isRestoringResponder else { return }
+            self.session.setSelection(selection)
+            self.syncSelectionHighlights()
         }
         view.onReplaceText = { [weak self] selection, replacement in
             guard let self else { return selection.focus }
@@ -539,6 +653,15 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             guard let self else { return position }
             let oldCount = self.canvasItems.count
             let caret = self.session.insertParagraphBreak(at: position)
+            let splitOccurred = self.session.canvasProjection.items.count != oldCount
+            self.reloadFromSession(caretPosition: caret, animated: splitOccurred)
+            self.onUserEdit?()
+            return caret
+        }
+        view.onReplaceSelectionWithParagraphBreak = { [weak self] selection in
+            guard let self else { return selection.focus }
+            let oldCount = self.canvasItems.count
+            let caret = self.session.replaceSelectionWithParagraphBreak(selection)
             let splitOccurred = self.session.canvasProjection.items.count != oldCount
             self.reloadFromSession(caretPosition: caret, animated: splitOccurred)
             self.onUserEdit?()
@@ -593,6 +716,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         view.onHandleImageDrop = { [weak self] draggingInfo in
             self?.handleImageDrop(from: draggingInfo) ?? false
         }
+        view.selectionCoordinator = self
         return view
     }
 
@@ -610,8 +734,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 self?.navigate(fromItemID: blockID.rawValue, direction: direction) ?? false
             }
             hrView.onFocusGained = { [weak self] blockID in
-                self?.session.setSelection(.collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0)))
+                guard let self, !self.isRestoringResponder else { return }
+                self.session.setSelection(.collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0)))
+                self.syncSelectionHighlights()
             }
+            hrView.selectionCoordinator = self
             return hrView
 
         case .codeBlock:
@@ -636,12 +763,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 self?.navigate(fromItemID: blockID.rawValue, direction: direction) ?? false
             }
             codeView.onFocusGained = { [weak self] blockID in
-                guard let self else { return }
+                guard let self, !self.isRestoringResponder else { return }
                 let range = (self.mountedViews[blockID.rawValue] as? CodeBlockView)?.codeTextView.selectedRange() ?? NSRange(location: 0, length: 0)
                 self.syncCodeBlockSelection(blockID: blockID, range: range)
             }
             codeView.onSelectionChanged = { [weak self] blockID, range in
-                self?.syncCodeBlockSelection(blockID: blockID, range: range)
+                guard let self, !self.isRestoringResponder else { return }
+                self.syncCodeBlockSelection(blockID: blockID, range: range)
             }
             codeView.onComposingChanged = { [weak self] composing in
                 self?.session.setComposing(composing)
@@ -649,6 +777,16 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             codeView.onHeightChanged = { [weak self] animated in
                 self?.layoutCanvasItems(animated: animated, newlyInserted: [])
             }
+            codeView.codeTextView.onDirectionalSelectionSync = { [weak self] anchor, focus in
+                guard let self, !self.isRestoringResponder else { return }
+                self.session.setSelection(
+                    DocumentSelection(
+                        anchor: DocumentPosition(blockID: block.id, utf16Offset: anchor),
+                        focus: DocumentPosition(blockID: block.id, utf16Offset: focus)
+                    )
+                )
+            }
+            codeView.codeTextView.selectionCoordinator = self
             return codeView
 
         case .table:
@@ -683,13 +821,15 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 self?.session.setComposing(composing)
             }
             tableView.onCellSelectionChanged = { [weak self] blockID, coord, range in
-                self?.session.setTableCellSelection(
+                guard let self, !self.isRestoringResponder else { return }
+                self.session.setTableCellSelection(
                     TableCellSelection(
                         blockID: blockID,
                         coordinate: coord,
                         utf16Range: range.location..<(range.location + range.length)
                     )
                 )
+                self.syncSelectionHighlights()
             }
             tableView.onTypingStyleQuery = { [weak self] blockID, coord, offset, isReplacing in
                 self?.session.currentTableCellTypingStyle(
@@ -770,6 +910,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             tableView.onHeightChanged = { [weak self] animated in
                 self?.layoutCanvasItems(animated: animated, newlyInserted: [])
             }
+            tableView.selectionCoordinator = self
             return tableView
 
         case .image:
@@ -801,7 +942,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 self?.navigate(fromItemID: blockID.rawValue, direction: direction) ?? false
             }
             imageView.onFocusGained = { [weak self] blockID in
-                self?.session.setSelection(.collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0)))
+                guard let self, !self.isRestoringResponder else { return }
+                self.session.setSelection(.collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0)))
+                self.syncSelectionHighlights()
             }
             imageView.onHeightChanged = { [weak self] animated in
                 self?.layoutCanvasItems(animated: animated, newlyInserted: [])
@@ -809,6 +952,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             imageView.onRequestEditPopover = { [weak self] imageBlockView, anchorRect in
                 self?.presentImagePopover(for: imageBlockView, anchorRect: anchorRect)
             }
+            imageView.selectionCoordinator = self
             return imageView
 
         case .paragraph, .heading, .blockquote, .listItem, .rawMarkdown:
@@ -820,6 +964,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let anchor = DocumentPosition(blockID: blockID, utf16Offset: range.location)
         let focus = DocumentPosition(blockID: blockID, utf16Offset: range.location + range.length)
         session.setSelection(DocumentSelection(anchor: anchor, focus: focus))
+        syncSelectionHighlights()
     }
 
     // MARK: - Heavy Block Actions & Cross-Segment Focus Navigation
@@ -1078,9 +1223,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                             tableView.focusCell(at: targetCoord, utf16Offset: targetOffset)
                         }
                     } else if let codeView = mountedViews[item.id] as? CodeBlockView {
-                        if forceResponderTransfer || window?.firstResponder !== codeView.codeTextView {
-                            codeView.focus(at: position.utf16Offset)
-                        }
+                        let shouldTransfer = forceResponderTransfer || window?.firstResponder !== codeView.codeTextView
+                        codeView.restoreSelection(
+                            utf16Range: position.utf16Offset..<position.utf16Offset,
+                            makeFirstResponder: shouldTransfer
+                        )
                     } else if let heavyView = mountedViews[item.id] as? HeavyBlockViewProtocol {
                         if forceResponderTransfer || window?.firstResponder !== heavyView.focusableResponderView {
                             heavyView.focusFromAbove()

@@ -11,6 +11,18 @@ extension EditorSession {
         scale: Double = 1.0,
         after blockID: BlockID? = nil
     ) -> BlockID {
+        recordUndoMutation {
+            insertImageUnrecorded(source: source, altText: altText, title: title, scale: scale, after: blockID)
+        }
+    }
+
+    private func insertImageUnrecorded(
+        source: String,
+        altText: String = "",
+        title: String? = nil,
+        scale: Double = 1.0,
+        after blockID: BlockID? = nil
+    ) -> BlockID {
         let imageData = ImageData(
             source: source.trimmingCharacters(in: .whitespacesAndNewlines),
             altText: altText,
@@ -98,6 +110,18 @@ extension EditorSession {
 
     @discardableResult
     public func updateImage(
+        at blockID: BlockID,
+        altText: String? = nil,
+        source: String? = nil,
+        title: String?? = nil,
+        scale: Double? = nil
+    ) -> Bool {
+        recordUndoMutation {
+            updateImageUnrecorded(at: blockID, altText: altText, source: source, title: title, scale: scale)
+        }
+    }
+
+    private func updateImageUnrecorded(
         at blockID: BlockID,
         altText: String? = nil,
         source: String? = nil,

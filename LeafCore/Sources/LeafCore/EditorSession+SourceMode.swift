@@ -35,6 +35,7 @@ extension EditorSession {
             activeTableCellSelection = nil
             pendingTypingStyle = nil
             pendingTableCellTypingStyle = nil
+            clearHistory()
             mode = .rendered
             syncFlowSegmentIDs(reset: true)
             if let firstBlock = storedBlocks.first?.block {

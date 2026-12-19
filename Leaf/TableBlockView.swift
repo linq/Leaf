@@ -85,6 +85,7 @@ final class TableCellTextView: NSTextView {
     var onResolveLinkAtOffset: ((TableCellTextView, Int) -> InlineLink?)?
     var onOpenLinkPopover: ((TableCellTextView, InlineLink, NSRect) -> Void)?
     var onRequestLinkPopover: ((TableCellTextView) -> Void)?
+    weak var selectionCoordinator: (any CanvasSelectionCoordinating)?
 
     init(
         rowIndex: Int,
@@ -261,10 +262,49 @@ final class TableCellTextView: NSTextView {
 
     override func mouseDown(with event: NSEvent) {
         let viewPoint = convert(event.locationInWindow, from: nil)
+        if !hasMarkedText() && event.clickCount == 1 && selectionCoordinator?.handleMouseDownForDragSelection(event) == true {
+            return
+        }
         super.mouseDown(with: event)
         if event.clickCount == 1 && selectedRange().length == 0 {
             _ = handleLinkClick(atViewPoint: viewPoint)
         }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if !hasMarkedText(), let coordinator = selectionCoordinator {
+            coordinator.handleMouseDraggedForDragSelection(event)
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if !hasMarkedText(), let coordinator = selectionCoordinator {
+            let wasSimpleClick = coordinator.handleMouseUpForDragSelection(event)
+            if wasSimpleClick && event.clickCount == 1 && selectedRange().length == 0 {
+                let viewPoint = convert(event.locationInWindow, from: nil)
+                _ = handleLinkClick(atViewPoint: viewPoint)
+            }
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    func nearestUTF16Offset(atViewPoint point: NSPoint) -> Int {
+        let totalLen = (string as NSString).length
+        guard totalLen > 0 else { return 0 }
+        let idx = characterIndexForInsertion(at: point)
+        return max(0, min(idx, totalLen))
+    }
+
+    func setSilentSelectedRange(_ range: NSRange) {
+        let totalLen = (string as NSString).length
+        let loc = max(0, min(range.location, totalLen))
+        let len = max(0, min(range.length, totalLen - loc))
+        modelSyncDepth += 1
+        setSelectedRange(NSRange(location: loc, length: len))
+        modelSyncDepth -= 1
     }
 
     @discardableResult
@@ -333,6 +373,10 @@ final class TableCellTextView: NSTextView {
     }
 
     override func unmarkText() {
+        guard !isSettingMarkedText else {
+            super.unmarkText()
+            return
+        }
         let wasMarked = hasMarkedText()
         let marked = markedRange()
         let committedText: String?
@@ -352,14 +396,14 @@ final class TableCellTextView: NSTextView {
         preMarkedRange = nil
         onComposingChanged?(false)
 
-        if !isSyncingModel,
-           let committedText,
-           !committedText.isEmpty,
-           let range = remainingRange,
-           let onReplaceText {
-            let start = max(0, range.location)
-            let end = start + max(0, range.length)
-            _ = onReplaceText(self, start..<end, committedText)
+        if !isSyncingModel, let committedText, !committedText.isEmpty {
+            if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+                selectionCoordinator?.replaceCrossBlockSelection(with: committedText)
+            } else if let range = remainingRange, let onReplaceText {
+                let start = max(0, range.location)
+                let end = start + max(0, range.length)
+                _ = onReplaceText(self, start..<end, committedText)
+            }
         }
     }
 
@@ -388,6 +432,12 @@ final class TableCellTextView: NSTextView {
 
         onComposingChanged?(false)
 
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            preMarkedRange = nil
+            selectionCoordinator?.replaceCrossBlockSelection(with: text)
+            return
+        }
+
         guard let onReplaceText else {
             super.insertText(string, replacementRange: replacementRange)
             return
@@ -404,7 +454,28 @@ final class TableCellTextView: NSTextView {
         insertText(plain, replacementRange: NSRange(location: NSNotFound, length: 0))
     }
 
+    override func selectAll(_ sender: Any?) {
+        if let coordinator = selectionCoordinator {
+            coordinator.selectAllDocument()
+            return
+        }
+        super.selectAll(sender)
+    }
+
+    override func copy(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+            return
+        }
+        super.copy(sender)
+    }
+
     override func cut(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+            selectionCoordinator?.deleteCrossBlockSelection()
+            return
+        }
         let range = selectedRange()
         guard range.length > 0 else { return }
         copy(sender)
@@ -414,6 +485,10 @@ final class TableCellTextView: NSTextView {
     override func deleteBackward(_ sender: Any?) {
         guard !isSyncingModel && !hasMarkedText() else {
             super.deleteBackward(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
             return
         }
         if deleteSelectedRangeIfNonEmpty() != nil { return }
@@ -428,6 +503,10 @@ final class TableCellTextView: NSTextView {
     override func deleteForward(_ sender: Any?) {
         guard !isSyncingModel && !hasMarkedText() else {
             super.deleteForward(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
             return
         }
         if deleteSelectedRangeIfNonEmpty() != nil { return }
@@ -477,6 +556,10 @@ final class TableCellTextView: NSTextView {
             super.insertNewline(sender)
             return
         }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.insertParagraphBreakOverCrossBlockSelection()
+            return
+        }
         if NSApp.currentEvent?.isCommandReturn == true {
             onCommandEnter?()
             return
@@ -485,6 +568,10 @@ final class TableCellTextView: NSTextView {
     }
 
     override func moveUp(_ sender: Any?) {
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
         let sel = selectedRange()
         if !hasMarkedText() && sel.length == 0 && isLayoutManagerCaretOnFirstVisualLine(at: sel.location) {
             if onMoveUp?(self) == true {
@@ -495,6 +582,10 @@ final class TableCellTextView: NSTextView {
     }
 
     override func moveDown(_ sender: Any?) {
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
         let sel = selectedRange()
         if !hasMarkedText() && sel.length == 0 && isLayoutManagerCaretOnLastVisualLine(at: sel.location) {
             if onMoveDown?(self) == true {
@@ -502,6 +593,56 @@ final class TableCellTextView: NSTextView {
             }
         }
         super.moveDown(sender)
+    }
+
+    override func moveLeft(_ sender: Any?) {
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
+        super.moveLeft(sender)
+    }
+
+    override func moveRight(_ sender: Any?) {
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
+        super.moveRight(sender)
+    }
+
+    override func moveUpAndModifySelection(_ sender: Any?) {
+        guard !hasMarkedText() else {
+            super.moveUpAndModifySelection(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.extendSelectionVertically(.up)
+            return
+        }
+        let sel = selectedRange()
+        if isLayoutManagerCaretOnFirstVisualLine(at: sel.location) {
+            selectionCoordinator?.extendSelectionVertically(.up)
+            return
+        }
+        super.moveUpAndModifySelection(sender)
+    }
+
+    override func moveDownAndModifySelection(_ sender: Any?) {
+        guard !hasMarkedText() else {
+            super.moveDownAndModifySelection(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.extendSelectionVertically(.down)
+            return
+        }
+        let sel = selectedRange()
+        if isLayoutManagerCaretOnLastVisualLine(at: NSMaxRange(sel)) {
+            selectionCoordinator?.extendSelectionVertically(.down)
+            return
+        }
+        super.moveDownAndModifySelection(sender)
     }
 
     // MARK: - Helpers
@@ -703,8 +844,10 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     private(set) var rowViews: [TableRowView] = []
     private(set) var isHovered: Bool = false
     private(set) var isFocused: Bool = false
+    private(set) var isCrossBlockSelected: Bool = false
 
     private let gridContainer = FlippedTableContainerView()
+    private let crossBlockSelectionOverlay = CALayer()
     let toolbarView = NSView()
     let addRowButton = NSButton()
     let deleteRowButton = NSButton()
@@ -736,6 +879,15 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     var onRequestCellLinkPopover: ((TableCellTextView, BlockID, TableCellCoordinate) -> Void)?
     var onHeightChanged: ((Bool) -> Void)?
     var reduceMotionProvider: (() -> Bool)?
+    weak var selectionCoordinator: (any CanvasSelectionCoordinating)? {
+        didSet {
+            for rowView in rowViews {
+                for cellView in rowView.cellViews {
+                    cellView.selectionCoordinator = selectionCoordinator
+                }
+            }
+        }
+    }
 
     override var isFlipped: Bool { true }
     var focusableResponderView: NSView {
@@ -822,6 +974,37 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         clampActiveCell()
         updateToolbarControls()
         needsLayout = true
+    }
+
+    func setCrossBlockSelection(_ highlight: BlockSelectionHighlight) {
+        setCrossBlockSelected(highlight == .wholeBlock)
+    }
+
+    func setCrossBlockSelected(_ selected: Bool) {
+        guard isCrossBlockSelected != selected else { return }
+        isCrossBlockSelected = selected
+        if selected {
+            for rowView in rowViews {
+                for cellView in rowView.cellViews where cellView.selectedRange().length > 0 {
+                    cellView.setSilentSelectedRange(NSRange(location: cellView.selectedRange().location, length: 0))
+                }
+            }
+        }
+        applyAppearanceColors()
+    }
+
+    func cellLocation(atTablePoint point: NSPoint) -> (coordinate: TableCellCoordinate, utf16Offset: Int)? {
+        for rowView in rowViews {
+            for cellView in rowView.cellViews {
+                let rectInTable = convert(cellView.bounds, from: cellView)
+                if rectInTable.contains(point) {
+                    let pointInCell = convert(point, to: cellView)
+                    let offset = cellView.nearestUTF16Offset(atViewPoint: pointInCell)
+                    return (cellView.coordinate, offset)
+                }
+            }
+        }
+        return nil
     }
 
     func computeRequiredHeight(forWidth width: CGFloat) -> CGFloat {
@@ -924,6 +1107,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             width: gridWidth,
             height: max(34, y + gridInset)
         )
+        crossBlockSelectionOverlay.frame = gridContainer.bounds
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -1139,6 +1323,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             guard let self else { return }
             self.onRequestCellLinkPopover?(view, self.blockID, view.coordinate)
         }
+        cellView.selectionCoordinator = selectionCoordinator
 
         return cellView
     }
@@ -1297,6 +1482,10 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         gridContainer.layer?.borderWidth = 1
         gridContainer.layer?.masksToBounds = true
         addSubview(gridContainer)
+
+        crossBlockSelectionOverlay.isHidden = true
+        crossBlockSelectionOverlay.zPosition = 20
+        gridContainer.layer?.addSublayer(crossBlockSelectionOverlay)
     }
 
     private func setupToolbar() {
@@ -1404,8 +1593,13 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     }
 
     private func applyAppearanceColors() {
-        gridContainer.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.65).cgColor
+        gridContainer.layer?.borderWidth = isCrossBlockSelected ? 2.0 : 1.0
+        gridContainer.layer?.borderColor = isCrossBlockSelected
+            ? NSColor.controlAccentColor.cgColor
+            : NSColor.separatorColor.withAlphaComponent(0.65).cgColor
         gridContainer.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+        crossBlockSelectionOverlay.isHidden = !isCrossBlockSelected
+        crossBlockSelectionOverlay.backgroundColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.32).cgColor
         toolbarView.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.92).cgColor
         toolbarView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
         for rowView in rowViews {

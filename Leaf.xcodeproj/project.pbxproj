@@ -22,6 +22,7 @@
 		A10000120000000000000001 /* SourceModeEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000120000000000000001 /* SourceModeEditorView.swift */; };
 		A10000130000000000000001 /* ExternalChangeBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000130000000000000001 /* ExternalChangeBannerView.swift */; };
 		A10000140000000000000001 /* ExternalDocumentWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000140000000000000001 /* ExternalDocumentWatcher.swift */; };
+		A10000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift */; };
 		A10000070000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000020000000000000001 /* LeafCore */; };
 		A10000080000000000000001 /* LeafIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* LeafIntegrationTests.swift */; };
 		A10000090000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000030000000000000001 /* LeafCore */; };
@@ -53,6 +54,7 @@
 		A20000120000000000000001 /* SourceModeEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceModeEditorView.swift; sourceTree = "<group>"; };
 		A20000130000000000000001 /* ExternalChangeBannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalChangeBannerView.swift; sourceTree = "<group>"; };
 		A20000140000000000000001 /* ExternalDocumentWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalDocumentWatcher.swift; sourceTree = "<group>"; };
+		A20000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EditorCanvasHost+SelectionAndUndo.swift"; sourceTree = "<group>"; };
 		A20000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000080000000000000001 /* LeafIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafIntegrationTests.swift; sourceTree = "<group>"; };
 		A20000100000000000000001 /* Leaf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Leaf.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -105,6 +107,7 @@
 				A20000120000000000000001 /* SourceModeEditorView.swift */,
 				A20000130000000000000001 /* ExternalChangeBannerView.swift */,
 				A20000140000000000000001 /* ExternalDocumentWatcher.swift */,
+				A20000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift */,
 				A20000060000000000000001 /* FileSystemAssetStore.swift */,
 				A20000070000000000000001 /* Info.plist */,
 			);
@@ -249,6 +252,7 @@
 				A10000120000000000000001 /* SourceModeEditorView.swift in Sources */,
 				A10000130000000000000001 /* ExternalChangeBannerView.swift in Sources */,
 				A10000140000000000000001 /* ExternalDocumentWatcher.swift in Sources */,
+				A10000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift in Sources */,
 				A10000060000000000000001 /* FileSystemAssetStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

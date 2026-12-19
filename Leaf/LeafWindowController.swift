@@ -7,10 +7,12 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
     init(
         session: EditorSession,
         onUserEdit: @escaping () -> Void,
+        onUndoRedoApplied: (() -> Void)? = nil,
         onReloadExternalDiskVersion: (() -> Void)? = nil,
         onKeepCurrentEdits: (() -> Void)? = nil
     ) {
         self.canvasHost = EditorCanvasHost(session: session, onUserEdit: onUserEdit)
+        self.canvasHost.onUndoRedoApplied = onUndoRedoApplied
         self.canvasHost.onReloadExternalDiskVersion = onReloadExternalDiskVersion
         self.canvasHost.onKeepCurrentEdits = onKeepCurrentEdits
         let window = NSWindow(
@@ -37,6 +39,18 @@ final class LeafWindowController: NSWindowController, NSMenuItemValidation {
 
     @objc func toggleSourceMode(_ sender: Any?) {
         canvasHost.toggleSourceMode(sender)
+    }
+
+    @objc func undo(_ sender: Any?) {
+        canvasHost.undo(sender)
+    }
+
+    @objc func redo(_ sender: Any?) {
+        canvasHost.redo(sender)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        canvasHost.selectAllDocument()
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

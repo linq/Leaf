@@ -264,6 +264,16 @@ public enum BlockKind: Equatable, Sendable {
         }
     }
 
+    /// Heavy Blocks that select as an indivisible whole unit when included in a cross-block Document Selection.
+    public var isAtomicHeavyBlock: Bool {
+        switch self {
+        case .thematicBreak, .table, .image:
+            return true
+        case .paragraph, .heading, .blockquote, .listItem, .codeBlock, .rawMarkdown:
+            return false
+        }
+    }
+
     public var supportsInlineFormatting: Bool {
         !isHeavyBlock && self != .rawMarkdown
     }
@@ -318,6 +328,17 @@ public struct DocumentSelection: Equatable, Hashable, Sendable {
     public var isCollapsed: Bool {
         anchor == focus
     }
+}
+
+public enum BlockSelectionHighlight: Equatable, Hashable, Sendable {
+    case none
+    case textRange(Range<Int>)
+    case wholeBlock
+}
+
+public enum SelectionVerticalDirection: Equatable, Hashable, Sendable {
+    case up
+    case down
 }
 
 /// Structural selection snapshot resilient to full document re-parses (where BlockIDs regenerate).

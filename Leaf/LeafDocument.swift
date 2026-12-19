@@ -60,6 +60,7 @@ final class LeafDocument: NSDocument {
     override init() {
         self.session = EditorSession(assetStore: FileSystemAssetStore())
         super.init()
+        self.hasUndoManager = false
     }
 
     override func makeWindowControllers() {
@@ -67,6 +68,9 @@ final class LeafDocument: NSDocument {
             session: session,
             onUserEdit: { [weak self] in
                 self?.updateChangeCount(.changeDone)
+            },
+            onUndoRedoApplied: { [weak self] in
+                self?.syncDocumentEditedStateAfterUndoRedo()
             },
             onReloadExternalDiskVersion: { [weak self] in
                 self?.reloadExternalDiskVersion()
@@ -287,6 +291,14 @@ final class LeafDocument: NSDocument {
     }
 
     // MARK: - Internal Helpers
+
+    private func syncDocumentEditedStateAfterUndoRedo() {
+        if session.hasDirtyBlocks {
+            updateChangeCount(.changeDone)
+        } else {
+            updateChangeCount(.changeCleared)
+        }
+    }
 
     private func finalizeSave(to finalURL: URL, for saveOperation: NSDocument.SaveOperationType) {
         switch saveOperation {

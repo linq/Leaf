@@ -9,6 +9,16 @@ extension EditorSession {
         columns: Int = 3,
         bodyRows: Int = 1
     ) -> BlockID {
+        recordUndoMutation {
+            insertTableUnrecorded(after: blockID, columns: columns, bodyRows: bodyRows)
+        }
+    }
+
+    private func insertTableUnrecorded(
+        after blockID: BlockID? = nil,
+        columns: Int = 3,
+        bodyRows: Int = 1
+    ) -> BlockID {
         let colCount = max(1, columns)
         let bodyCount = max(1, bodyRows)
         let tableData = TableData(
@@ -65,6 +75,15 @@ extension EditorSession {
 
     @discardableResult
     public func moveToNextTableCell(
+        in blockID: BlockID,
+        from coordinate: TableCellCoordinate
+    ) -> TableNavigationResult {
+        recordUndoMutation {
+            moveToNextTableCellUnrecorded(in: blockID, from: coordinate)
+        }
+    }
+
+    private func moveToNextTableCellUnrecorded(
         in blockID: BlockID,
         from coordinate: TableCellCoordinate
     ) -> TableNavigationResult {
@@ -139,22 +158,33 @@ extension EditorSession {
 
     @discardableResult
     public func exitTableBelow(at blockID: BlockID) -> DocumentPosition {
-        guard let index = blockIndex(for: blockID) else {
-            return selection?.focus ?? DocumentPosition(blockID: blockID, utf16Offset: 0)
+        recordUndoMutation {
+            guard let index = blockIndex(for: blockID) else {
+                return selection?.focus ?? DocumentPosition(blockID: blockID, utf16Offset: 0)
+            }
+            pendingTypingStyle = nil
+            activeTableCellSelection = nil
+            if index + 1 < storedBlocks.count, !storedBlocks[index + 1].block.kind.isHeavyBlock {
+                let nextBlock = storedBlocks[index + 1].block
+                let caret = DocumentPosition(blockID: nextBlock.id, utf16Offset: 0)
+                self.selection = .collapsed(at: caret)
+                return caret
+            }
+            return exitHeavyBlockBelow(at: blockID)
         }
-        pendingTypingStyle = nil
-        activeTableCellSelection = nil
-        if index + 1 < storedBlocks.count, !storedBlocks[index + 1].block.kind.isHeavyBlock {
-            let nextBlock = storedBlocks[index + 1].block
-            let caret = DocumentPosition(blockID: nextBlock.id, utf16Offset: 0)
-            self.selection = .collapsed(at: caret)
-            return caret
-        }
-        return exitHeavyBlockBelow(at: blockID)
     }
 
     @discardableResult
     public func insertTableRow(
+        in blockID: BlockID,
+        afterRow row: Int? = nil
+    ) -> TableCellCoordinate? {
+        recordUndoMutation {
+            insertTableRowUnrecorded(in: blockID, afterRow: row)
+        }
+    }
+
+    private func insertTableRowUnrecorded(
         in blockID: BlockID,
         afterRow row: Int? = nil
     ) -> TableCellCoordinate? {
@@ -181,6 +211,15 @@ extension EditorSession {
         in blockID: BlockID,
         atRow row: Int
     ) -> TableCellCoordinate? {
+        recordUndoMutation {
+            deleteTableRowUnrecorded(in: blockID, atRow: row)
+        }
+    }
+
+    private func deleteTableRowUnrecorded(
+        in blockID: BlockID,
+        atRow row: Int
+    ) -> TableCellCoordinate? {
         guard let index = blockIndex(for: blockID),
               case .table(var table) = storedBlocks[index].block.kind,
               row >= 1,
@@ -200,6 +239,15 @@ extension EditorSession {
 
     @discardableResult
     public func insertTableColumn(
+        in blockID: BlockID,
+        afterColumn column: Int? = nil
+    ) -> TableCellCoordinate? {
+        recordUndoMutation {
+            insertTableColumnUnrecorded(in: blockID, afterColumn: column)
+        }
+    }
+
+    private func insertTableColumnUnrecorded(
         in blockID: BlockID,
         afterColumn column: Int? = nil
     ) -> TableCellCoordinate? {
@@ -232,6 +280,15 @@ extension EditorSession {
         in blockID: BlockID,
         atColumn column: Int
     ) -> TableCellCoordinate? {
+        recordUndoMutation {
+            deleteTableColumnUnrecorded(in: blockID, atColumn: column)
+        }
+    }
+
+    private func deleteTableColumnUnrecorded(
+        in blockID: BlockID,
+        atColumn column: Int
+    ) -> TableCellCoordinate? {
         guard let index = blockIndex(for: blockID),
               case .table(var table) = storedBlocks[index].block.kind,
               table.columnCount > 1,
@@ -259,15 +316,17 @@ extension EditorSession {
         in blockID: BlockID,
         column: Int
     ) -> Bool {
-        guard let index = blockIndex(for: blockID),
-              case .table(var table) = storedBlocks[index].block.kind,
-              column >= 0 && column < table.columnCount else {
-            return false
+        recordUndoMutation {
+            guard let index = blockIndex(for: blockID),
+                  case .table(var table) = storedBlocks[index].block.kind,
+                  column >= 0 && column < table.columnCount else {
+                return false
+            }
+            guard table.alignments[column] != alignment else { return true }
+            table.alignments[column] = alignment
+            storedBlocks[index].markDirty(kind: .table(table))
+            return true
         }
-        guard table.alignments[column] != alignment else { return true }
-        table.alignments[column] = alignment
-        storedBlocks[index].markDirty(kind: .table(table))
-        return true
     }
 
     public func currentTableCellTypingStyle(
@@ -293,6 +352,22 @@ extension EditorSession {
 
     @discardableResult
     public func replaceTextInTableCell(
+        blockID: BlockID,
+        coordinate: TableCellCoordinate,
+        utf16Range: Range<Int>,
+        with replacement: String
+    ) -> Int {
+        recordUndoMutation {
+            replaceTextInTableCellUnrecorded(
+                blockID: blockID,
+                coordinate: coordinate,
+                utf16Range: utf16Range,
+                with: replacement
+            )
+        }
+    }
+
+    private func replaceTextInTableCellUnrecorded(
         blockID: BlockID,
         coordinate: TableCellCoordinate,
         utf16Range: Range<Int>,
@@ -451,6 +526,24 @@ extension EditorSession {
         text: String,
         destination: String
     ) -> Int {
+        recordUndoMutation {
+            setTableCellLinkUnrecorded(
+                blockID: blockID,
+                coordinate: coordinate,
+                utf16Range: utf16Range,
+                text: text,
+                destination: destination
+            )
+        }
+    }
+
+    private func setTableCellLinkUnrecorded(
+        blockID: BlockID,
+        coordinate: TableCellCoordinate,
+        utf16Range: Range<Int>,
+        text: String,
+        destination: String
+    ) -> Int {
         guard let index = blockIndex(for: blockID),
               case .table(var table) = storedBlocks[index].block.kind,
               let cell = table.cell(at: coordinate) else {
@@ -488,6 +581,20 @@ extension EditorSession {
 
     @discardableResult
     public func removeTableCellLink(
+        blockID: BlockID,
+        coordinate: TableCellCoordinate,
+        utf16Range: Range<Int>
+    ) -> Int {
+        recordUndoMutation {
+            removeTableCellLinkUnrecorded(
+                blockID: blockID,
+                coordinate: coordinate,
+                utf16Range: utf16Range
+            )
+        }
+    }
+
+    private func removeTableCellLinkUnrecorded(
         blockID: BlockID,
         coordinate: TableCellCoordinate,
         utf16Range: Range<Int>

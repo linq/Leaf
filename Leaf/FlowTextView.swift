@@ -417,13 +417,16 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
 final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     let segmentID: UUID
     private(set) var currentSegment: FlowSegment
+    private(set) var crossBlockSelectedRange: Range<Int>?
     private var modelSyncDepth = 0
     private var isSyncingModel: Bool { modelSyncDepth > 0 }
     private var isSettingMarkedText = false
     private var preMarkedSelection: DocumentSelection?
+    private var verticalSelectionAnchorOffset: Int?
 
     var onReplaceText: ((DocumentSelection, String) -> DocumentPosition)?
     var onInsertParagraphBreak: ((DocumentPosition) -> DocumentPosition)?
+    var onReplaceSelectionWithParagraphBreak: ((DocumentSelection) -> DocumentPosition?)?
     var onDeleteBackward: ((DocumentPosition) -> DocumentPosition)?
     var onIndentBlock: ((BlockID) -> Bool)?
     var onOutdentBlock: ((BlockID) -> Bool)?
@@ -438,6 +441,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     var onFocusGained: ((UUID) -> Void)?
     var onPasteFromPasteboard: ((NSPasteboard) -> Bool)?
     var onHandleImageDrop: ((any NSDraggingInfo) -> Bool)?
+    weak var selectionCoordinator: (any CanvasSelectionCoordinating)?
 
     init(segment: FlowSegment) {
         self.segmentID = segment.id
@@ -625,12 +629,209 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         return nil
     }
 
+    /// Resolves the nearest UTF-16 DocumentPosition within this Flow Segment for drag-selection and caret placement
+    /// using TextKit 2 geometry without triggering TextKit 1 fallback.
+    func nearestDocumentPosition(atViewPoint point: NSPoint) -> DocumentPosition? {
+        guard !currentSegment.blocks.isEmpty else { return nil }
+        guard let layoutManager = textLayoutManager else {
+            return currentSegment.documentPosition(forSegmentUTF16Offset: 0)
+        }
+        let docRange = layoutManager.documentRange
+        layoutManager.ensureLayout(for: docRange)
+
+        let origin = textContainerOrigin
+        let containerPoint = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+        let nsText = string as NSString
+        let totalLen = nsText.length
+
+        struct LineCandidate {
+            let globalStart: Int
+            let globalEnd: Int
+            let line: NSTextLineFragment
+            let boundsInContainer: CGRect
+            let fragmentOrigin: CGPoint
+        }
+
+        var candidates: [LineCandidate] = []
+        layoutManager.enumerateTextLayoutFragments(
+            from: docRange.location,
+            options: [.ensuresLayout]
+        ) { fragment in
+            let fragmentStart = layoutManager.offset(from: docRange.location, to: fragment.rangeInElement.location)
+            let fragOrigin = fragment.layoutFragmentFrame.origin
+            for line in fragment.textLineFragments {
+                let globalStart = fragmentStart + line.characterRange.location
+                let globalEnd = globalStart + line.characterRange.length
+                let boundsInContainer = line.typographicBounds.offsetBy(dx: fragOrigin.x, dy: fragOrigin.y)
+                candidates.append(
+                    LineCandidate(
+                        globalStart: globalStart,
+                        globalEnd: globalEnd,
+                        line: line,
+                        boundsInContainer: boundsInContainer,
+                        fragmentOrigin: fragOrigin
+                    )
+                )
+            }
+            return true
+        }
+
+        guard !candidates.isEmpty else {
+            return currentSegment.documentPosition(forSegmentUTF16Offset: 0)
+        }
+
+        // Choose the line vertically closest to containerPoint.y
+        var chosen = candidates[0]
+        var bestVerticalDistance = CGFloat.greatestFiniteMagnitude
+        for candidate in candidates {
+            let rect = candidate.boundsInContainer
+            let dist: CGFloat
+            if containerPoint.y < rect.minY {
+                dist = rect.minY - containerPoint.y
+            } else if containerPoint.y > rect.maxY {
+                dist = containerPoint.y - rect.maxY
+            } else {
+                dist = 0
+            }
+            if dist < bestVerticalDistance {
+                bestVerticalDistance = dist
+                chosen = candidate
+                if dist == 0 { break }
+            }
+        }
+
+        // Compute content end (excluding trailing newline delimiter between blocks)
+        var lineContentEnd = min(chosen.globalEnd, totalLen)
+        if lineContentEnd > chosen.globalStart
+            && lineContentEnd <= totalLen
+            && nsText.character(at: lineContentEnd - 1) == 0x0A {
+            lineContentEnd -= 1
+        }
+        let lineContentLength = max(0, lineContentEnd - chosen.globalStart)
+
+        if lineContentLength == 0 {
+            return currentSegment.documentPosition(forSegmentUTF16Offset: chosen.globalStart)
+        }
+
+        let localX = containerPoint.x - chosen.fragmentOrigin.x
+        let lineBounds = chosen.line.typographicBounds
+        if localX <= lineBounds.minX {
+            return currentSegment.documentPosition(forSegmentUTF16Offset: chosen.globalStart)
+        }
+        if localX >= lineBounds.maxX {
+            return currentSegment.documentPosition(forSegmentUTF16Offset: lineContentEnd)
+        }
+
+        let localPoint = CGPoint(x: localX, y: lineBounds.midY)
+        let rawCharIdx = chosen.line.characterIndex(for: localPoint)
+        var resolvedLocal = max(0, min(rawCharIdx, lineContentLength))
+        if resolvedLocal < lineContentLength {
+            let charOriginX = chosen.line.locationForCharacter(at: resolvedLocal).x
+            let nextOriginX: CGFloat
+            if resolvedLocal + 1 < chosen.line.characterRange.length {
+                nextOriginX = chosen.line.locationForCharacter(at: resolvedLocal + 1).x
+            } else {
+                nextOriginX = lineBounds.maxX
+            }
+            let midpoint = (charOriginX + nextOriginX) / 2.0
+            if localX > midpoint {
+                resolvedLocal += 1
+            }
+        }
+
+        let segmentOffset = max(0, min(chosen.globalStart + resolvedLocal, totalLen))
+        return currentSegment.documentPosition(forSegmentUTF16Offset: segmentOffset)
+    }
+
+    func setCrossBlockSelectedRange(_ range: Range<Int>?) {
+        let clamped: Range<Int>?
+        if let range {
+            let totalLen = (string as NSString).length
+            let lower = max(0, min(range.lowerBound, totalLen))
+            let upper = max(lower, min(range.upperBound, totalLen))
+            clamped = lower..<upper
+        } else {
+            clamped = nil
+        }
+
+        if crossBlockSelectedRange == clamped {
+            return
+        }
+        crossBlockSelectedRange = clamped
+        verticalSelectionAnchorOffset = nil
+
+        if clamped != nil && selectedRange().length > 0 {
+            modelSyncDepth += 1
+            setSelectedRange(NSRange(location: selectedRange().location, length: 0))
+            modelSyncDepth -= 1
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if let range = crossBlockSelectedRange {
+            drawCrossBlockSelectionHighlight(for: range)
+        }
+        super.draw(dirtyRect)
+    }
+
+    private func drawCrossBlockSelectionHighlight(for range: Range<Int>) {
+        guard let layoutManager = textLayoutManager,
+              let context = NSGraphicsContext.current?.cgContext else {
+            return
+        }
+        let docRange = layoutManager.documentRange
+        layoutManager.ensureLayout(for: docRange)
+
+        let totalLen = (string as NSString).length
+        let start = max(0, min(range.lowerBound, totalLen))
+        let end = max(start, min(range.upperBound, totalLen))
+        guard let startLoc = layoutManager.location(docRange.location, offsetBy: start),
+              let endLoc = layoutManager.location(docRange.location, offsetBy: end),
+              let textRange = NSTextRange(location: startLoc, end: endLoc) else {
+            return
+        }
+
+        let origin = textContainerOrigin
+        context.saveGState()
+        context.setFillColor(NSColor.selectedTextBackgroundColor.cgColor)
+
+        var drewAnyRect = false
+        layoutManager.enumerateTextSegments(
+            in: textRange,
+            type: .selection,
+            options: []
+        ) { _, frame, _, _ in
+            var rect = frame.offsetBy(dx: origin.x, dy: origin.y)
+            if rect.width < 4 {
+                rect.size.width = 6
+            }
+            if rect.height > 0 {
+                context.fill(rect)
+                drewAnyRect = true
+            }
+            return true
+        }
+
+        if !drewAnyRect {
+            let fallbackRect = CGRect(
+                x: origin.x,
+                y: origin.y,
+                width: max(8, bounds.width - origin.x * 2),
+                height: max(18, bounds.height - origin.y * 2)
+            )
+            context.fill(fallbackRect)
+        }
+        context.restoreGState()
+    }
+
     func apply(segment: FlowSegment, caretPosition: DocumentPosition?) {
         currentSegment = segment
         let attributed = Self.renderAttributedString(for: segment)
 
         modelSyncDepth += 1
         defer { modelSyncDepth -= 1 }
+        verticalSelectionAnchorOffset = nil
 
         if hasMarkedText() {
             super.unmarkText()
@@ -738,6 +939,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
         modelSyncDepth += 1
         defer { modelSyncDepth -= 1 }
+        verticalSelectionAnchorOffset = nil
         if makeFirstResponder {
             window?.makeFirstResponder(self)
         }
@@ -745,7 +947,28 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         updateTypingAttributes(for: selection.focus.blockID, in: currentSegment)
     }
 
+    override func selectAll(_ sender: Any?) {
+        if let coordinator = selectionCoordinator {
+            coordinator.selectAllDocument()
+            return
+        }
+        super.selectAll(sender)
+    }
+
+    override func copy(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+            return
+        }
+        super.copy(sender)
+    }
+
     override func moveUp(_ sender: Any?) {
+        verticalSelectionAnchorOffset = nil
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
         let sel = selectedRange()
         if !hasMarkedText() && sel.length == 0 && isCaretOnFirstVisualLine(at: sel.location) {
             if onNavigateOut?(.up) == true {
@@ -756,6 +979,11 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func moveDown(_ sender: Any?) {
+        verticalSelectionAnchorOffset = nil
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
         let sel = selectedRange()
         if !hasMarkedText() && sel.length == 0 && isCaretOnLastVisualLine(at: sel.location) {
             if onNavigateOut?(.down) == true {
@@ -763,6 +991,80 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             }
         }
         super.moveDown(sender)
+    }
+
+    override func moveLeft(_ sender: Any?) {
+        verticalSelectionAnchorOffset = nil
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
+            return
+        }
+        super.moveLeft(sender)
+    }
+
+    override func moveRight(_ sender: Any?) {
+        verticalSelectionAnchorOffset = nil
+        if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
+            return
+        }
+        super.moveRight(sender)
+    }
+
+    override func moveUpAndModifySelection(_ sender: Any?) {
+        guard !hasMarkedText() else {
+            super.moveUpAndModifySelection(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.extendSelectionVertically(.up)
+            return
+        }
+        let beforeRange = selectedRange()
+        let anchorOffset = resolvedVerticalSelectionAnchor(for: beforeRange, existingAnchor: verticalSelectionAnchorOffset, extendingUp: true)
+        let focusOffset = (anchorOffset == beforeRange.location) ? NSMaxRange(beforeRange) : beforeRange.location
+        if isCaretOnFirstVisualLine(at: focusOffset) {
+            syncDirectionalSelection(anchorOffset: anchorOffset, focusOffset: focusOffset)
+            selectionCoordinator?.extendSelectionVertically(.up)
+            return
+        }
+        verticalSelectionAnchorOffset = anchorOffset
+        super.moveUpAndModifySelection(sender)
+        let afterRange = selectedRange()
+        let nextFocus = (anchorOffset <= afterRange.location) ? NSMaxRange(afterRange) : afterRange.location
+        syncDirectionalSelection(anchorOffset: anchorOffset, focusOffset: nextFocus)
+    }
+
+    override func moveDownAndModifySelection(_ sender: Any?) {
+        guard !hasMarkedText() else {
+            super.moveDownAndModifySelection(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.extendSelectionVertically(.down)
+            return
+        }
+        let beforeRange = selectedRange()
+        let anchorOffset = resolvedVerticalSelectionAnchor(for: beforeRange, existingAnchor: verticalSelectionAnchorOffset, extendingUp: false)
+        let focusOffset = (anchorOffset == beforeRange.location) ? NSMaxRange(beforeRange) : beforeRange.location
+        if isCaretOnLastVisualLine(at: focusOffset) {
+            syncDirectionalSelection(anchorOffset: anchorOffset, focusOffset: focusOffset)
+            selectionCoordinator?.extendSelectionVertically(.down)
+            return
+        }
+        verticalSelectionAnchorOffset = anchorOffset
+        super.moveDownAndModifySelection(sender)
+        let afterRange = selectedRange()
+        let nextFocus = (anchorOffset >= NSMaxRange(afterRange)) ? afterRange.location : NSMaxRange(afterRange)
+        syncDirectionalSelection(anchorOffset: anchorOffset, focusOffset: nextFocus)
+    }
+
+    private func syncDirectionalSelection(anchorOffset: Int, focusOffset: Int) {
+        guard let anchor = currentSegment.documentPosition(forSegmentUTF16Offset: anchorOffset),
+              let focus = currentSegment.documentPosition(forSegmentUTF16Offset: focusOffset) else {
+            return
+        }
+        onSelectionChanged?(DocumentSelection(anchor: anchor, focus: focus))
     }
 
     func isCaretOnFirstVisualLine(at utf16Offset: Int) -> Bool {
@@ -845,14 +1147,38 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     // MARK: - Task Checkbox & Link Click Handling
 
     override func mouseDown(with event: NSEvent) {
+        verticalSelectionAnchorOffset = nil
         let viewPoint = convert(event.locationInWindow, from: nil)
         if handleTaskCheckboxClick(atViewPoint: viewPoint) {
+            return
+        }
+        if !hasMarkedText() && event.clickCount == 1 && selectionCoordinator?.handleMouseDownForDragSelection(event) == true {
             return
         }
         super.mouseDown(with: event)
         if event.clickCount == 1 && selectedRange().length == 0 {
             _ = handleLinkClick(atViewPoint: viewPoint)
         }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if !hasMarkedText(), let coordinator = selectionCoordinator {
+            coordinator.handleMouseDraggedForDragSelection(event)
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if !hasMarkedText(), let coordinator = selectionCoordinator {
+            let wasSimpleClick = coordinator.handleMouseUpForDragSelection(event)
+            if wasSimpleClick && event.clickCount == 1 && selectedRange().length == 0 {
+                let viewPoint = convert(event.locationInWindow, from: nil)
+                _ = handleLinkClick(atViewPoint: viewPoint)
+            }
+            return
+        }
+        super.mouseUp(with: event)
     }
 
     @discardableResult
@@ -910,6 +1236,10 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func unmarkText() {
+        guard !isSettingMarkedText else {
+            super.unmarkText()
+            return
+        }
         let wasMarked = hasMarkedText()
         let marked = markedRange()
         let committedText: String?
@@ -929,8 +1259,12 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         preMarkedSelection = nil
         onComposingChanged?(false)
 
-        if !isSyncingModel, let committedText, !committedText.isEmpty, let selection = remainingSelection, let onReplaceText {
-            _ = onReplaceText(selection, committedText)
+        if !isSyncingModel, let committedText, !committedText.isEmpty {
+            if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+                selectionCoordinator?.replaceCrossBlockSelection(with: committedText)
+            } else if let selection = remainingSelection, let onReplaceText {
+                _ = onReplaceText(selection, committedText)
+            }
         }
     }
 
@@ -959,6 +1293,12 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         }
 
         onComposingChanged?(false)
+
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            preMarkedSelection = nil
+            selectionCoordinator?.replaceCrossBlockSelection(with: text)
+            return
+        }
 
         guard let selection, let onReplaceText else {
             super.insertText(string, replacementRange: replacementRange)
@@ -1009,6 +1349,11 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func cut(_ sender: Any?) {
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.copyCrossBlockSelectionToPasteboard(.general)
+            selectionCoordinator?.deleteCrossBlockSelection()
+            return
+        }
         let range = selectedRange()
         guard range.length > 0 else { return }
         copy(sender)
@@ -1018,6 +1363,10 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     override func deleteForward(_ sender: Any?) {
         guard !isSyncingModel && !hasMarkedText() else {
             super.deleteForward(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
             return
         }
         if deleteSelectedRangeIfNonEmpty() != nil { return }
@@ -1035,11 +1384,22 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             super.insertNewline(sender)
             return
         }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.insertParagraphBreakOverCrossBlockSelection()
+            return
+        }
+        let range = selectedRange()
+        if range.length > 0,
+           let selection = documentSelection(forSegmentRange: range),
+           let onReplaceSelectionWithParagraphBreak {
+            _ = onReplaceSelectionWithParagraphBreak(selection)
+            return
+        }
         if let collapsed = deleteSelectedRangeIfNonEmpty() {
             _ = onInsertParagraphBreak?(collapsed)
             return
         }
-        guard let pos = currentSegment.documentPosition(forSegmentUTF16Offset: selectedRange().location),
+        guard let pos = currentSegment.documentPosition(forSegmentUTF16Offset: range.location),
               let onInsertParagraphBreak else {
             super.insertNewline(sender)
             return
@@ -1050,6 +1410,10 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     override func deleteBackward(_ sender: Any?) {
         guard !isSyncingModel && !hasMarkedText() else {
             super.deleteBackward(sender)
+            return
+        }
+        if selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
+            selectionCoordinator?.deleteCrossBlockSelection()
             return
         }
         if deleteSelectedRangeIfNonEmpty() != nil { return }
