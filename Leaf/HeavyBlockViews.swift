@@ -150,6 +150,7 @@ protocol CanvasSelectionCoordinating: AnyObject {
     func handleMouseDraggedForDragSelection(_ event: NSEvent)
     @discardableResult
     func handleMouseUpForDragSelection(_ event: NSEvent) -> Bool
+    func ensureVisible(rect: NSRect, in view: NSView)
 }
 
 @MainActor
@@ -663,11 +664,57 @@ final class CodeEditorTextView: NSTextView {
         super.moveDown(sender)
     }
 
+    override func setSelectedRanges(
+        _ ranges: [NSValue],
+        affinity: NSSelectionAffinity,
+        stillSelecting stillSelectingFlag: Bool
+    ) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+        guard !stillSelectingFlag && !isSettingMarkedText && !hasMarkedText() else { return }
+        if window?.firstResponder === self {
+            selectionCoordinator?.ensureVisible(rect: caretRect(at: selectedRange().location), in: self)
+        }
+    }
+
+    func caretRect(at utf16Offset: Int) -> NSRect {
+        let origin = textContainerOrigin
+        guard let lm = layoutManager, let tc = textContainer else {
+            return NSRect(x: origin.x, y: origin.y, width: 2, height: 18)
+        }
+        lm.ensureLayout(for: tc)
+        let nsText = string as NSString
+        let totalLen = nsText.length
+        let clamped = max(0, min(utf16Offset, totalLen))
+        if totalLen == 0 || lm.numberOfGlyphs == 0 {
+            let extra = lm.extraLineFragmentRect
+            if extra.height > 1 {
+                return NSRect(x: origin.x + extra.minX, y: origin.y + extra.minY, width: 2, height: extra.height)
+            }
+            return NSRect(x: origin.x, y: origin.y, width: 2, height: 18)
+        }
+        if clamped == totalLen && nsText.character(at: totalLen - 1) == 0x0A {
+            let extra = lm.extraLineFragmentRect
+            if extra.height > 1 {
+                return NSRect(x: origin.x + extra.minX, y: origin.y + extra.minY, width: 2, height: extra.height)
+            }
+        }
+        let charIndex = min(clamped, totalLen - 1)
+        let glyphIndex = min(lm.glyphIndexForCharacter(at: charIndex), lm.numberOfGlyphs - 1)
+        let lineRect = lm.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+        return NSRect(x: origin.x + lineRect.minX, y: origin.y + lineRect.minY, width: 2, height: max(16, lineRect.height))
+    }
+
     override func moveLeft(_ sender: Any?) {
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
             return
+        }
+        let sel = selectedRange()
+        if !hasMarkedText() && sel.length == 0 && sel.location == 0 {
+            if onNavigateOut?(.up) == true {
+                return
+            }
         }
         super.moveLeft(sender)
     }
@@ -677,6 +724,12 @@ final class CodeEditorTextView: NSTextView {
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
             return
+        }
+        let sel = selectedRange()
+        if !hasMarkedText() && sel.length == 0 && sel.location >= (string as NSString).length {
+            if onNavigateOut?(.down) == true {
+                return
+            }
         }
         super.moveRight(sender)
     }

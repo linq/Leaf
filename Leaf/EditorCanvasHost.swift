@@ -247,7 +247,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         CATransaction.setDisableActions(true)
 
         // Update window appearance before resolving dynamic palette tokens so switching
-        // from `.midnight` to `.warmPaper`/`.system` never flashes in Dark Aqua.
+        // between `.light`, `.midnight`, and `.system` never flashes in the wrong appearance.
         if let window, window.appearance?.name != palette.forcedAppearanceName {
             window.appearance = palette.forcedAppearance
         }
@@ -2227,6 +2227,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                         session.setSelection(.collapsed(at: DocumentPosition(blockID: lastBlock.id, utf16Offset: endOffset)))
                     }
                 }
+                syncActiveOutlineHeadingFromSelection()
             }
         case .heavyBlock(let block):
             if let tableView = view as? TableBlockView {
@@ -2250,7 +2251,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     let endOffset = (block.plainText as NSString).length
                     session.setSelection(.collapsed(at: DocumentPosition(blockID: block.id, utf16Offset: endOffset)))
                 }
+                if !(heavyView is CodeBlockView) && !(heavyView is HTMLBlockView) {
+                    ensureDocumentRectVisible(view.frame)
+                }
             }
+            syncActiveOutlineHeadingFromSelection()
         }
     }
 

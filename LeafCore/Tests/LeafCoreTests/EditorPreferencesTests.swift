@@ -15,17 +15,23 @@ struct EditorPreferencesTests {
         #expect(defaults.maxReadingWidth == 800.0)
         #expect(defaults.smoothCaretEnabled == true)
 
-        #expect(ThemePreset.allCases == [.system, .warmPaper, .midnight])
+        #expect(ThemePreset.allCases == [.light, .midnight, .system])
+        #expect(ThemePreset.light.displayName == "浅色")
+        #expect(ThemePreset.midnight.displayName == "深邃暗色")
+        #expect(ThemePreset.system.displayName == "自动")
         #expect(BodyFontFamily.allCases == [.system, .serif, .rounded, .monospace])
-        #expect(ThemePreset.system.forcesDarkAppearance == false)
-        #expect(ThemePreset.warmPaper.forcesDarkAppearance == false)
+        #expect(ThemePreset.light.forcesLightAppearance == true)
+        #expect(ThemePreset.light.forcesDarkAppearance == false)
+        #expect(ThemePreset.midnight.forcesLightAppearance == false)
         #expect(ThemePreset.midnight.forcesDarkAppearance == true)
+        #expect(ThemePreset.system.forcesLightAppearance == false)
+        #expect(ThemePreset.system.forcesDarkAppearance == false)
     }
 
     @Test("preferences clamp out-of-range font size, line height, and reading width and round-trip via JSON")
     func preferencesClampAndRoundTripJSON() throws {
         let tooSmall = EditorPreferences(
-            themePreset: .warmPaper,
+            themePreset: .light,
             bodyFontFamily: .serif,
             fontSize: 4.0,
             lineHeightMultiple: 0.5,
@@ -70,6 +76,25 @@ struct EditorPreferencesTests {
         #expect(decodedClamped.fontSize == EditorPreferences.fontSizeRange.upperBound)
         #expect(decodedClamped.lineHeightMultiple == EditorPreferences.lineHeightRange.lowerBound)
         #expect(decodedClamped.maxReadingWidth == EditorPreferences.maxReadingWidthRange.lowerBound)
+
+        // Removed legacy presets (e.g. `warmPaper`) fall back cleanly to `.system` without losing other settings.
+        let legacyJSON = """
+        {
+          "themePreset": "warmPaper",
+          "bodyFontFamily": "serif",
+          "fontSize": 18,
+          "lineHeightMultiple": 1.6,
+          "maxReadingWidth": 720,
+          "smoothCaretEnabled": false
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(EditorPreferences.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.themePreset == .system)
+        #expect(decodedLegacy.bodyFontFamily == .serif)
+        #expect(decodedLegacy.fontSize == 18.0)
+        #expect(decodedLegacy.lineHeightMultiple == 1.6)
+        #expect(decodedLegacy.maxReadingWidth == 720.0)
+        #expect(decodedLegacy.smoothCaretEnabled == false)
     }
 
     @Test("typography metrics scale headings, code, and tables proportionally from body font size")

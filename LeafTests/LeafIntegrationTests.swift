@@ -3482,12 +3482,17 @@ final class LeafIntegrationTests: XCTestCase {
         let lightAppearance = try XCTUnwrap(NSAppearance(named: .aqua))
         let darkAppearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
 
-        // 1. Verify every curated preset meets WCAG AA text contrast in both Light and Dark appearances.
+        // 1. Verify every curated preset meets WCAG AA text contrast in its supported appearances.
         for preset in ThemePreset.allCases {
             let palette = LeafTheme.palette(for: preset)
-            let appearances: [NSAppearance] = preset.forcesDarkAppearance
-                ? [darkAppearance]
-                : [lightAppearance, darkAppearance]
+            let appearances: [NSAppearance]
+            if preset.forcesLightAppearance {
+                appearances = [lightAppearance]
+            } else if preset.forcesDarkAppearance {
+                appearances = [darkAppearance]
+            } else {
+                appearances = [lightAppearance, darkAppearance]
+            }
 
             for appearance in appearances {
                 let primaryRatio = LeafTheme.contrastRatio(
@@ -3525,18 +3530,29 @@ final class LeafIntegrationTests: XCTestCase {
             }
         }
 
-        // Verify Warm Paper dynamically adapts between Light and Dark appearances.
-        let warmPalette = LeafTheme.palette(for: .warmPaper)
-        var warmLightBG: NSColor?
+        // Verify Auto (`.system`) dynamically switches between Light and Midnight (Catppuccin Macchiato).
+        let autoPalette = LeafTheme.palette(for: .system)
+        let lightPalette = LeafTheme.palette(for: .light)
+        let midnightPalette = LeafTheme.palette(for: .midnight)
+
+        var autoLightBG: NSColor?
+        var expectedLightBG: NSColor?
         lightAppearance.performAsCurrentDrawingAppearance {
-            warmLightBG = warmPalette.canvasBackground.usingColorSpace(.sRGB)
+            autoLightBG = autoPalette.canvasBackground.usingColorSpace(.sRGB)
+            expectedLightBG = lightPalette.canvasBackground.usingColorSpace(.sRGB)
         }
-        var warmDarkBG: NSColor?
+        var autoDarkBG: NSColor?
+        var expectedDarkBG: NSColor?
         darkAppearance.performAsCurrentDrawingAppearance {
-            warmDarkBG = warmPalette.canvasBackground.usingColorSpace(.sRGB)
+            autoDarkBG = autoPalette.canvasBackground.usingColorSpace(.sRGB)
+            expectedDarkBG = midnightPalette.canvasBackground.usingColorSpace(.sRGB)
         }
-        XCTAssertGreaterThan(warmLightBG?.redComponent ?? 0, 0.90)
-        XCTAssertLessThan(warmDarkBG?.redComponent ?? 1, 0.20)
+        XCTAssertEqual(autoLightBG?.redComponent ?? -1, expectedLightBG?.redComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(autoLightBG?.greenComponent ?? -1, expectedLightBG?.greenComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(autoLightBG?.blueComponent ?? -1, expectedLightBG?.blueComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(autoDarkBG?.redComponent ?? -1, expectedDarkBG?.redComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(autoDarkBG?.greenComponent ?? -1, expectedDarkBG?.greenComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(autoDarkBG?.blueComponent ?? -1, expectedDarkBG?.blueComponent ?? -2, accuracy: 0.01)
 
         // 2. Verify switching presets propagates consistently across Window, Flow Segment, Heavy Blocks, Sidebar & Source Mode.
         let suiteName = "dev.leaf.tests.theme.\(UUID().uuidString)"
@@ -3578,14 +3594,14 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertEqual(host.tableBlockViews.count, 1)
         XCTAssertEqual(host.codeBlockViews.count, 1)
 
-        // Switch to Warm Paper: still follows macOS Light/Dark (`window.appearance == nil`) with warm canvas token.
-        store.themePreset = .warmPaper
+        // Switch to Light: locks window to `.aqua` and propagates `.light` across surfaces.
+        store.themePreset = .light
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        XCTAssertNil(window.appearance)
-        XCTAssertEqual(host.themePalette.preset, .warmPaper)
-        XCTAssertEqual(controller.sidebarModel.appearanceStore.themePreset, .warmPaper)
-        XCTAssertEqual(host.flowTextViews[0].themePalette.preset, .warmPaper)
-        XCTAssertEqual(host.tableBlockViews[0].rowViews[0].themePalette.preset, .warmPaper)
+        XCTAssertEqual(window.appearance?.name, .aqua)
+        XCTAssertEqual(host.themePalette.preset, .light)
+        XCTAssertEqual(controller.sidebarModel.appearanceStore.themePreset, .light)
+        XCTAssertEqual(host.flowTextViews[0].themePalette.preset, .light)
+        XCTAssertEqual(host.tableBlockViews[0].rowViews[0].themePalette.preset, .light)
 
         // Switch to Midnight: locks window to `.darkAqua` and propagates the preset to the editor.
         store.themePreset = .midnight
@@ -3593,7 +3609,7 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertEqual(host.themePalette.preset, .midnight)
         XCTAssertEqual(host.flowTextViews[0].themePalette.preset, .midnight)
 
-        // Open a link popover in Midnight, then switch back to System: both window and open popover clear `.darkAqua`.
+        // Open a link popover in Midnight, then switch back to Auto (`.system`): both window and open popover clear `.darkAqua`.
         let linkOffset = ("Heading\nParagraph with code and li" as NSString).length
         host.flowTextViews[0].setSelectedRange(NSRange(location: linkOffset, length: 0))
         XCTAssertTrue(host.presentLinkPopoverForCurrentSelection())
@@ -4754,6 +4770,281 @@ final class LeafIntegrationTests: XCTestCase {
         host.updateFindQuery("UniqueFindNeedleToken")
         XCTAssertEqual(host.findMatches.count, 1)
         XCTAssertGreaterThan(host.scrollView.contentView.bounds.minY, 1000)
+    }
+
+    func testArrowKeysUpdateSmoothCaretSessionSelectionAndScrollViewport() throws {
+        let suiteName = "dev.leaf.tests.arrow-caret.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppearanceSettingsStore(userDefaults: defaults)
+        store.smoothCaretEnabled = true
+
+        let markdown = """
+        # Hello World
+
+        First line of paragraph one with enough words to wrap onto a second visual line inside this narrow editor window width for testing keyboard navigation.
+
+        Second paragraph here.
+        """ + "\n"
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+        let wc = LeafWindowController(session: session, appearanceStore: store, onUserEdit: {})
+        defer { wc.close() }
+        let window = try XCTUnwrap(wc.window)
+        let host = wc.canvasHost
+        host.reduceMotionOverride = false
+        window.setContentSize(NSSize(width: 720, height: 420))
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        let flow0 = try XCTUnwrap(host.flowTextViews.first)
+        window.makeFirstResponder(flow0)
+        flow0.setSelectedRange(NSRange(location: 0, length: 0))
+
+        func arrowEvent(
+            keyCode: UInt16,
+            scalar: Int,
+            modifiers: NSEvent.ModifierFlags = [.numericPad, .function]
+        ) throws -> NSEvent {
+            let str = String(UnicodeScalar(scalar)!)
+            return try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: modifiers,
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: str,
+                charactersIgnoringModifiers: str,
+                isARepeat: false,
+                keyCode: keyCode
+            ))
+        }
+
+        let rightKey = try arrowEvent(keyCode: 124, scalar: NSRightArrowFunctionKey)
+        let leftKey = try arrowEvent(keyCode: 123, scalar: NSLeftArrowFunctionKey)
+        let downKey = try arrowEvent(keyCode: 125, scalar: NSDownArrowFunctionKey)
+        let upKey = try arrowEvent(keyCode: 126, scalar: NSUpArrowFunctionKey)
+        let shiftRightKey = try arrowEvent(
+            keyCode: 124,
+            scalar: NSRightArrowFunctionKey,
+            modifiers: [.shift, .numericPad, .function]
+        )
+
+        let initialFrame = flow0.smoothCaret.currentFrame
+        XCTAssertTrue(flow0.isSmoothCaretActive)
+
+        // 1. Right / Left update selectedRange, smoothCaret frame, and EditorSession.selection.
+        flow0.keyDown(with: rightKey)
+        XCTAssertEqual(flow0.selectedRange(), NSRange(location: 1, length: 0))
+        XCTAssertGreaterThan(flow0.smoothCaret.currentFrame.minX, initialFrame.minX + 4.0)
+        XCTAssertEqual(session.selection?.focus.utf16Offset, 1)
+
+        let afterRight1X = flow0.smoothCaret.currentFrame.minX
+        flow0.keyDown(with: rightKey)
+        XCTAssertEqual(flow0.selectedRange(), NSRange(location: 2, length: 0))
+        XCTAssertGreaterThan(flow0.smoothCaret.currentFrame.minX, afterRight1X + 4.0)
+        XCTAssertEqual(session.selection?.focus.utf16Offset, 2)
+
+        flow0.keyDown(with: leftKey)
+        XCTAssertEqual(flow0.selectedRange(), NSRange(location: 1, length: 0))
+        XCTAssertEqual(flow0.smoothCaret.currentFrame.minX, afterRight1X, accuracy: 1.0)
+        XCTAssertEqual(session.selection?.focus.utf16Offset, 1)
+
+        // 2. Down / Up move vertically across blocks and wrapped visual lines, syncing caret Y and session blockID.
+        let headingY = flow0.smoothCaret.currentFrame.minY
+        flow0.keyDown(with: downKey)
+        let para1Line1Y = flow0.smoothCaret.currentFrame.minY
+        XCTAssertGreaterThan(para1Line1Y, headingY + 20.0)
+        XCTAssertEqual(session.selection?.focus.blockID, session.blocks[1].id)
+
+        // Move to end of wrapped line 1 via moveToEndOfLine: smooth caret must stay on line 1 (upstream affinity).
+        flow0.moveToEndOfLine(nil)
+        XCTAssertEqual(flow0.smoothCaret.currentFrame.minY, para1Line1Y, accuracy: 2.0)
+        XCTAssertGreaterThan(flow0.smoothCaret.currentFrame.minX, 200.0)
+
+        flow0.keyDown(with: downKey)
+        let para1Line2Y = flow0.smoothCaret.currentFrame.minY
+        XCTAssertGreaterThan(para1Line2Y, para1Line1Y + 12.0)
+
+        flow0.keyDown(with: upKey)
+        XCTAssertEqual(flow0.smoothCaret.currentFrame.minY, para1Line1Y, accuracy: 2.0)
+
+        // 3. Shift+Right deactivates smooth caret while selecting, and Right restores it at selection end.
+        let beforeShiftRange = flow0.selectedRange()
+        flow0.keyDown(with: shiftRightKey)
+        XCTAssertEqual(flow0.selectedRange().length, 1)
+        XCTAssertFalse(flow0.isSmoothCaretActive)
+        XCTAssertNotEqual(session.selection?.anchor, session.selection?.focus)
+
+        flow0.keyDown(with: rightKey)
+        XCTAssertEqual(flow0.selectedRange(), NSRange(location: beforeShiftRange.location + 1, length: 0))
+        XCTAssertTrue(flow0.isSmoothCaretActive)
+
+        // 4. Moving Down/Up past the visible viewport scrolls the canvas to keep the caret visible.
+        let tallLines = (1...36).map { "Line \($0) of a tall scrolling document." }.joined(separator: "\n\n") + "\n"
+        let tallSession = EditorSession(assetStore: InMemoryAssetStore())
+        tallSession.load(markdown: tallLines)
+        let tallWC = LeafWindowController(session: tallSession, appearanceStore: store, onUserEdit: {})
+        defer { tallWC.close() }
+        let tallWin = try XCTUnwrap(tallWC.window)
+        let tallHost = tallWC.canvasHost
+        tallHost.reduceMotionOverride = true
+        tallWin.setContentSize(NSSize(width: 720, height: 240))
+        tallWin.layoutIfNeeded()
+        tallHost.layoutSubtreeIfNeeded()
+
+        let tallFlow = try XCTUnwrap(tallHost.flowTextViews.first)
+        tallWin.makeFirstResponder(tallFlow)
+        tallFlow.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertEqual(tallHost.scrollView.contentView.bounds.minY, 0, accuracy: 1.0)
+
+        for _ in 0..<18 {
+            tallFlow.keyDown(with: downKey)
+        }
+        let scrolledDownBounds = tallHost.scrollView.contentView.bounds
+        XCTAssertGreaterThan(scrolledDownBounds.minY, 200.0)
+        let caretAtBottom = try XCTUnwrap(tallFlow.caretRect(forSegmentUTF16Offset: tallFlow.selectedRange().location))
+        let caretInDocDown = tallHost.documentContainer.convert(caretAtBottom, from: tallFlow)
+        XCTAssertTrue(
+            scrolledDownBounds.contains(NSPoint(x: scrolledDownBounds.midX, y: caretInDocDown.midY)),
+            "Expected scrolled viewport \(scrolledDownBounds) to contain caret \(caretInDocDown)"
+        )
+
+        for _ in 0..<18 {
+            tallFlow.keyDown(with: upKey)
+        }
+        let scrolledUpBounds = tallHost.scrollView.contentView.bounds
+        XCTAssertLessThan(scrolledUpBounds.minY, 40.0)
+    }
+
+    func testLeftAndRightArrowsCrossFlowSegmentsAndHeavyBlocks() throws {
+        let suiteName = "dev.leaf.tests.arrow-cross.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppearanceSettingsStore(userDefaults: defaults)
+        store.smoothCaretEnabled = true
+
+        let markdown = """
+        Intro text.
+
+        ```swift
+        let a = 1
+        ```
+
+        Middle text.
+
+        | H1 | H2 |
+        | --- | --- |
+        | C1 | C2 |
+
+        Outro text.
+        """ + "\n"
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+        let wc = LeafWindowController(session: session, appearanceStore: store, onUserEdit: {})
+        defer { wc.close() }
+        let window = try XCTUnwrap(wc.window)
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        window.setContentSize(NSSize(width: 720, height: 600))
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        let introFlow = host.flowTextViews[0]
+        let codeView = try XCTUnwrap(host.codeBlockViews.first)
+        let middleFlow = host.flowTextViews[1]
+        let tableView = try XCTUnwrap(host.tableBlockViews.first)
+        let outroFlow = host.flowTextViews[2]
+
+        // 1. FlowSegment end -> Right -> CodeBlock start -> Left -> FlowSegment end.
+        window.makeFirstResponder(introFlow)
+        introFlow.setSelectedRange(NSRange(location: (introFlow.string as NSString).length, length: 0))
+        introFlow.moveRight(nil)
+        XCTAssertTrue(window.firstResponder === codeView.codeTextView)
+        XCTAssertEqual(codeView.codeTextView.selectedRange(), NSRange(location: 0, length: 0))
+
+        codeView.codeTextView.moveLeft(nil)
+        XCTAssertTrue(window.firstResponder === introFlow)
+        XCTAssertEqual(introFlow.selectedRange(), NSRange(location: (introFlow.string as NSString).length, length: 0))
+
+        // 2. CodeBlock end -> Right -> Middle FlowSegment start.
+        codeView.focusFromBelow()
+        XCTAssertTrue(window.firstResponder === codeView.codeTextView)
+        codeView.codeTextView.moveRight(nil)
+        XCTAssertTrue(window.firstResponder === middleFlow)
+        XCTAssertEqual(middleFlow.selectedRange(), NSRange(location: 0, length: 0))
+
+        // 3. FlowSegment end -> Right -> Table (0,0) -> traverse cells with Right -> exit to Outro without adding rows.
+        middleFlow.setSelectedRange(NSRange(location: (middleFlow.string as NSString).length, length: 0))
+        middleFlow.moveRight(nil)
+        XCTAssertEqual(tableView.activeCell, TableCellCoordinate(row: 0, column: 0))
+        XCTAssertEqual(tableView.cellView(at: TableCellCoordinate(row: 0, column: 0))?.selectedRange(), NSRange(location: 0, length: 0))
+
+        let c00 = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 0, column: 0)))
+        c00.setSelectedRange(NSRange(location: (c00.string as NSString).length, length: 0))
+        c00.moveRight(nil)
+        XCTAssertEqual(tableView.activeCell, TableCellCoordinate(row: 0, column: 1))
+
+        let c01 = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 0, column: 1)))
+        c01.setSelectedRange(NSRange(location: (c01.string as NSString).length, length: 0))
+        c01.moveRight(nil)
+        XCTAssertEqual(tableView.activeCell, TableCellCoordinate(row: 1, column: 0))
+
+        let c10 = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 0)))
+        c10.setSelectedRange(NSRange(location: (c10.string as NSString).length, length: 0))
+        c10.moveRight(nil)
+        XCTAssertEqual(tableView.activeCell, TableCellCoordinate(row: 1, column: 1))
+
+        // Right at end of last cell exits below to Outro without appending a new row.
+        let c11 = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 1)))
+        c11.setSelectedRange(NSRange(location: (c11.string as NSString).length, length: 0))
+        c11.moveRight(nil)
+        XCTAssertTrue(window.firstResponder === outroFlow)
+        XCTAssertEqual(outroFlow.selectedRange(), NSRange(location: 0, length: 0))
+        XCTAssertEqual(tableView.rowViews.count, 2)
+
+        // Left at start of (0,1) moves to end of (0,0), and Left at start of (0,0) exits above to Middle FlowSegment.
+        tableView.focusCell(at: TableCellCoordinate(row: 0, column: 1), utf16Offset: 0)
+        tableView.cellView(at: TableCellCoordinate(row: 0, column: 1))?.moveLeft(nil)
+        XCTAssertEqual(tableView.activeCell, TableCellCoordinate(row: 0, column: 0))
+        XCTAssertEqual(
+            tableView.cellView(at: TableCellCoordinate(row: 0, column: 0))?.selectedRange(),
+            NSRange(location: ("H1" as NSString).length, length: 0)
+        )
+        tableView.focusCell(at: TableCellCoordinate(row: 0, column: 0), utf16Offset: 0)
+        tableView.cellView(at: TableCellCoordinate(row: 0, column: 0))?.moveLeft(nil)
+        XCTAssertTrue(window.firstResponder === middleFlow)
+        XCTAssertEqual(middleFlow.selectedRange(), NSRange(location: (middleFlow.string as NSString).length, length: 0))
+
+        // 4. Split contiguous FlowSegments (50 paragraphs) cross seamlessly with Left / Right.
+        let longMarkdown = (1...50).map { "Paragraph \($0)." }.joined(separator: "\n\n") + "\n"
+        let longSession = EditorSession(assetStore: InMemoryAssetStore())
+        longSession.load(markdown: longMarkdown)
+        let longWC = LeafWindowController(session: longSession, appearanceStore: store, onUserEdit: {})
+        defer { longWC.close() }
+        let longWin = try XCTUnwrap(longWC.window)
+        let longHost = longWC.canvasHost
+        longHost.reduceMotionOverride = true
+        longWin.setContentSize(NSSize(width: 720, height: 600))
+        longWin.layoutIfNeeded()
+        longHost.layoutSubtreeIfNeeded()
+
+        XCTAssertGreaterThanOrEqual(longHost.canvasItems.count, 2)
+        let seg0View = try XCTUnwrap(longHost.ensureMountedView(for: longHost.canvasItems[0]) as? FlowTextView)
+        let seg1View = try XCTUnwrap(longHost.ensureMountedView(for: longHost.canvasItems[1]) as? FlowTextView)
+
+        longWin.makeFirstResponder(seg0View)
+        seg0View.setSelectedRange(NSRange(location: (seg0View.string as NSString).length, length: 0))
+        seg0View.moveRight(nil)
+        XCTAssertTrue(longWin.firstResponder === seg1View)
+        XCTAssertEqual(seg1View.selectedRange(), NSRange(location: 0, length: 0))
+
+        seg1View.moveLeft(nil)
+        XCTAssertTrue(longWin.firstResponder === seg0View)
+        XCTAssertEqual(seg0View.selectedRange(), NSRange(location: (seg0View.string as NSString).length, length: 0))
     }
 
     @MainActor

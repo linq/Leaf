@@ -13,6 +13,31 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         session.usesCanvasCrossSegmentHighlight
     }
 
+    func ensureVisible(rect: NSRect, in view: NSView) {
+        guard view.isDescendant(of: documentContainer) else { return }
+        let docRect = documentContainer.convert(rect, from: view)
+        ensureDocumentRectVisible(docRect)
+    }
+
+    internal func ensureDocumentRectVisible(_ docRect: NSRect, padding: CGFloat = 24) {
+        let visibleRect = scrollView.contentView.bounds
+        guard visibleRect.height > 1 else { return }
+        let maxY = max(0, documentContainer.frame.height - visibleRect.height)
+        let currentY = visibleRect.minY
+
+        var targetY = currentY
+        if docRect.minY < visibleRect.minY {
+            targetY = max(0, docRect.minY - padding)
+        } else if docRect.maxY > visibleRect.maxY {
+            targetY = min(maxY, docRect.maxY + padding - visibleRect.height)
+        } else {
+            return
+        }
+        guard abs(targetY - currentY) > 0.5 else { return }
+        scrollView.contentView.scroll(to: NSPoint(x: visibleRect.minX, y: targetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
     // MARK: - Global Undo / Redo
 
     @objc func undo(_ sender: Any?) {

@@ -144,46 +144,23 @@ private struct ThemePresetCard: View {
         let swatch = ThemeSwatchPreview.preview(for: preset, colorScheme: colorScheme)
         Button(action: action) {
             VStack(spacing: 7) {
-                HStack(spacing: 0) {
-                    Rectangle()
-                        .fill(swatch.sidebar)
-                        .frame(width: 26)
-                        .overlay(alignment: .topLeading) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(swatch.accent.opacity(0.75))
-                                    .frame(width: 14, height: 3)
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(swatch.secondaryText.opacity(0.45))
-                                    .frame(width: 12, height: 2.5)
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(swatch.secondaryText.opacity(0.35))
-                                    .frame(width: 15, height: 2.5)
-                            }
-                            .padding(.top, 10)
-                            .padding(.leading, 5)
+                Group {
+                    if preset == .system {
+                        let lightSwatch = ThemeSwatchPreview.preview(for: .light, colorScheme: .light)
+                        let darkSwatch = ThemeSwatchPreview.preview(for: .midnight, colorScheme: .dark)
+                        ZStack {
+                            swatchPreview(lightSwatch)
+                            swatchPreview(darkSwatch)
+                                .mask {
+                                    HStack(spacing: 0) {
+                                        Color.clear
+                                        Color.black
+                                    }
+                                }
                         }
-
-                    Rectangle()
-                        .fill(swatch.canvas)
-                        .overlay(alignment: .topLeading) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(swatch.text.opacity(0.85))
-                                    .frame(width: 44, height: 4.5)
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(swatch.secondaryText.opacity(0.55))
-                                    .frame(width: 68, height: 3)
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(swatch.secondaryText.opacity(0.45))
-                                    .frame(width: 56, height: 3)
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(swatch.accent.opacity(0.75))
-                                    .frame(width: 28, height: 3)
-                            }
-                            .padding(.top, 10)
-                            .padding(.leading, 9)
-                        }
+                    } else {
+                        swatchPreview(swatch)
+                    }
                 }
                 .frame(height: 60)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -204,6 +181,50 @@ private struct ThemePresetCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("leaf.preferences.theme.\(preset.rawValue)")
+    }
+
+    private func swatchPreview(_ swatch: ThemeSwatchPreview) -> some View {
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(swatch.sidebar)
+                .frame(width: 26)
+                .overlay(alignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(swatch.accent.opacity(0.75))
+                            .frame(width: 14, height: 3)
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(swatch.secondaryText.opacity(0.45))
+                            .frame(width: 12, height: 2.5)
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(swatch.secondaryText.opacity(0.35))
+                            .frame(width: 15, height: 2.5)
+                    }
+                    .padding(.top, 10)
+                    .padding(.leading, 5)
+                }
+
+            Rectangle()
+                .fill(swatch.canvas)
+                .overlay(alignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(swatch.text.opacity(0.85))
+                            .frame(width: 44, height: 4.5)
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(swatch.secondaryText.opacity(0.55))
+                            .frame(width: 68, height: 3)
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(swatch.secondaryText.opacity(0.45))
+                            .frame(width: 56, height: 3)
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(swatch.accent.opacity(0.75))
+                            .frame(width: 28, height: 3)
+                    }
+                    .padding(.top, 10)
+                    .padding(.leading, 9)
+                }
+        }
     }
 }
 

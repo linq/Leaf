@@ -168,12 +168,12 @@ struct LeafThemePalette {
 enum LeafTheme {
     static func palette(for preset: ThemePreset) -> LeafThemePalette {
         switch preset {
-        case .system:
-            return systemPalette
-        case .warmPaper:
-            return warmPaperPalette
+        case .light:
+            return lightPalette
         case .midnight:
             return midnightPalette
+        case .system:
+            return systemPalette
         }
     }
 
@@ -198,285 +198,105 @@ enum LeafTheme {
 
     // MARK: - Curated Presets
 
-    private static let systemPalette = LeafThemePalette(
-        preset: .system,
-        forcedAppearanceName: nil,
+    private static let lightPalette = LeafThemePalette(
+        preset: .light,
+        forcedAppearanceName: .aqua,
         canvasBackground: .textBackgroundColor,
         surfaceBackground: NSColor.controlBackgroundColor.withAlphaComponent(0.68),
         elevatedSurfaceBackground: NSColor.windowBackgroundColor.withAlphaComponent(0.92),
         headerTintBackground: NSColor.quaternaryLabelColor.withAlphaComponent(0.14),
-        primaryText: adaptive(
-            light: srgb(0.200, 0.200, 0.200),
-            dark: .labelColor
-        ),
-        secondaryText: adaptive(
-            light: srgb(0.467, 0.467, 0.467),
-            dark: .secondaryLabelColor
-        ),
-        tertiaryText: adaptive(
-            light: srgb(0.580, 0.580, 0.580),
-            dark: .tertiaryLabelColor
-        ),
-        caretColor: adaptive(
-            light: srgb(0.000, 0.478, 1.000),
-            dark: srgb(0.039, 0.518, 1.000)
-        ),
+        primaryText: srgb(0.200, 0.200, 0.200),
+        secondaryText: srgb(0.467, 0.467, 0.467),
+        tertiaryText: srgb(0.580, 0.580, 0.580),
+        caretColor: srgb(0.000, 0.478, 1.000),
         accent: .controlAccentColor,
-        link: adaptive(
-            light: srgb(0.255, 0.514, 0.769),
-            dark: srgb(0.420, 0.675, 0.945)
-        ),
+        link: srgb(0.255, 0.514, 0.769),
         border: NSColor.separatorColor.withAlphaComponent(0.62),
         subtleBorder: NSColor.separatorColor.withAlphaComponent(0.45),
-        headingRule: adaptive(
-            light: srgb(0.933, 0.933, 0.933),
-            dark: NSColor.separatorColor.withAlphaComponent(0.38)
-        ),
-        thematicBreak: adaptive(
-            light: srgb(0.906, 0.906, 0.906),
-            dark: NSColor.separatorColor.withAlphaComponent(0.45)
-        ),
-        codeBlockBackground: adaptive(
-            light: srgb(0.973, 0.973, 0.973),
-            dark: NSColor.controlBackgroundColor.withAlphaComponent(0.68)
-        ),
-        codeBlockBorder: adaptive(
-            light: srgb(0.906, 0.918, 0.929),
-            dark: NSColor.separatorColor.withAlphaComponent(0.52)
-        ),
-        tableBorder: adaptive(
-            light: srgb(0.875, 0.886, 0.898),
-            dark: NSColor.separatorColor.withAlphaComponent(0.45)
-        ),
-        tableStripeBackground: adaptive(
-            light: srgb(0.973, 0.973, 0.973),
-            dark: NSColor.controlBackgroundColor.withAlphaComponent(0.42)
-        ),
-        taskCheckboxCheckedFill: adaptive(
-            light: srgb(0.925, 0.929, 0.933),
-            dark: NSColor.controlBackgroundColor.withAlphaComponent(0.85)
-        ),
-        htmlComment: adaptive(
-            light: srgb(0.635, 0.498, 0.012, 0.65),
-            dark: srgb(0.855, 0.725, 0.310, 0.72)
-        ),
-        htmlPanelBackground: adaptive(
-            light: srgb(0.976, 0.976, 0.976),
-            dark: NSColor.controlBackgroundColor.withAlphaComponent(0.52)
-        ),
+        headingRule: srgb(0.933, 0.933, 0.933),
+        thematicBreak: srgb(0.906, 0.906, 0.906),
+        codeBlockBackground: srgb(0.973, 0.973, 0.973),
+        codeBlockBorder: srgb(0.906, 0.918, 0.929),
+        tableBorder: srgb(0.875, 0.886, 0.898),
+        tableStripeBackground: srgb(0.973, 0.973, 0.973),
+        taskCheckboxCheckedFill: srgb(0.925, 0.929, 0.933),
+        htmlComment: srgb(0.635, 0.498, 0.012, 0.65),
+        htmlPanelBackground: srgb(0.976, 0.976, 0.976),
         selectionFill: .selectedTextBackgroundColor,
-        inlineCodeFill: adaptive(
-            light: srgb(0.953, 0.957, 0.957),
-            dark: NSColor.labelColor.withAlphaComponent(0.085)
-        ),
-        inlineCodeBorder: adaptive(
-            light: srgb(0.906, 0.918, 0.929),
-            dark: NSColor.separatorColor.withAlphaComponent(0.24)
-        ),
-        blockquoteBarPrimary: adaptive(
-            light: srgb(0.875, 0.886, 0.898),
-            dark: NSColor.controlAccentColor.withAlphaComponent(0.55)
-        ),
-        blockquoteBarNested: adaptive(
-            light: srgb(0.918, 0.925, 0.933),
-            dark: NSColor.controlAccentColor.withAlphaComponent(0.28)
-        ),
+        inlineCodeFill: srgb(0.953, 0.957, 0.957),
+        inlineCodeBorder: srgb(0.906, 0.918, 0.929),
+        blockquoteBarPrimary: srgb(0.875, 0.886, 0.898),
+        blockquoteBarNested: srgb(0.918, 0.925, 0.933),
         sidebarTint: .clear,
         sidebarDivider: NSColor.separatorColor.withAlphaComponent(0.55),
         bannerBackground: NSColor.controlAccentColor.withAlphaComponent(0.08),
         findMatchFill: NSColor.systemYellow.withAlphaComponent(0.32),
         findActiveFill: NSColor.systemOrange.withAlphaComponent(0.55),
         findActiveStroke: NSColor.systemOrange.withAlphaComponent(0.92),
-        syntaxKeyword: adaptive(
-            light: srgb(0.467, 0.000, 0.533),
-            dark: srgb(0.847, 0.494, 0.878)
-        ),
-        syntaxType: adaptive(
-            light: srgb(0.000, 0.333, 0.667),
-            dark: srgb(0.427, 0.722, 0.969)
-        ),
-        syntaxString: adaptive(
-            light: srgb(0.667, 0.067, 0.067),
-            dark: srgb(0.945, 0.545, 0.463)
-        ),
-        syntaxNumber: adaptive(
-            light: srgb(0.067, 0.400, 0.267),
-            dark: srgb(0.518, 0.835, 0.678)
-        ),
-        syntaxComment: adaptive(
-            light: srgb(0.667, 0.333, 0.000),
-            dark: srgb(0.549, 0.600, 0.675)
-        ),
-        syntaxAttribute: adaptive(
-            light: srgb(0.000, 0.000, 0.800),
-            dark: srgb(0.957, 0.722, 0.427)
-        ),
-        syntaxProperty: adaptive(
-            light: srgb(0.000, 0.333, 0.667),
-            dark: srgb(0.569, 0.776, 0.980)
-        )
+        syntaxKeyword: srgb(0.467, 0.000, 0.533),
+        syntaxType: srgb(0.000, 0.333, 0.667),
+        syntaxString: srgb(0.667, 0.067, 0.067),
+        syntaxNumber: srgb(0.067, 0.400, 0.267),
+        syntaxComment: srgb(0.667, 0.333, 0.000),
+        syntaxAttribute: srgb(0.000, 0.000, 0.800),
+        syntaxProperty: srgb(0.000, 0.333, 0.667)
     )
 
-    private static let warmPaperPalette = LeafThemePalette(
-        preset: .warmPaper,
-        forcedAppearanceName: nil,
-        canvasBackground: adaptive(
-            light: srgb(0.978, 0.967, 0.939),
-            dark: srgb(0.122, 0.110, 0.098)
-        ),
-        surfaceBackground: adaptive(
-            light: srgb(0.946, 0.927, 0.888),
-            dark: srgb(0.161, 0.145, 0.129)
-        ),
-        elevatedSurfaceBackground: adaptive(
-            light: srgb(0.968, 0.955, 0.922, 0.96),
-            dark: srgb(0.188, 0.169, 0.149, 0.96)
-        ),
-        headerTintBackground: adaptive(
-            light: srgb(0.922, 0.898, 0.851),
-            dark: srgb(0.192, 0.173, 0.153)
-        ),
-        primaryText: adaptive(
-            light: srgb(0.165, 0.145, 0.122),
-            dark: srgb(0.925, 0.898, 0.851)
-        ),
-        secondaryText: adaptive(
-            light: srgb(0.388, 0.349, 0.302),
-            dark: srgb(0.690, 0.651, 0.596)
-        ),
-        tertiaryText: adaptive(
-            light: srgb(0.545, 0.498, 0.439),
-            dark: srgb(0.522, 0.486, 0.439)
-        ),
-        caretColor: adaptive(
-            light: srgb(0.643, 0.380, 0.184),
-            dark: srgb(0.847, 0.608, 0.345)
-        ),
-        accent: adaptive(
-            light: srgb(0.643, 0.380, 0.184),
-            dark: srgb(0.847, 0.608, 0.345)
-        ),
-        link: adaptive(
-            light: srgb(0.569, 0.322, 0.141),
-            dark: srgb(0.878, 0.651, 0.396)
-        ),
-        border: adaptive(
-            light: srgb(0.847, 0.808, 0.741),
-            dark: srgb(0.275, 0.247, 0.216)
-        ),
-        subtleBorder: adaptive(
-            light: srgb(0.878, 0.843, 0.784),
-            dark: srgb(0.231, 0.208, 0.180)
-        ),
-        headingRule: adaptive(
-            light: srgb(0.898, 0.867, 0.816),
-            dark: srgb(0.231, 0.208, 0.180)
-        ),
-        thematicBreak: adaptive(
-            light: srgb(0.867, 0.831, 0.773),
-            dark: srgb(0.255, 0.227, 0.196)
-        ),
-        codeBlockBackground: adaptive(
-            light: srgb(0.946, 0.927, 0.888),
-            dark: srgb(0.161, 0.145, 0.129)
-        ),
-        codeBlockBorder: adaptive(
-            light: srgb(0.878, 0.843, 0.784),
-            dark: srgb(0.247, 0.220, 0.192)
-        ),
-        tableBorder: adaptive(
-            light: srgb(0.878, 0.843, 0.784),
-            dark: srgb(0.247, 0.220, 0.192)
-        ),
-        tableStripeBackground: adaptive(
-            light: srgb(0.955, 0.938, 0.902),
-            dark: srgb(0.153, 0.137, 0.122)
-        ),
-        taskCheckboxCheckedFill: adaptive(
-            light: srgb(0.910, 0.882, 0.831),
-            dark: srgb(0.220, 0.196, 0.169)
-        ),
-        htmlComment: adaptive(
-            light: srgb(0.600, 0.467, 0.040, 0.65),
-            dark: srgb(0.839, 0.710, 0.300, 0.70)
-        ),
-        htmlPanelBackground: adaptive(
-            light: srgb(0.955, 0.938, 0.902),
-            dark: srgb(0.153, 0.137, 0.122)
-        ),
-        selectionFill: adaptive(
-            light: srgb(0.855, 0.725, 0.569, 0.42),
-            dark: srgb(0.847, 0.608, 0.345, 0.30)
-        ),
-        inlineCodeFill: adaptive(
-            light: srgb(0.486, 0.392, 0.282, 0.10),
-            dark: srgb(0.925, 0.898, 0.851, 0.09)
-        ),
-        inlineCodeBorder: adaptive(
-            light: srgb(0.588, 0.490, 0.376, 0.24),
-            dark: srgb(0.847, 0.784, 0.698, 0.20)
-        ),
-        blockquoteBarPrimary: adaptive(
-            light: srgb(0.643, 0.380, 0.184, 0.60),
-            dark: srgb(0.847, 0.608, 0.345, 0.62)
-        ),
-        blockquoteBarNested: adaptive(
-            light: srgb(0.643, 0.380, 0.184, 0.30),
-            dark: srgb(0.847, 0.608, 0.345, 0.30)
-        ),
-        sidebarTint: adaptive(
-            light: srgb(0.961, 0.941, 0.902, 0.42),
-            dark: srgb(0.133, 0.118, 0.102, 0.48)
-        ),
-        sidebarDivider: adaptive(
-            light: srgb(0.831, 0.792, 0.725, 0.78),
-            dark: srgb(0.275, 0.247, 0.216, 0.78)
-        ),
-        bannerBackground: adaptive(
-            light: srgb(0.643, 0.380, 0.184, 0.10),
-            dark: srgb(0.847, 0.608, 0.345, 0.12)
-        ),
-        findMatchFill: adaptive(
-            light: srgb(0.945, 0.769, 0.220, 0.36),
-            dark: srgb(0.910, 0.745, 0.255, 0.30)
-        ),
-        findActiveFill: adaptive(
-            light: srgb(0.886, 0.494, 0.157, 0.52),
-            dark: srgb(0.922, 0.553, 0.208, 0.52)
-        ),
-        findActiveStroke: adaptive(
-            light: srgb(0.765, 0.380, 0.102, 0.90),
-            dark: srgb(0.961, 0.647, 0.314, 0.92)
-        ),
-        syntaxKeyword: adaptive(
-            light: srgb(0.584, 0.200, 0.365),
-            dark: srgb(0.886, 0.490, 0.604)
-        ),
-        syntaxType: adaptive(
-            light: srgb(0.145, 0.439, 0.451),
-            dark: srgb(0.455, 0.765, 0.749)
-        ),
-        syntaxString: adaptive(
-            light: srgb(0.678, 0.267, 0.165),
-            dark: srgb(0.914, 0.576, 0.427)
-        ),
-        syntaxNumber: adaptive(
-            light: srgb(0.188, 0.380, 0.620),
-            dark: srgb(0.525, 0.725, 0.941)
-        ),
-        syntaxComment: adaptive(
-            light: srgb(0.545, 0.498, 0.439),
-            dark: srgb(0.522, 0.486, 0.439)
-        ),
-        syntaxAttribute: adaptive(
-            light: srgb(0.663, 0.400, 0.114),
-            dark: srgb(0.898, 0.682, 0.365)
-        ),
-        syntaxProperty: adaptive(
-            light: srgb(0.369, 0.318, 0.569),
-            dark: srgb(0.710, 0.647, 0.902)
-        )
+    private static let systemPalette = makeAdaptivePalette(
+        preset: .system,
+        light: lightPalette,
+        dark: midnightPalette
     )
+
+    private static func makeAdaptivePalette(
+        preset: ThemePreset,
+        light: LeafThemePalette,
+        dark: LeafThemePalette
+    ) -> LeafThemePalette {
+        LeafThemePalette(
+            preset: preset,
+            forcedAppearanceName: nil,
+            canvasBackground: adaptive(light: light.canvasBackground, dark: dark.canvasBackground),
+            surfaceBackground: adaptive(light: light.surfaceBackground, dark: dark.surfaceBackground),
+            elevatedSurfaceBackground: adaptive(light: light.elevatedSurfaceBackground, dark: dark.elevatedSurfaceBackground),
+            headerTintBackground: adaptive(light: light.headerTintBackground, dark: dark.headerTintBackground),
+            primaryText: adaptive(light: light.primaryText, dark: dark.primaryText),
+            secondaryText: adaptive(light: light.secondaryText, dark: dark.secondaryText),
+            tertiaryText: adaptive(light: light.tertiaryText, dark: dark.tertiaryText),
+            caretColor: adaptive(light: light.caretColor, dark: dark.caretColor),
+            accent: adaptive(light: light.accent, dark: dark.accent),
+            link: adaptive(light: light.link, dark: dark.link),
+            border: adaptive(light: light.border, dark: dark.border),
+            subtleBorder: adaptive(light: light.subtleBorder, dark: dark.subtleBorder),
+            headingRule: adaptive(light: light.headingRule, dark: dark.headingRule),
+            thematicBreak: adaptive(light: light.thematicBreak, dark: dark.thematicBreak),
+            codeBlockBackground: adaptive(light: light.codeBlockBackground, dark: dark.codeBlockBackground),
+            codeBlockBorder: adaptive(light: light.codeBlockBorder, dark: dark.codeBlockBorder),
+            tableBorder: adaptive(light: light.tableBorder, dark: dark.tableBorder),
+            tableStripeBackground: adaptive(light: light.tableStripeBackground, dark: dark.tableStripeBackground),
+            taskCheckboxCheckedFill: adaptive(light: light.taskCheckboxCheckedFill, dark: dark.taskCheckboxCheckedFill),
+            htmlComment: adaptive(light: light.htmlComment, dark: dark.htmlComment),
+            htmlPanelBackground: adaptive(light: light.htmlPanelBackground, dark: dark.htmlPanelBackground),
+            selectionFill: adaptive(light: light.selectionFill, dark: dark.selectionFill),
+            inlineCodeFill: adaptive(light: light.inlineCodeFill, dark: dark.inlineCodeFill),
+            inlineCodeBorder: adaptive(light: light.inlineCodeBorder, dark: dark.inlineCodeBorder),
+            blockquoteBarPrimary: adaptive(light: light.blockquoteBarPrimary, dark: dark.blockquoteBarPrimary),
+            blockquoteBarNested: adaptive(light: light.blockquoteBarNested, dark: dark.blockquoteBarNested),
+            sidebarTint: adaptive(light: light.sidebarTint, dark: dark.sidebarTint),
+            sidebarDivider: adaptive(light: light.sidebarDivider, dark: dark.sidebarDivider),
+            bannerBackground: adaptive(light: light.bannerBackground, dark: dark.bannerBackground),
+            findMatchFill: adaptive(light: light.findMatchFill, dark: dark.findMatchFill),
+            findActiveFill: adaptive(light: light.findActiveFill, dark: dark.findActiveFill),
+            findActiveStroke: adaptive(light: light.findActiveStroke, dark: dark.findActiveStroke),
+            syntaxKeyword: adaptive(light: light.syntaxKeyword, dark: dark.syntaxKeyword),
+            syntaxType: adaptive(light: light.syntaxType, dark: dark.syntaxType),
+            syntaxString: adaptive(light: light.syntaxString, dark: dark.syntaxString),
+            syntaxNumber: adaptive(light: light.syntaxNumber, dark: dark.syntaxNumber),
+            syntaxComment: adaptive(light: light.syntaxComment, dark: dark.syntaxComment),
+            syntaxAttribute: adaptive(light: light.syntaxAttribute, dark: dark.syntaxAttribute),
+            syntaxProperty: adaptive(light: light.syntaxProperty, dark: dark.syntaxProperty)
+        )
+    }
 
     // Catppuccin Macchiato — https://catppuccin.com/palette/
     private enum Macchiato {

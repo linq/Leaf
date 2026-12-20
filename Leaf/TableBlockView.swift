@@ -124,6 +124,8 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
     var onCommandEnter: (() -> Void)?
     var onMoveUp: ((TableCellTextView) -> Bool)?
     var onMoveDown: ((TableCellTextView) -> Bool)?
+    var onMoveLeft: ((TableCellTextView) -> Bool)?
+    var onMoveRight: ((TableCellTextView) -> Bool)?
     var onResolveLinkAtOffset: ((TableCellTextView, Int) -> InlineLink?)?
     var onOpenLinkPopover: ((TableCellTextView, InlineLink, NSRect) -> Void)?
     var onRequestLinkPopover: ((TableCellTextView) -> Void)?
@@ -349,15 +351,20 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
         return ok
     }
 
-    override func setSelectedRange(
-        _ charRange: NSRange,
+    override func setSelectedRanges(
+        _ ranges: [NSValue],
         affinity: NSSelectionAffinity,
         stillSelecting stillSelectingFlag: Bool
     ) {
-        super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelectingFlag)
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
         guard !isSyncingModel && !isSettingMarkedText && !hasMarkedText() else { return }
-        onSelectionChanged?(self, charRange)
+        let range = selectedRange()
+        onSelectionChanged?(self, range)
         updateTypingAttributes()
+        if !stillSelectingFlag && window?.firstResponder === self {
+            let rect = boundingRect(forUTF16Range: range.location..<range.location)
+            selectionCoordinator?.ensureVisible(rect: rect, in: self)
+        }
     }
 
     // MARK: - Mouse & Link Popover
@@ -771,6 +778,12 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
             return
         }
+        let sel = selectedRange()
+        if !hasMarkedText() && sel.length == 0 && sel.location == 0 {
+            if onMoveLeft?(self) == true {
+                return
+            }
+        }
         super.moveLeft(sender)
     }
 
@@ -778,6 +791,12 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
             return
+        }
+        let sel = selectedRange()
+        if !hasMarkedText() && sel.length == 0 && sel.location >= (string as NSString).length {
+            if onMoveRight?(self) == true {
+                return
+            }
         }
         super.moveRight(sender)
     }
@@ -2036,6 +2055,40 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             guard let self, let handler = self.onMoveVertical else { return false }
             let result = handler(self.blockID, view.coordinate, 1)
             return self.handleNavigationResult(result, updatedTable: nil)
+        }
+
+        cellView.onMoveLeft = { [weak self] view in
+            guard let self else { return false }
+            let coord = view.coordinate
+            if coord.column > 0 {
+                let prev = TableCellCoordinate(row: coord.row, column: coord.column - 1)
+                let endOffset = (self.tableData.cell(at: prev)?.plainText as NSString?)?.length ?? 0
+                self.focusCell(at: prev, utf16Offset: endOffset)
+                return true
+            }
+            if coord.row > 0 {
+                let prev = TableCellCoordinate(row: coord.row - 1, column: max(0, self.tableData.columnCount - 1))
+                let endOffset = (self.tableData.cell(at: prev)?.plainText as NSString?)?.length ?? 0
+                self.focusCell(at: prev, utf16Offset: endOffset)
+                return true
+            }
+            return self.handleNavigationResult(.exitedAbove(nil), updatedTable: nil)
+        }
+
+        cellView.onMoveRight = { [weak self] view in
+            guard let self else { return false }
+            let coord = view.coordinate
+            if coord.column + 1 < self.tableData.columnCount {
+                let next = TableCellCoordinate(row: coord.row, column: coord.column + 1)
+                self.focusCell(at: next, utf16Offset: 0)
+                return true
+            }
+            if coord.row + 1 < self.tableData.rowCount {
+                let next = TableCellCoordinate(row: coord.row + 1, column: 0)
+                self.focusCell(at: next, utf16Offset: 0)
+                return true
+            }
+            return self.handleNavigationResult(.exitedBelow(nil), updatedTable: nil)
         }
 
         cellView.onResolveLinkAtOffset = { [weak self] view, offset in

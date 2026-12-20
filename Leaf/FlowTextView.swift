@@ -745,7 +745,11 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             caretColor: resolvedCaretColor,
             animated: animated
         ) { [weak self] in
-            self?.caretRect(forSegmentUTF16Offset: range.location)
+            guard let self else { return nil }
+            return self.caretRect(
+                forSegmentUTF16Offset: range.location,
+                useUpstreamAffinity: self.selectionAffinity == .upstream
+            )
         }
 
         insertionPointColor = hideNative ? .clear : resolvedCaretColor
@@ -758,7 +762,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         }
     }
 
-    func caretRect(forSegmentUTF16Offset utf16Offset: Int) -> CGRect? {
+    func caretRect(forSegmentUTF16Offset utf16Offset: Int, useUpstreamAffinity: Bool = false) -> CGRect? {
         guard let layoutManager = textLayoutManager else { return nil }
         let docRange = layoutManager.documentRange
         layoutManager.ensureLayout(for: docRange)
@@ -775,7 +779,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         if let loc = layoutManager.location(docRange.location, offsetBy: clamped),
            let textRange = NSTextRange(location: loc, end: loc) {
             var resolved: CGRect?
-            layoutManager.enumerateTextSegments(in: textRange, type: .selection, options: []) { _, frame, _, _ in
+            let segmentOptions: NSTextLayoutManager.SegmentOptions = useUpstreamAffinity ? [.upstreamAffinity] : []
+            layoutManager.enumerateTextSegments(in: textRange, type: .selection, options: segmentOptions) { _, frame, _, _ in
                 if frame.height > 1 {
                     resolved = frame.offsetBy(dx: origin.x, dy: origin.y)
                     return false
@@ -1558,23 +1563,50 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     func focusAtStart() {
-        window?.makeFirstResponder(self)
+        modelSyncDepth += 1
+        verticalSelectionAnchorOffset = nil
         setSelectedRange(NSRange(location: 0, length: 0))
+        if let firstBlock = currentSegment.blocks.first {
+            updateTypingAttributes(for: firstBlock.id, in: currentSegment)
+        }
+        modelSyncDepth -= 1
+        window?.makeFirstResponder(self)
+        syncSmoothCaret(animated: false)
+        scrollCaretIntoVisibleCanvas(at: 0)
     }
 
     func focusAtEnd() {
-        window?.makeFirstResponder(self)
         let len = (string as NSString).length
+        modelSyncDepth += 1
+        verticalSelectionAnchorOffset = nil
         setSelectedRange(NSRange(location: len, length: 0))
+        if let lastBlock = currentSegment.blocks.last {
+            updateTypingAttributes(for: lastBlock.id, in: currentSegment)
+        }
+        modelSyncDepth -= 1
+        window?.makeFirstResponder(self)
+        syncSmoothCaret(animated: false)
+        scrollCaretIntoVisibleCanvas(at: len)
     }
 
     func focus(at position: DocumentPosition) {
+        let offset = currentSegment.segmentUTF16Offset(for: position) ?? 0
+        modelSyncDepth += 1
+        verticalSelectionAnchorOffset = nil
+        setSelectedRange(NSRange(location: offset, length: 0))
+        updateTypingAttributes(for: position.blockID, in: currentSegment)
+        modelSyncDepth -= 1
         window?.makeFirstResponder(self)
-        if let offset = currentSegment.segmentUTF16Offset(for: position) {
-            setSelectedRange(NSRange(location: offset, length: 0))
-        } else {
-            setSelectedRange(NSRange(location: 0, length: 0))
-        }
+        syncSmoothCaret(animated: false)
+        scrollCaretIntoVisibleCanvas(at: offset)
+    }
+
+    private func scrollCaretIntoVisibleCanvas(at utf16Offset: Int? = nil) {
+        guard let coordinator = selectionCoordinator else { return }
+        let offset = utf16Offset ?? selectedRange().location
+        let useUpstream = utf16Offset == nil && selectionAffinity == .upstream
+        guard let rect = caretRect(forSegmentUTF16Offset: offset, useUpstreamAffinity: useUpstream) else { return }
+        coordinator.ensureVisible(rect: rect, in: self)
     }
 
     func restoreSelection(_ selection: DocumentSelection, makeFirstResponder: Bool) {
@@ -1659,6 +1691,12 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
             return
         }
+        let sel = selectedRange()
+        if !hasMarkedText() && sel.length == 0 && sel.location == 0 {
+            if onNavigateOut?(.up) == true {
+                return
+            }
+        }
         super.moveLeft(sender)
     }
 
@@ -1667,6 +1705,12 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
             return
+        }
+        let sel = selectedRange()
+        if !hasMarkedText() && sel.length == 0 && sel.location >= (string as NSString).length {
+            if onNavigateOut?(.down) == true {
+                return
+            }
         }
         super.moveRight(sender)
     }
@@ -1693,6 +1737,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         let afterRange = selectedRange()
         let nextFocus = (anchorOffset <= afterRange.location) ? NSMaxRange(afterRange) : afterRange.location
         syncDirectionalSelection(anchorOffset: anchorOffset, focusOffset: nextFocus)
+        scrollCaretIntoVisibleCanvas(at: nextFocus)
     }
 
     override func moveDownAndModifySelection(_ sender: Any?) {
@@ -1717,6 +1762,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         let afterRange = selectedRange()
         let nextFocus = (anchorOffset >= NSMaxRange(afterRange)) ? afterRange.location : NSMaxRange(afterRange)
         syncDirectionalSelection(anchorOffset: anchorOffset, focusOffset: nextFocus)
+        scrollCaretIntoVisibleCanvas(at: nextFocus)
     }
 
     private func syncDirectionalSelection(anchorOffset: Int, focusOffset: Int) {
@@ -1987,14 +2033,22 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         _ = onReplaceText(selection, text)
     }
 
-    override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
-        super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelectingFlag)
+    override func setSelectedRanges(
+        _ ranges: [NSValue],
+        affinity: NSSelectionAffinity,
+        stillSelecting stillSelectingFlag: Bool
+    ) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
         guard !isSyncingModel && !isSettingMarkedText && !hasMarkedText() else { return }
-        if let selection = documentSelection(forSegmentRange: charRange) {
+        let primaryRange = selectedRange()
+        if let selection = documentSelection(forSegmentRange: primaryRange) {
             onSelectionChanged?(selection)
             updateTypingAttributes(for: selection.focus.blockID, in: currentSegment)
         }
         syncSmoothCaret(animated: !stillSelectingFlag)
+        if !stillSelectingFlag && primaryRange.length == 0 && window?.firstResponder === self {
+            scrollCaretIntoVisibleCanvas()
+        }
     }
 
     override func paste(_ sender: Any?) {

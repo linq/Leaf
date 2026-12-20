@@ -2,21 +2,26 @@ import Foundation
 
 /// Curated, restrained built-in theme presets tailored for macOS 26.
 public enum ThemePreset: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
-    /// Adapts automatically to macOS 26 Light and Dark system appearance using native semantic tokens.
-    case system
-    /// Warm paper light / warm sepia dark palette that automatically follows macOS Light/Dark appearance.
-    case warmPaper
-    /// Dark theme inspired by Catppuccin Macchiato with a lavender accent.
+    /// Fixed light appearance using Leaf's crisp light palette.
+    case light
+    /// Fixed dark appearance inspired by Catppuccin Macchiato with a lavender accent.
     case midnight
+    /// Follows macOS Light and Dark appearance, switching automatically between Light and Midnight.
+    case system
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .system: return "原生默认"
-        case .warmPaper: return "暖纸"
+        case .light: return "浅色"
         case .midnight: return "深邃暗色"
+        case .system: return "自动"
         }
+    }
+
+    /// Whether this preset locks the window appearance to Light Aqua regardless of system mode.
+    public var forcesLightAppearance: Bool {
+        self == .light
     }
 
     /// Whether this preset locks the window appearance to Dark Aqua regardless of system mode.
@@ -83,7 +88,8 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let themePreset = try container.decodeIfPresent(ThemePreset.self, forKey: .themePreset) ?? .system
+        let rawThemePreset = try container.decodeIfPresent(String.self, forKey: .themePreset)
+        let themePreset = rawThemePreset.flatMap(ThemePreset.init(rawValue:)) ?? .system
         let bodyFontFamily = try container.decodeIfPresent(BodyFontFamily.self, forKey: .bodyFontFamily) ?? .system
         let fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize) ?? 16.0
         let lineHeightMultiple = try container.decodeIfPresent(Double.self, forKey: .lineHeightMultiple) ?? 1.45
