@@ -283,6 +283,12 @@ public enum BlockKind: Equatable, Sendable {
     public var supportsInlineFormatting: Bool {
         !isHeavyBlock && self != .rawMarkdown && self != .htmlComment
     }
+
+    /// Whether this Block represents a fenced Mermaid diagram (`mermaid`, case-insensitive).
+    public var isMermaidCodeBlock: Bool {
+        guard case .codeBlock(let language) = self else { return false }
+        return SyntaxLanguage.isMermaidIdentifier(language)
+    }
 }
 
 public struct Block: Identifiable, Equatable, Sendable {
@@ -305,6 +311,10 @@ public struct Block: Identifiable, Equatable, Sendable {
 
     public var plainText: String {
         runs.map(\.text).joined()
+    }
+
+    public var isMermaidCodeBlock: Bool {
+        kind.isMermaidCodeBlock
     }
 }
 

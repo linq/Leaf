@@ -335,6 +335,9 @@ extension EditorCanvasHost {
                 } else if let htmlView = mountedViews[item.id] as? HTMLBlockView {
                     let entry = codeRangesByBlock[block.id] ?? .empty
                     htmlView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
+                } else if let mermaidView = mountedViews[item.id] as? MermaidBlockView {
+                    let entry = codeRangesByBlock[block.id] ?? .empty
+                    mermaidView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
                 } else if let tableView = mountedViews[item.id] as? TableBlockView {
                     let cellMap = tableHighlightsByBlock[block.id] ?? [:]
                     tableView.setFindHighlights(cellMap)
@@ -563,6 +566,14 @@ extension EditorCanvasHost {
                     if currentFindMatchIndex == index { entry.activeRange = match.utf16Range }
                 }
                 htmlView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
+            } else if let mermaidView = view as? MermaidBlockView {
+                var entry = FindHighlightSet.empty
+                for (index, match) in findMatches.enumerated() {
+                    guard case .block(let id) = match.location, id == block.id else { continue }
+                    entry.ranges.append(match.utf16Range)
+                    if currentFindMatchIndex == index { entry.activeRange = match.utf16Range }
+                }
+                mermaidView.setFindHighlights(ranges: entry.ranges, activeRange: entry.activeRange)
             } else if let tableView = view as? TableBlockView {
                 var cellMap: [TableCellCoordinate: FindHighlightSet] = [:]
                 for (index, match) in findMatches.enumerated() {
@@ -600,6 +611,10 @@ extension EditorCanvasHost {
                 let localRect = htmlView.boundingRectInSelf(forUTF16Range: match.utf16Range)
                 return htmlView.convert(localRect, to: documentContainer)
             }
+            if let mermaidView = mounted as? MermaidBlockView {
+                let localRect = mermaidView.boundingRectInSelf(forUTF16Range: match.utf16Range)
+                return mermaidView.convert(localRect, to: documentContainer)
+            }
             return nil
 
         case .tableCell(let blockID, let coordinate):
@@ -624,6 +639,8 @@ extension EditorCanvasHost {
                 codeView.setFindHighlights(ranges: [], activeRange: nil)
             } else if let htmlView = view as? HTMLBlockView {
                 htmlView.setFindHighlights(ranges: [], activeRange: nil)
+            } else if let mermaidView = view as? MermaidBlockView {
+                mermaidView.setFindHighlights(ranges: [], activeRange: nil)
             } else if let tableView = view as? TableBlockView {
                 tableView.setFindHighlights([:])
             }

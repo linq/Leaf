@@ -17,6 +17,17 @@ public enum SyntaxLanguage: String, CaseIterable, Equatable, Hashable, Sendable 
     case html
     case css
     case markdown
+    case mermaid
+
+    /// Returns `true` when a fenced code block info string selects Mermaid (case-insensitive `mermaid`).
+    public static func isMermaidIdentifier(_ infoString: String) -> Bool {
+        let token = infoString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .first
+            .map { String($0).lowercased() } ?? ""
+        return token == "mermaid"
+    }
 
     public static func resolve(_ infoString: String) -> SyntaxLanguage {
         let token = infoString
@@ -58,6 +69,8 @@ public enum SyntaxLanguage: String, CaseIterable, Equatable, Hashable, Sendable 
             return .css
         case "md", "markdown":
             return .markdown
+        case "mermaid":
+            return .mermaid
         default:
             return .plainText
         }
@@ -81,6 +94,7 @@ public enum SyntaxLanguage: String, CaseIterable, Equatable, Hashable, Sendable 
         case .html: return "HTML"
         case .css: return "CSS"
         case .markdown: return "Markdown"
+        case .mermaid: return "Mermaid"
         }
     }
 
@@ -131,6 +145,8 @@ public enum SyntaxHighlighter {
             return scanCSS(units)
         case .markdown:
             return scanMarkdown(units)
+        case .mermaid:
+            return scanMermaid(units)
         case .swift:
             return scanCode(units, profile: .swift)
         case .python:
@@ -1300,5 +1316,102 @@ public enum SyntaxHighlighter {
             }
         }
         return j
+    }
+
+    // MARK: - Mermaid Scanner
+
+    private static let mermaidKeywords: Set<String> = [
+        "flowchart", "graph", "sequencediagram", "classdiagram", "statediagram",
+        "statediagram-v2", "erdiagram", "gantt", "pie", "gitgraph", "mindmap",
+        "timeline", "journey", "quadrantchart", "sankey-beta", "xychart-beta",
+        "architecture-beta", "block-beta", "packet-beta", "kanban", "c4context",
+        "c4container", "c4component", "c4dynamic", "c4deployment", "requirementdiagram",
+        "subgraph", "end", "participant", "actor", "activate", "deactivate",
+        "note", "loop", "alt", "else", "opt", "par", "and", "critical", "break",
+        "rect", "autonumber", "box", "create", "destroy", "class", "classdef",
+        "style", "linkstyle", "click", "direction", "section", "title", "state",
+        "commit", "branch", "checkout", "merge", "cherry-pick", "dateformat",
+        "axisformat", "excludes", "includes", "todaymarker", "x-axis", "y-axis",
+        "bar", "line", "as", "of", "over", "left", "right", "lr", "rl", "td", "tb", "bt"
+    ]
+
+    private static func scanMermaid(_ u: [UInt16]) -> [SyntaxHighlightSpan] {
+        var spans: [SyntaxHighlightSpan] = []
+        var i = 0
+        let n = u.count
+
+        while i < n {
+            let c = u[i]
+
+            if isWhitespace(c) {
+                i += 1
+                continue
+            }
+
+            // Directive `%%{ ... }%%` or line comment `%% ...`
+            if c == ascii("%") && i + 1 < n && u[i + 1] == ascii("%") {
+                if i + 2 < n && u[i + 2] == ascii("{") {
+                    var j = i + 3
+                    while j + 2 < n {
+                        if u[j] == ascii("}") && u[j + 1] == ascii("%") && u[j + 2] == ascii("%") {
+                            j += 3
+                            break
+                        }
+                        j += 1
+                    }
+                    if j + 2 >= n && !(j >= 3 && u[j - 3] == ascii("}") && u[j - 2] == ascii("%") && u[j - 1] == ascii("%")) {
+                        j = scanToLineEnd(u, from: i + 2)
+                    }
+                    spans.append(SyntaxHighlightSpan(utf16Range: i..<j, kind: .attribute))
+                    i = j
+                    continue
+                }
+                let end = scanToLineEnd(u, from: i + 2)
+                spans.append(SyntaxHighlightSpan(utf16Range: i..<end, kind: .comment))
+                i = end
+                continue
+            }
+
+            // Double-quoted strings
+            if c == ascii("\"") {
+                let end = scanQuotedString(u, from: i, quote: c, allowMultiline: false)
+                spans.append(SyntaxHighlightSpan(utf16Range: i..<end, kind: .string))
+                i = end
+                continue
+            }
+
+            // Numbers (only standalone, not inside identifiers)
+            if isDigit(c) && (i == 0 || !isIdentContinue(u[i - 1])) {
+                let end = scanNumber(u, from: i)
+                spans.append(SyntaxHighlightSpan(utf16Range: i..<end, kind: .number))
+                i = end
+                continue
+            }
+
+            // Keywords (allowing hyphens like `stateDiagram-v2`, `x-axis`, `xychart-beta`)
+            if isIdentStart(c) {
+                var j = i + 1
+                while j < n && (isIdentContinue(u[j]) || u[j] == ascii("-")) {
+                    // Stop before arrow operators like `-->`, `---`, `-.-`
+                    if u[j] == ascii("-") && j + 1 < n && (u[j + 1] == ascii("-") || u[j + 1] == ascii(">") || u[j + 1] == ascii(".")) {
+                        break
+                    }
+                    j += 1
+                }
+                while j > i && u[j - 1] == ascii("-") {
+                    j -= 1
+                }
+                let word = asciiWord(u, start: i, end: j).lowercased()
+                if mermaidKeywords.contains(word) {
+                    spans.append(SyntaxHighlightSpan(utf16Range: i..<j, kind: .keyword))
+                }
+                i = max(i + 1, j)
+                continue
+            }
+
+            i += 1
+        }
+
+        return spans
     }
 }

@@ -514,6 +514,11 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
                 let offset = htmlView.nearestUTF16Offset(atViewPoint: localPoint)
                 return DocumentPosition(blockID: block.id, utf16Offset: offset)
             }
+            if let mermaidView = view as? MermaidBlockView {
+                let localPoint = mermaidView.convert(docPoint, from: documentContainer)
+                let offset = mermaidView.nearestUTF16Offset(atViewPoint: localPoint)
+                return DocumentPosition(blockID: block.id, utf16Offset: offset)
+            }
             return DocumentPosition(blockID: block.id, utf16Offset: 0)
         }
     }

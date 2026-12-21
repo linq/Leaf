@@ -5113,4 +5113,248 @@ final class LeafIntegrationTests: XCTestCase {
         }
         return condition()
     }
+
+    // MARK: - Mermaid Rendering, Interaction, Language Switching & Export
+
+    @MainActor
+    private final class MockMermaidRenderer: MermaidRendering {
+        var renderRequests: [(source: String, theme: MermaidThemeTokens)] = []
+        var failSourcesContaining: String?
+
+        func render(
+            source: String,
+            theme: MermaidThemeTokens,
+            scale: CGFloat,
+            preferredWidth: CGFloat
+        ) async throws -> MermaidRenderOutput {
+            renderRequests.append((source, theme))
+            if let needle = failSourcesContaining, source.contains(needle) {
+                throw MermaidRenderError.syntaxError(message: "Parse error on line 2: unexpected token", line: 2)
+            }
+            let width: CGFloat = source.contains("WIDE") ? 1200 : 320
+            let height: CGFloat = 180
+            let cg = Self.makeSolidCGImage(width: Int(width * scale), height: Int(height * scale), alpha: 0.0)
+            return MermaidRenderOutput(
+                image: cg,
+                logicalSize: CGSize(width: width, height: height),
+                svg: "<svg width=\"\(Int(width))\" height=\"\(Int(height))\"><a href=\"javascript:alert(1)\">ok</a></svg>",
+                scale: scale,
+                theme: theme
+            )
+        }
+
+        func exportPNGData(
+            from output: MermaidRenderOutput,
+            backgroundColor: NSColor,
+            padding: CGFloat
+        ) -> Data? {
+            SharedWebKitMermaidRenderer.shared.exportPNGData(
+                from: output,
+                backgroundColor: backgroundColor,
+                padding: padding
+            )
+        }
+
+        func sanitizedSVG(from rawSVG: String) -> String {
+            SharedWebKitMermaidRenderer.sanitizeSVGString(rawSVG)
+        }
+
+        private static func makeSolidCGImage(width: Int, height: Int, alpha: CGFloat) -> CGImage {
+            let ctx = CGContext(
+                data: nil,
+                width: max(1, width),
+                height: max(1, height),
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            )!
+            ctx.setFillColor(NSColor(srgbRed: 0.2, green: 0.5, blue: 0.9, alpha: alpha).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            return ctx.makeImage()!
+        }
+    }
+
+    func testMermaidBlockViewInteractionStatesErrorPreservationLanguageSwitchFindAndExport() async throws {
+        let mock = MockMermaidRenderer()
+        let markdown = """
+        ```mermaid
+        flowchart TD
+            A[开始] --> B[结束]
+        ```
+
+        正文段落
+        """ + "\n"
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+
+        let host = EditorCanvasHost(session: session, mermaidRenderer: mock)
+        host.reduceMotionOverride = true
+        host.imageBackingScaleOverride = 2.0
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 880, height: 720),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer {
+            host.teardown()
+            window.close()
+        }
+        host.frame = NSRect(x: 0, y: 0, width: 880, height: 720)
+        host.layoutSubtreeIfNeeded()
+
+        // 1. Opening a document starting with Mermaid keeps it in View mode and prefers the first Flow Segment for initial focus.
+        XCTAssertEqual(host.mermaidBlockViews.count, 1)
+        XCTAssertEqual(host.codeBlockViews.count, 0)
+        let mermaidView = host.mermaidBlockViews[0]
+        XCTAssertFalse(mermaidView.isEditingSource)
+        XCTAssertTrue(host.initialFocusView is FlowTextView)
+
+        let renderedInitial = await waitUntil(timeoutSeconds: 2) {
+            mermaidView.lastValidOutput != nil
+        }
+        XCTAssertTrue(renderedInitial)
+        XCTAssertNil(mermaidView.latestErrorMessage)
+
+        // 2. Single-click selects the diagram (Option 2) WITHOUT entering edit mode; Enter enters edit mode.
+        mermaidView.selectDiagram()
+        XCTAssertTrue(mermaidView.isDiagramSelected)
+        XCTAssertFalse(mermaidView.isEditingSource)
+        XCTAssertTrue(mermaidView.isViewControlsVisible)
+        XCTAssertTrue(window.firstResponder === mermaidView.diagramSurfaceView)
+
+        mermaidView.diagramSurfaceView.insertNewline(nil)
+        XCTAssertTrue(mermaidView.isEditingSource)
+        XCTAssertFalse(mermaidView.isDiagramSelected)
+        XCTAssertTrue(window.firstResponder === mermaidView.codeTextView)
+
+        // 3. Invalid syntax while typing keeps last valid rendered output and surfaces error message.
+        mock.failSourcesContaining = "BROKEN"
+        mermaidView.codeTextView.string = "flowchart TD\n    BROKEN -->"
+        mermaidView.textDidChange(Notification(name: NSText.didChangeNotification, object: mermaidView.codeTextView))
+
+        let errored = await waitUntil(timeoutSeconds: 2) {
+            mermaidView.latestErrorMessage != nil
+        }
+        XCTAssertTrue(errored)
+        XCTAssertNotNil(mermaidView.lastValidOutput, "Last valid diagram must stay visible (dimmed) during syntax error")
+        XCTAssertTrue(mermaidView.latestErrorMessage?.contains("第 2 行") == true)
+
+        // Fixing syntax clears error and refreshes preview.
+        mock.failSourcesContaining = nil
+        mermaidView.codeTextView.string = "flowchart TD\n    A[更新] --> B[完成]"
+        mermaidView.textDidChange(Notification(name: NSText.didChangeNotification, object: mermaidView.codeTextView))
+
+        let recovered = await waitUntil(timeoutSeconds: 2) {
+            mermaidView.latestErrorMessage == nil && mermaidView.rawSource.contains("更新")
+        }
+        XCTAssertTrue(recovered)
+
+        // 4. Esc collapses edit mode back to view mode (diagram selected).
+        mermaidView.cancelOperation(nil)
+        XCTAssertFalse(mermaidView.isEditingSource)
+        XCTAssertTrue(mermaidView.isDiagramSelected)
+
+        // 5. Find match inside Mermaid source auto-expands edit mode and highlights match.
+        host.showFindBar(nil)
+        host.updateFindQuery("更新")
+        XCTAssertTrue(mermaidView.isEditingSource)
+        XCTAssertEqual(mermaidView.findMatchRanges.count, 1)
+        host.dismissFindBar(nil)
+
+        // 6. Export PNG fills theme background (non-transparent pixel at corner) and SVG strips javascript: URI.
+        let pngData = try XCTUnwrap(mermaidView.makeExportPNGData())
+        let pngImage = try XCTUnwrap(NSBitmapImageRep(data: pngData))
+        let cornerColor = try XCTUnwrap(pngImage.colorAt(x: 2, y: 2))
+        XCTAssertGreaterThan(cornerColor.alphaComponent, 0.95, "Exported PNG must have opaque theme background fill")
+
+        let exportedSVG = try XCTUnwrap(mermaidView.makeExportSVGString())
+        XCTAssertFalse(exportedSVG.lowercased().contains("javascript:"))
+
+        // 7. Two-way language switching: Mermaid -> Swift swaps to CodeBlockView; Undo restores MermaidBlockView.
+        mermaidView.selectLanguage("swift")
+        XCTAssertEqual(host.mermaidBlockViews.count, 0)
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+        XCTAssertEqual(host.codeBlockViews[0].language, "swift")
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(host.mermaidBlockViews.count, 1)
+        XCTAssertEqual(host.codeBlockViews.count, 0)
+
+        // Switch Swift -> Mermaid via CodeBlockView language selector.
+        host.mermaidBlockViews[0].selectLanguage("swift")
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+        host.codeBlockViews[0].selectLanguage("mermaid")
+        XCTAssertEqual(host.mermaidBlockViews.count, 1)
+        XCTAssertEqual(host.codeBlockViews.count, 0)
+
+        // 8. Pressing Delete while selected in View mode removes the Mermaid block cleanly.
+        let currentMermaid = host.mermaidBlockViews[0]
+        currentMermaid.setEditingSource(false, focusEditor: false, notifyHeight: false)
+        currentMermaid.selectDiagram()
+        currentMermaid.diagramSurfaceView.deleteBackward(nil)
+        XCTAssertEqual(host.mermaidBlockViews.count, 0)
+        XCTAssertEqual(session.blocks.map(\.plainText), ["正文段落"])
+    }
+
+    func testSharedWebKitMermaidRendererRendersEndToEndSanitizesSVGAndReclaimsIdleWebView() async throws {
+        // Ensure bundled mermaid.min.js is packaged into Leaf.app/Contents/Resources
+        let scriptURL = Bundle.main.url(forResource: "mermaid.min", withExtension: "js")
+        XCTAssertNotNil(scriptURL, "mermaid.min.js must be bundled in Leaf.app Resources")
+
+        let renderer = SharedWebKitMermaidRenderer(idleTeardownDelay: .milliseconds(400))
+        defer { renderer.teardownNow() }
+        XCTAssertFalse(renderer.hasActiveWebView, "WebView must stay unallocated before first Mermaid render")
+
+        let appearance = NSAppearance(named: .darkAqua) ?? NSAppearance.currentDrawing()
+        let midnightTokens = MermaidThemeTokens.from(palette: LeafTheme.palette(for: .midnight), appearance: appearance)
+
+        // 1. Real Flowchart + CJK render
+        let flowOutput = try await renderer.render(
+            source: "flowchart TD\n    A[开始] --> B{判断}\n    B -->|是| C[完成]",
+            theme: midnightTokens,
+            scale: 2.0,
+            preferredWidth: 720
+        )
+        XCTAssertGreaterThan(flowOutput.logicalSize.width, 80)
+        XCTAssertGreaterThan(flowOutput.logicalSize.height, 80)
+        XCTAssertTrue(flowOutput.svg.contains("<svg"))
+        XCTAssertTrue(renderer.hasActiveWebView)
+
+        // 2. Real syntax error throws structured MermaidRenderError.syntaxError
+        do {
+            _ = try await renderer.render(
+                source: "flowchart TD\n    A[坏语法] -->",
+                theme: midnightTokens,
+                scale: 2.0,
+                preferredWidth: 720
+            )
+            XCTFail("Expected syntax error for incomplete Mermaid diagram")
+        } catch let err as MermaidRenderError {
+            if case .syntaxError(let msg, _) = err {
+                XCTAssertFalse(msg.isEmpty)
+            } else {
+                XCTFail("Expected MermaidRenderError.syntaxError, got \(err)")
+            }
+        }
+
+        // 3. SVG sanitization removes script tags, event handlers, and javascript: hrefs
+        let dirtySVG = "<svg><script>alert(1)</script><a onclick=\"bad()\" href=\"javascript:alert(2)\">x</a></svg>"
+        let cleanSVG = renderer.sanitizedSVG(from: dirtySVG)
+        XCTAssertFalse(cleanSVG.contains("<script"))
+        XCTAssertFalse(cleanSVG.contains("onclick"))
+        XCTAssertFalse(cleanSVG.lowercased().contains("javascript:"))
+
+        // 4. Idle teardown automatically releases WKWebView after grace period
+        let tornDown = await waitUntil(timeoutSeconds: 3.0) {
+            !renderer.hasActiveWebView
+        }
+        XCTAssertTrue(tornDown, "Shared WKWebView should automatically tear down after idle timeout")
+    }
 }

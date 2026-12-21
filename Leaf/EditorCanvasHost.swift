@@ -38,6 +38,7 @@ internal final class FlippedCanvasDocumentView: NSView {
 final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     let session: EditorSession
     let imagePipeline: ImageAssetPipeline
+    let mermaidRenderer: any MermaidRendering
     let appearanceStore: AppearanceSettingsStore
     var onUserEdit: (() -> Void)?
     var onUndoRedoApplied: (() -> Void)?
@@ -131,6 +132,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
     var flowTextViews: [FlowTextView] { mountedViewsInOrder(as: FlowTextView.self) }
     var codeBlockViews: [CodeBlockView] { mountedViewsInOrder(as: CodeBlockView.self) }
+    var mermaidBlockViews: [MermaidBlockView] { mountedViewsInOrder(as: MermaidBlockView.self) }
     var htmlBlockViews: [HTMLBlockView] { mountedViewsInOrder(as: HTMLBlockView.self) }
     var thematicBreakViews: [ThematicBreakView] { mountedViewsInOrder(as: ThematicBreakView.self) }
     var tableBlockViews: [TableBlockView] { mountedViewsInOrder(as: TableBlockView.self) }
@@ -144,10 +146,10 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         if session.mode == .source {
             return sourceEditorView.textView
         }
-        // Prefer the first Flow Segment when the document opens with a rendered HTML header block
-        // so opening a document with a top HTML header keeps the header in preview mode.
+        // Prefer the first Flow Segment when the document opens with a rendered HTML header
+        // or Mermaid diagram block so opening a document keeps it in preview mode.
         if let firstItem = canvasItems.first,
-           mountedViews[firstItem.id] is HTMLBlockView,
+           (mountedViews[firstItem.id] is HTMLBlockView || mountedViews[firstItem.id] is MermaidBlockView),
            let firstFlow = flowTextViews.first {
             return firstFlow
         }
@@ -179,11 +181,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     init(
         session: EditorSession,
         imagePipeline: ImageAssetPipeline = ImageAssetPipeline(),
+        mermaidRenderer: any MermaidRendering = SharedWebKitMermaidRenderer.shared,
         appearanceStore: AppearanceSettingsStore = .shared,
         onUserEdit: (() -> Void)? = nil
     ) {
         self.session = session
         self.imagePipeline = imagePipeline
+        self.mermaidRenderer = mermaidRenderer
         self.appearanceStore = appearanceStore
         self.onUserEdit = onUserEdit
         super.init(frame: NSRect(x: 0, y: 0, width: 880, height: 680))
@@ -221,6 +225,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 imageView.teardownForRemoval()
             } else if let htmlView = view as? HTMLBlockView {
                 htmlView.teardownForRemoval()
+            } else if let mermaidView = view as? MermaidBlockView {
+                mermaidView.teardownForRemoval()
             }
             view.removeFromSuperview()
         }
@@ -694,6 +700,17 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                         upper = selection.focus.utf16Offset
                     }
                     htmlView.restoreSelection(utf16Range: lower..<upper, makeFirstResponder: makeFirstResponder)
+                } else if let mermaidView = mounted as? MermaidBlockView {
+                    let lower: Int
+                    let upper: Int
+                    if selection.anchor.blockID == block.id {
+                        lower = min(selection.anchor.utf16Offset, selection.focus.utf16Offset)
+                        upper = max(selection.anchor.utf16Offset, selection.focus.utf16Offset)
+                    } else {
+                        lower = selection.focus.utf16Offset
+                        upper = selection.focus.utf16Offset
+                    }
+                    mermaidView.restoreSelection(utf16Range: lower..<upper, makeFirstResponder: makeFirstResponder)
                 } else if makeFirstResponder, let heavyView = mounted as? HeavyBlockViewProtocol {
                     heavyView.focusFromAbove()
                 }
@@ -754,6 +771,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             imageView.teardownForRemoval()
         } else if let htmlView = view as? HTMLBlockView {
             htmlView.teardownForRemoval()
+        } else if let mermaidView = view as? MermaidBlockView {
+            mermaidView.teardownForRemoval()
         }
         view.removeFromSuperview()
     }
@@ -852,6 +871,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 }
                 return 24 + max(34, gridHeight) + 2
             case .codeBlock:
+                if block.isMermaidCodeBlock {
+                    return 220
+                }
                 let lineHeight = CGFloat(editorPreferences.codeBlockLineHeight)
                 let lineCount = max(1, block.plainText.split(separator: "\n", omittingEmptySubsequences: false).count)
                 return max(lineHeight + 20, ceil(CGFloat(lineCount) * lineHeight) + 20)
@@ -1042,7 +1064,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                         }
                         (existing as? FlowTextView)?.apply(segment: segment, caretPosition: targetCaret)
                     case .heavyBlock(let block):
-                        (existing as? HeavyBlockViewProtocol)?.update(with: block)
+                        if !mountedHeavyViewMatchesBlockKind(existing, block: block) {
+                            unmountView(forID: item.id)
+                        } else {
+                            (existing as? HeavyBlockViewProtocol)?.update(with: block)
+                        }
                     }
                     cachedMeasuredHeights.removeValue(forKey: item.id)
                 }
@@ -1366,6 +1392,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             return hrView
 
         case .codeBlock:
+            if block.isMermaidCodeBlock {
+                return makeMermaidBlockView(for: block)
+            }
             let codeView = CodeBlockView(block: block)
             codeView.onCodeChanged = { [weak self] blockID, code in
                 guard let self else { return }
@@ -1374,8 +1403,16 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             }
             codeView.onLanguageChanged = { [weak self] blockID, language in
                 guard let self else { return }
+                let savedOffset = (self.mountedViews[blockID.rawValue] as? CodeBlockView)?.codeTextView.selectedRange().location ?? 0
                 self.session.setCodeBlockLanguage(language, at: blockID)
-                self.onUserEdit?()
+                if SyntaxLanguage.isMermaidIdentifier(language) {
+                    self.unmountView(forID: blockID.rawValue)
+                    self.reloadFromSession(
+                        caretPosition: DocumentPosition(blockID: blockID, utf16Offset: savedOffset),
+                        animated: true
+                    )
+                }
+                self.notifyDocumentDidMutate()
             }
             codeView.onDeleteBlock = { [weak self] blockID in
                 self?.deleteHeavyBlock(blockID)
@@ -1645,6 +1682,92 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         case .paragraph, .heading, .blockquote, .listItem, .htmlComment, .rawMarkdown:
             return nil
         }
+    }
+
+    private func mountedHeavyViewMatchesBlockKind(_ view: NSView, block: Block) -> Bool {
+        switch block.kind {
+        case .codeBlock:
+            return block.isMermaidCodeBlock ? (view is MermaidBlockView) : (view is CodeBlockView)
+        case .thematicBreak:
+            return view is ThematicBreakView
+        case .table:
+            return view is TableBlockView
+        case .image:
+            return view is ImageBlockView
+        case .htmlBlock:
+            return view is HTMLBlockView
+        default:
+            return true
+        }
+    }
+
+    private func makeMermaidBlockView(for block: Block) -> MermaidBlockView {
+        let mermaidView = MermaidBlockView(block: block, renderer: mermaidRenderer)
+        mermaidView.backingScaleProvider = { [weak self] in
+            if let override = self?.imageBackingScaleOverride {
+                return override
+            }
+            return self?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        }
+        mermaidView.onCodeChanged = { [weak self] blockID, code in
+            guard let self else { return }
+            self.session.updateCodeBlock(at: blockID, code: code)
+            self.notifyDocumentDidMutate()
+        }
+        mermaidView.onLanguageChanged = { [weak self] blockID, language in
+            guard let self else { return }
+            let savedOffset = (self.mountedViews[blockID.rawValue] as? MermaidBlockView)?.codeTextView.selectedRange().location ?? 0
+            self.session.setCodeBlockLanguage(language, at: blockID)
+            if !SyntaxLanguage.isMermaidIdentifier(language) {
+                self.unmountView(forID: blockID.rawValue)
+                self.reloadFromSession(
+                    caretPosition: DocumentPosition(blockID: blockID, utf16Offset: savedOffset),
+                    animated: true
+                )
+            }
+            self.notifyDocumentDidMutate()
+        }
+        mermaidView.onDeleteBlock = { [weak self] blockID in
+            self?.deleteHeavyBlock(blockID)
+        }
+        mermaidView.onExitBelow = { [weak self] blockID in
+            self?.exitHeavyBlockBelow(blockID)
+        }
+        mermaidView.onNavigateOut = { [weak self] blockID, direction in
+            self?.navigate(fromItemID: blockID.rawValue, direction: direction) ?? false
+        }
+        mermaidView.onFocusGained = { [weak self] blockID in
+            guard let self, !self.isRestoringResponder else { return }
+            if let mv = self.mountedViews[blockID.rawValue] as? MermaidBlockView, mv.isEditingSource {
+                self.syncCodeBlockSelection(blockID: blockID, range: mv.codeTextView.selectedRange())
+            } else {
+                self.session.setSelection(.collapsed(at: DocumentPosition(blockID: blockID, utf16Offset: 0)))
+                self.syncSelectionHighlights()
+                self.syncActiveOutlineHeadingFromSelection()
+            }
+        }
+        mermaidView.onSelectionChanged = { [weak self] blockID, range in
+            guard let self, !self.isRestoringResponder else { return }
+            self.syncCodeBlockSelection(blockID: blockID, range: range)
+        }
+        mermaidView.onComposingChanged = { [weak self] composing in
+            self?.session.setComposing(composing)
+        }
+        mermaidView.onHeightChanged = { [weak self] animated in
+            self?.layoutCanvasItems(animated: animated, newlyInserted: [])
+        }
+        mermaidView.codeTextView.onDirectionalSelectionSync = { [weak self] anchor, focus in
+            guard let self, !self.isRestoringResponder else { return }
+            self.session.setSelection(
+                DocumentSelection(
+                    anchor: DocumentPosition(blockID: block.id, utf16Offset: anchor),
+                    focus: DocumentPosition(blockID: block.id, utf16Offset: focus)
+                )
+            )
+        }
+        mermaidView.selectionCoordinator = self
+        mermaidView.applyAppearance(palette: themePalette, preferences: editorPreferences)
+        return mermaidView
     }
 
     private func syncCodeBlockSelection(blockID: BlockID, range: NSRange) {
@@ -2251,7 +2374,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     let endOffset = (block.plainText as NSString).length
                     session.setSelection(.collapsed(at: DocumentPosition(blockID: block.id, utf16Offset: endOffset)))
                 }
-                if !(heavyView is CodeBlockView) && !(heavyView is HTMLBlockView) {
+                if !(heavyView is CodeBlockView) && !(heavyView is HTMLBlockView) && !(heavyView is MermaidBlockView) {
                     ensureDocumentRectVisible(view.frame)
                 }
             }
@@ -2296,6 +2419,13 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     } else if let htmlView = mounted as? HTMLBlockView {
                         if window != nil && (forceResponderTransfer || window?.firstResponder !== htmlView.htmlTextView) {
                             htmlView.restoreSelection(
+                                utf16Range: position.utf16Offset..<position.utf16Offset,
+                                makeFirstResponder: true
+                            )
+                        }
+                    } else if let mermaidView = mounted as? MermaidBlockView {
+                        if window != nil && (forceResponderTransfer || window?.firstResponder !== mermaidView.codeTextView) {
+                            mermaidView.restoreSelection(
                                 utf16Range: position.utf16Offset..<position.utf16Offset,
                                 makeFirstResponder: true
                             )

@@ -32,6 +32,10 @@
 		A100001C0000000000000001 /* SmoothCaretController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001C0000000000000001 /* SmoothCaretController.swift */; };
 		A100001D0000000000000001 /* PreferencesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001D0000000000000001 /* PreferencesView.swift */; };
 		A100001E0000000000000001 /* HTMLBlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001E0000000000000001 /* HTMLBlockView.swift */; };
+		A10000200000000000000001 /* MermaidRenderEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000200000000000000001 /* MermaidRenderEngine.swift */; };
+		A10000210000000000000001 /* MermaidBlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000210000000000000001 /* MermaidBlockView.swift */; };
+		A10000220000000000000001 /* MermaidZoomViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000220000000000000001 /* MermaidZoomViewer.swift */; };
+		A10000230000000000000001 /* mermaid.min.js in Resources */ = {isa = PBXBuildFile; fileRef = A20000230000000000000001 /* mermaid.min.js */; };
 		A100001F0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A200001F0000000000000001 /* Assets.xcassets */; };
 		A10000070000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000020000000000000001 /* LeafCore */; };
 		A10000080000000000000001 /* LeafIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* LeafIntegrationTests.swift */; };
@@ -74,6 +78,10 @@
 		A200001C0000000000000001 /* SmoothCaretController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmoothCaretController.swift; sourceTree = "<group>"; };
 		A200001D0000000000000001 /* PreferencesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreferencesView.swift; sourceTree = "<group>"; };
 		A200001E0000000000000001 /* HTMLBlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTMLBlockView.swift; sourceTree = "<group>"; };
+		A20000200000000000000001 /* MermaidRenderEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MermaidRenderEngine.swift; sourceTree = "<group>"; };
+		A20000210000000000000001 /* MermaidBlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MermaidBlockView.swift; sourceTree = "<group>"; };
+		A20000220000000000000001 /* MermaidZoomViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MermaidZoomViewer.swift; sourceTree = "<group>"; };
+		A20000230000000000000001 /* mermaid.min.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Resources/mermaid.min.js; sourceTree = "<group>"; };
 		A200001F0000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A20000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000080000000000000001 /* LeafIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafIntegrationTests.swift; sourceTree = "<group>"; };
@@ -137,6 +145,10 @@
 				A200001C0000000000000001 /* SmoothCaretController.swift */,
 				A200001D0000000000000001 /* PreferencesView.swift */,
 				A200001E0000000000000001 /* HTMLBlockView.swift */,
+				A20000200000000000000001 /* MermaidRenderEngine.swift */,
+				A20000210000000000000001 /* MermaidBlockView.swift */,
+				A20000220000000000000001 /* MermaidZoomViewer.swift */,
+				A20000230000000000000001 /* mermaid.min.js */,
 				A200001F0000000000000001 /* Assets.xcassets */,
 				A20000060000000000000001 /* FileSystemAssetStore.swift */,
 				A20000070000000000000001 /* Info.plist */,
@@ -252,6 +264,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A100001F0000000000000001 /* Assets.xcassets in Resources */,
+				A10000230000000000000001 /* mermaid.min.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -293,6 +306,9 @@
 				A100001C0000000000000001 /* SmoothCaretController.swift in Sources */,
 				A100001D0000000000000001 /* PreferencesView.swift in Sources */,
 				A100001E0000000000000001 /* HTMLBlockView.swift in Sources */,
+				A10000200000000000000001 /* MermaidRenderEngine.swift in Sources */,
+				A10000210000000000000001 /* MermaidBlockView.swift in Sources */,
+				A10000220000000000000001 /* MermaidZoomViewer.swift in Sources */,
 				A10000060000000000000001 /* FileSystemAssetStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

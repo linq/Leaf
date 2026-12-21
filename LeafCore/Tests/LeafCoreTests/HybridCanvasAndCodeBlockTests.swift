@@ -341,6 +341,15 @@ struct HybridCanvasAndCodeBlockTests {
             ]),
             ("markdown", "# Heading\n\nUse **bold** and `code` with [link](https://leaf.app)", [
                 ("# Heading", .keyword), ("**bold**", .attribute), ("`code`", .string)
+            ]),
+            ("mermaid", "%%{init: {'theme': 'forest'}}%%\n%% comment\nflowchart TD\n    A[\"开始\"] --> B\n    subgraph 渲染\n        B --> C\n    end", [
+                ("%%{init: {'theme': 'forest'}}%%", .attribute),
+                ("%% comment", .comment),
+                ("flowchart", .keyword),
+                ("TD", .keyword),
+                ("\"开始\"", .string),
+                ("subgraph", .keyword),
+                ("end", .keyword)
             ])
         ]
 
@@ -373,5 +382,36 @@ struct HybridCanvasAndCodeBlockTests {
                 #expect(matched, "Expected \(sample.lang) token '\(expectedText)' as \(expectedKind)")
             }
         }
+    }
+
+    @Test("Mermaid fenced code block identification is case-insensitive, supports language switching, and preserves untouched Markdown")
+    func mermaidCodeBlockDetectionAndRoundTrip() {
+        #expect(SyntaxLanguage.resolve("mermaid") == .mermaid)
+        #expect(SyntaxLanguage.resolve("MERMAID") == .mermaid)
+        #expect(SyntaxLanguage.resolve("Mermaid title=demo") == .mermaid)
+        #expect(SyntaxLanguage.isMermaidIdentifier("mermaid"))
+        #expect(SyntaxLanguage.isMermaidIdentifier("Mermaid"))
+        #expect(!SyntaxLanguage.isMermaidIdentifier("mmd"))
+        #expect(!SyntaxLanguage.isMermaidIdentifier("swift"))
+
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        let original = "Intro\n\n```Mermaid\nflowchart TD\n    A --> B\n```\n\nTail *kept*\n"
+        session.load(markdown: original)
+
+        #expect(session.blocks.count == 3)
+        #expect(session.blocks[1].isMermaidCodeBlock)
+        #expect(session.blocks[1].kind == .codeBlock(language: "Mermaid"))
+        #expect(session.serializeMarkdown() == original)
+
+        // Switching language away from Mermaid and back keeps dirty serialization clean while siblings remain untouched
+        let blockID = session.blocks[1].id
+        session.setCodeBlockLanguage("swift", at: blockID)
+        #expect(!session.blocks[1].isMermaidCodeBlock)
+        #expect(session.blocks[2].isDirty == false)
+
+        session.setCodeBlockLanguage("mermaid", at: blockID)
+        #expect(session.blocks[1].isMermaidCodeBlock)
+        #expect(session.serializeMarkdown().contains("```mermaid\nflowchart TD\n    A --> B\n```"))
+        #expect(session.serializeMarkdown().hasSuffix("\n\nTail *kept*\n"))
     }
 }
