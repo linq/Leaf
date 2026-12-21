@@ -5114,6 +5114,183 @@ final class LeafIntegrationTests: XCTestCase {
         return condition()
     }
 
+    func testOpeningCleanMarkdownDocumentRecordsOpenRecent() async throws {
+        let controller = LeafDocumentController()
+
+        // A blank untitled document must not add an entry to Open Recent.
+        let recentBeforeBlank = controller.recentDocumentURLs
+        let blank = try XCTUnwrap(try controller.openUntitledDocumentAndDisplay(false) as? LeafDocument)
+        defer { if controller.documents.contains(blank) { blank.close() } }
+        XCTAssertEqual(controller.recentDocumentURLs, recentBeforeBlank)
+
+        // Opening a Markdown file without editing it must still record it in Open Recent
+        // even while AppKit registration is deferred.
+        let fileURL = tempDirectory.appendingPathComponent("recent-check.md").standardizedFileURL
+        try "# Recent Check".write(to: fileURL, atomically: true, encoding: .utf8)
+        let (opened, _) = try await controller.openDocument(withContentsOf: fileURL, display: false)
+        XCTAssertFalse(opened.isDocumentEdited)
+        let targetPath = fileURL.resolvingSymlinksInPath()
+        XCTAssertTrue(
+            controller.recentDocumentURLs.contains { $0.standardizedFileURL.resolvingSymlinksInPath() == targetPath },
+            "Expected clean opened Markdown document to appear in recentDocumentURLs, got: \(controller.recentDocumentURLs)"
+        )
+        opened.close()
+
+        // Closing the clean document without editing must keep it in Open Recent.
+        XCTAssertTrue(
+            controller.recentDocumentURLs.contains { $0.standardizedFileURL.resolvingSymlinksInPath() == targetPath }
+        )
+
+        // Also verify the shared controller and File -> Open Recent menu receive the entry.
+        let shared = NSDocumentController.shared
+        let (sharedDoc, _) = try await shared.openDocument(withContentsOf: fileURL, display: true)
+        defer { sharedDoc.close() }
+        XCTAssertTrue(
+            shared.recentDocumentURLs.contains { $0.standardizedFileURL.resolvingSymlinksInPath() == targetPath }
+        )
+
+        let fileMenu = try XCTUnwrap(
+            NSApplication.shared.mainMenu?.items.first(where: { $0.submenu?.title == "File" })?.submenu
+        )
+        let recentMenu = try XCTUnwrap(
+            fileMenu.items.first(where: { $0.title == "Open Recent" })?.submenu
+        )
+        if let delegate = recentMenu.delegate {
+            typealias UpdateMenuFn = @convention(c) (AnyObject, Selector, NSMenu, NSEvent?, UInt64) -> Void
+            let sel = Selector(("updateMenu:withEvent:withFlags:"))
+            if let imp = class_getMethodImplementation(type(of: delegate), sel) {
+                unsafeBitCast(imp, to: UpdateMenuFn.self)(delegate, sel, recentMenu, nil, 0)
+            }
+        }
+        XCTAssertTrue(
+            recentMenu.items.contains { $0.title == fileURL.lastPathComponent && $0.isEnabled },
+            "Expected File -> Open Recent to list \(fileURL.lastPathComponent), got: \(recentMenu.items.map(\.title))"
+        )
+    }
+
+    func testSVGImagesLocalAndRemoteDecodeAtRetinaScaleAndRespectPixelBudget() async throws {
+        let diagramSVG = Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <svg width="811" height="501" viewBox="0 0 811 501" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect width="811" height="501" rx="16" fill="#F2F2F2"/>
+            <path d="M40 420 L760 80" stroke="#1A1A1A" stroke-width="6"/>
+        </svg>
+        """.utf8)
+        let badgeSVG = Data("""
+        <svg viewBox="0 0 90 20" xmlns="http://www.w3.org/2000/svg">
+            <rect width="90" height="20" fill="#2EA043"/>
+        </svg>
+        """.utf8)
+        let hugeSVG = Data("""
+        <svg width="20000" height="10000" xmlns="http://www.w3.org/2000/svg">
+            <rect width="20000" height="10000" fill="#5533CC"/>
+        </svg>
+        """.utf8)
+        let emptySVG = Data("""
+        <svg width="0" height="0" xmlns="http://www.w3.org/2000/svg"></svg>
+        """.utf8)
+
+        // 1. Direct downsampler checks: 1x, 2x Retina, small badge (not upscaled), huge SVG (pixel budget), invalid/empty SVG.
+        let decoded1x = try ImageIODownsampler.downsample(
+            data: diagramSVG,
+            targetPixelWidth: 648,
+            maxPixelHeight: 560,
+            backingScale: 1.0
+        )
+        XCTAssertEqual(decoded1x.decodedPixelSize, CGSize(width: 648, height: 400))
+        XCTAssertEqual(decoded1x.intrinsicPixelSize, CGSize(width: 811, height: 501))
+
+        let decoded2x = try ImageIODownsampler.downsample(
+            data: diagramSVG,
+            targetPixelWidth: 1296,
+            maxPixelHeight: 1120,
+            backingScale: 2.0
+        )
+        XCTAssertGreaterThan(decoded2x.decodedPixelSize.width, 811)
+        XCTAssertLessThanOrEqual(decoded2x.memoryBytes, 3 * 1024 * 1024 + 65_536)
+        XCTAssertEqual(decoded2x.intrinsicPixelSize, CGSize(width: 1622, height: 1002))
+
+        let badge2x = try ImageIODownsampler.downsample(
+            data: badgeSVG,
+            targetPixelWidth: 1296,
+            maxPixelHeight: 1120,
+            backingScale: 2.0
+        )
+        XCTAssertEqual(badge2x.decodedPixelSize, CGSize(width: 180, height: 40))
+
+        let hugeDecoded = try ImageIODownsampler.downsample(
+            data: hugeSVG,
+            targetPixelWidth: 1296,
+            maxPixelHeight: 1120,
+            backingScale: 2.0
+        )
+        XCTAssertLessThanOrEqual(hugeDecoded.memoryBytes, 3 * 1024 * 1024 + 65_536)
+
+        XCTAssertThrowsError(try ImageIODownsampler.downsample(
+            data: emptySVG,
+            targetPixelWidth: 400,
+            maxPixelHeight: 400
+        )) { error in
+            XCTAssertEqual(error as? ImageAssetError, .decodeFailed)
+        }
+        XCTAssertThrowsError(try ImageIODownsampler.downsample(
+            data: Data("<html><body>Not an image</body></html>".utf8),
+            targetPixelWidth: 400,
+            maxPixelHeight: 400
+        )) { error in
+            XCTAssertEqual(error as? ImageAssetError, .decodeFailed)
+        }
+
+        // 2. End-to-end EditorCanvasHost loading both local and remote SVG images at 2x Retina.
+        let docDir = tempDirectory.appendingPathComponent("svg-doc", isDirectory: true)
+        let assetsDir = docDir.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+        try diagramSVG.write(to: assetsDir.appendingPathComponent("local-chart.svg"))
+
+        let docURL = docDir.appendingPathComponent("mindset.md")
+        let markdown = """
+        ![Remote SVG](https://cdn.example.com/chart.svg)
+
+        ![Local SVG](assets/local-chart.svg)
+        """ + "\n"
+        try markdown.write(to: docURL, atomically: true, encoding: .utf8)
+
+        let pipeline = ImageAssetPipeline(maxMemoryBytes: 8 * 1024 * 1024) { url in
+            if url.lastPathComponent == "chart.svg" {
+                return diagramSVG
+            }
+            throw ImageAssetError.httpError(404)
+        }
+
+        let session = EditorSession(assetStore: FileSystemAssetStore(), documentURL: docURL)
+        session.load(markdown: markdown, documentURL: docURL)
+
+        let host = EditorCanvasHost(session: session, imagePipeline: pipeline)
+        host.imageBackingScaleOverride = 2.0
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 800)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(host.imageBlockViews.count, 2)
+        let loaded = await waitUntil(timeoutSeconds: 5) {
+            host.imageBlockViews.allSatisfy {
+                if case .loaded = $0.loadState { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(loaded, "Expected both SVG images to load; states: \(host.imageBlockViews.map(\.loadState))")
+        for view in host.imageBlockViews {
+            XCTAssertNotNil(view.renderedCGImage)
+            // Content width is 760 - 112 = 648pt; an 811x501 SVG at 2x Retina should display at full 648pt width (~401pt tall), not shrunk to 405pt.
+            let requiredHeight = view.computeRequiredHeight(forWidth: 648)
+            XCTAssertGreaterThan(requiredHeight, 380)
+        }
+    }
+
+    func testAppBundleAllowsCleartextHTTPImageLoading() {
+        let ats = Bundle.main.object(forInfoDictionaryKey: "NSAppTransportSecurity") as? [String: Any]
+        XCTAssertEqual(ats?["NSAllowsArbitraryLoads"] as? Bool, true)
+    }
+
     // MARK: - Mermaid Rendering, Interaction, Language Switching & Export
 
     @MainActor

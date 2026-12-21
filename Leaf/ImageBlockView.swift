@@ -450,13 +450,15 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
         lastRequestedPixelWidth = pixelBounds.width
         lastRequestedPixelHeight = pixelBounds.height
         let docURL = documentURLProvider()
+        let backingScale = resolvedBackingScale()
 
         // Synchronous zero-flicker cache fast path.
         if let cached = pipeline.cachedImage(
             source: source,
             documentURL: docURL,
             targetPixelWidth: pixelBounds.width,
-            maxPixelHeight: pixelBounds.height
+            maxPixelHeight: pixelBounds.height,
+            backingScale: backingScale
         ) {
             cancelPendingLoad()
             applyLoadedImage(cached)
@@ -477,7 +479,8 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
                     assetStore: assetStore,
                     documentURL: docURL,
                     targetPixelWidth: pixelBounds.width,
-                    maxPixelHeight: pixelBounds.height
+                    maxPixelHeight: pixelBounds.height,
+                    backingScale: backingScale
                 )
                 guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
                 self.loadTask = nil
@@ -511,7 +514,8 @@ final class ImageBlockView: NSView, HeavyBlockViewProtocol {
             source: source,
             documentURL: documentURLProvider(),
             targetPixelWidth: pixelBounds.width,
-            maxPixelHeight: pixelBounds.height
+            maxPixelHeight: pixelBounds.height,
+            backingScale: resolvedBackingScale()
         ) {
             decodedImage = cached
             imageLayer.contents = cached.cgImage

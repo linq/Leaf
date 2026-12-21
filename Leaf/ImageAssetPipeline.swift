@@ -36,6 +36,21 @@ struct ImageCacheKey: Hashable, Sendable {
     let documentDirectoryPath: String?
     let maxPixelWidth: Int
     let maxPixelHeight: Int
+    let backingScalePercent: Int
+
+    init(
+        source: String,
+        documentDirectoryPath: String?,
+        maxPixelWidth: Int,
+        maxPixelHeight: Int,
+        backingScalePercent: Int = 100
+    ) {
+        self.source = source
+        self.documentDirectoryPath = documentDirectoryPath
+        self.maxPixelWidth = maxPixelWidth
+        self.maxPixelHeight = maxPixelHeight
+        self.backingScalePercent = backingScalePercent
+    }
 }
 
 final class DecodedImage: @unchecked Sendable {
@@ -58,12 +73,18 @@ final class DecodedImage: @unchecked Sendable {
 }
 
 /// Decodes local and remote image bytes via ImageIO directly into display-sized bitmaps
-/// without retaining full-resolution uncompressed pixel buffers in memory.
+/// (with native AppKit SVG rasterization fallback) without retaining full-resolution uncompressed
+/// pixel buffers in memory.
 enum ImageIODownsampler {
+    // ImageIO and Core Animation can each hold a copy of a preview.
+    // Budget ~3 MiB of RGBA pixels per copy, independent of Retina scale.
+    private static let maxDecodedPixelBudget = 3 * 1024 * 1024 / 4
+
     static func downsample(
         data: Data,
         targetPixelWidth: Int,
-        maxPixelHeight: Int
+        maxPixelHeight: Int,
+        backingScale: CGFloat = 1.0
     ) throws -> DecodedImage {
         try autoreleasepool {
             let clampedWidth = max(1, targetPixelWidth)
@@ -71,45 +92,152 @@ enum ImageIODownsampler {
             let sourceOptions: [CFString: Any] = [
                 kCGImageSourceShouldCache: false
             ]
-            guard let imageSource = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
-                throw ImageAssetError.decodeFailed
+            if let imageSource = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
+               CGImageSourceGetCount(imageSource) > 0 {
+                let intrinsicSize = inspectIntrinsicPixelSize(from: imageSource)
+                let maxThumbnailEdge = computeThumbnailMaxPixelSize(
+                    intrinsicSize: intrinsicSize,
+                    targetPixelWidth: clampedWidth,
+                    maxPixelHeight: clampedHeight
+                )
+
+                let thumbnailOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxThumbnailEdge
+                ]
+
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(
+                    imageSource,
+                    0,
+                    thumbnailOptions as CFDictionary
+                ) {
+                    let decodedSize = CGSize(width: cgImage.width, height: cgImage.height)
+                    let resolvedIntrinsic = (intrinsicSize.width > 0 && intrinsicSize.height > 0)
+                        ? intrinsicSize
+                        : decodedSize
+                    let memoryBytes = max(1, cgImage.bytesPerRow * cgImage.height)
+
+                    return DecodedImage(
+                        cgImage: cgImage,
+                        intrinsicPixelSize: resolvedIntrinsic,
+                        decodedPixelSize: decodedSize,
+                        memoryBytes: memoryBytes
+                    )
+                }
             }
 
-            let intrinsicSize = inspectIntrinsicPixelSize(from: imageSource)
-            let maxThumbnailEdge = computeThumbnailMaxPixelSize(
-                intrinsicSize: intrinsicSize,
+            if let svgDecoded = rasterizeSVG(
+                data: data,
                 targetPixelWidth: clampedWidth,
-                maxPixelHeight: clampedHeight
-            )
-
-            let thumbnailOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxThumbnailEdge
-            ]
-
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
-                imageSource,
-                0,
-                thumbnailOptions as CFDictionary
-            ) else {
-                throw ImageAssetError.decodeFailed
+                maxPixelHeight: clampedHeight,
+                backingScale: backingScale
+            ) {
+                return svgDecoded
             }
 
-            let decodedSize = CGSize(width: cgImage.width, height: cgImage.height)
-            let resolvedIntrinsic = (intrinsicSize.width > 0 && intrinsicSize.height > 0)
-                ? intrinsicSize
-                : decodedSize
-            let memoryBytes = max(1, cgImage.bytesPerRow * cgImage.height)
-
-            return DecodedImage(
-                cgImage: cgImage,
-                intrinsicPixelSize: resolvedIntrinsic,
-                decodedPixelSize: decodedSize,
-                memoryBytes: memoryBytes
-            )
+            throw ImageAssetError.decodeFailed
         }
+    }
+
+    private static func looksLikeSVG(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        var start = data.startIndex
+        if data.count >= 3,
+           data[start] == 0xEF,
+           data[data.index(after: start)] == 0xBB,
+           data[data.index(start, offsetBy: 2)] == 0xBF {
+            start = data.index(start, offsetBy: 3)
+        }
+        while start < data.endIndex {
+            let byte = data[start]
+            if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D {
+                start = data.index(after: start)
+            } else {
+                break
+            }
+        }
+        guard start < data.endIndex, data[start] == 0x3C else {
+            return false
+        }
+        let scanCount = min(65_536, data.distance(from: start, to: data.endIndex))
+        let scanEnd = data.index(start, offsetBy: scanCount)
+        let prefix = String(decoding: data[start..<scanEnd], as: UTF8.self)
+        return prefix.range(of: "<svg", options: .caseInsensitive) != nil
+    }
+
+    private static func rasterizeSVG(
+        data: Data,
+        targetPixelWidth: Int,
+        maxPixelHeight: Int,
+        backingScale: CGFloat
+    ) -> DecodedImage? {
+        guard looksLikeSVG(data),
+              let image = NSImage(data: data),
+              !image.representations.isEmpty else {
+            return nil
+        }
+
+        let logicalSize = image.size
+        guard logicalSize.width.isFinite,
+              logicalSize.height.isFinite,
+              logicalSize.width > 0,
+              logicalSize.height > 0 else {
+            return nil
+        }
+
+        let effectiveScale = max(1.0, backingScale)
+        let intrinsicPixelSize = CGSize(
+            width: logicalSize.width * effectiveScale,
+            height: logicalSize.height * effectiveScale
+        )
+
+        let widthRatio = Double(targetPixelWidth) / intrinsicPixelSize.width
+        let heightRatio = Double(maxPixelHeight) / intrinsicPixelSize.height
+        let budgetRatio = sqrt(Double(maxDecodedPixelBudget) / (intrinsicPixelSize.width * intrinsicPixelSize.height))
+        let fitScale = min(1.0, widthRatio, heightRatio, budgetRatio)
+        let pixelWidth = min(targetPixelWidth, max(1, Int((intrinsicPixelSize.width * fitScale).rounded())))
+        let pixelHeight = min(maxPixelHeight, max(1, Int((intrinsicPixelSize.height * fitScale).rounded())))
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        context.interpolationQuality = .high
+        let previousContext = NSGraphicsContext.current
+        let graphicsContext = NSGraphicsContext(cgContext: context, flipped: false)
+        NSGraphicsContext.current = graphicsContext
+        defer { NSGraphicsContext.current = previousContext }
+
+        image.draw(
+            in: NSRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight),
+            from: .zero,
+            operation: .copy,
+            fraction: 1.0
+        )
+
+        guard let cgImage = context.makeImage() else {
+            return nil
+        }
+
+        let decodedSize = CGSize(width: cgImage.width, height: cgImage.height)
+        let memoryBytes = max(1, cgImage.bytesPerRow * cgImage.height)
+        return DecodedImage(
+            cgImage: cgImage,
+            intrinsicPixelSize: intrinsicPixelSize,
+            decodedPixelSize: decodedSize,
+            memoryBytes: memoryBytes
+        )
     }
 
     private static func inspectIntrinsicPixelSize(from source: CGImageSource) -> CGSize {
@@ -139,13 +267,10 @@ enum ImageIODownsampler {
         // without ever upscaling beyond intrinsic pixels (scale <= 1.0).
         let widthRatio = Double(targetPixelWidth) / intrinsicSize.width
         let heightRatio = Double(maxPixelHeight) / intrinsicSize.height
-        // ImageIO and Core Animation can each hold a copy of a preview.
-        // Budget ~3 MiB of RGBA pixels per copy, independent of Retina scale.
-        let pixelBudget = 3 * 1024 * 1024 / 4
         let longest = max(intrinsicSize.width, intrinsicSize.height)
         let shortest = min(intrinsicSize.width, intrinsicSize.height)
         let displayEdge = ceil(longest * min(1.0, widthRatio, heightRatio))
-        let budgetEdge = floor(sqrt(CGFloat(pixelBudget) * longest / shortest))
+        let budgetEdge = floor(sqrt(CGFloat(maxDecodedPixelBudget) * longest / shortest))
         return max(1, Int(min(displayEdge, budgetEdge)))
     }
 }
@@ -365,17 +490,20 @@ final class ImageAssetPipeline: @unchecked Sendable {
         source: String,
         documentURL: URL?,
         targetPixelWidth: Int,
-        maxPixelHeight: Int
+        maxPixelHeight: Int,
+        backingScale: CGFloat = 1.0
     ) -> ImageCacheKey {
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let dirPath = ImageData.isRemoteSource(trimmed)
             ? nil
             : documentURL?.deletingLastPathComponent().standardizedFileURL.path
+        let scalePercent = max(100, Int((max(1.0, backingScale) * 100).rounded()))
         return ImageCacheKey(
             source: trimmed,
             documentDirectoryPath: dirPath,
             maxPixelWidth: max(1, targetPixelWidth),
-            maxPixelHeight: max(1, maxPixelHeight)
+            maxPixelHeight: max(1, maxPixelHeight),
+            backingScalePercent: scalePercent
         )
     }
 
@@ -383,13 +511,15 @@ final class ImageAssetPipeline: @unchecked Sendable {
         source: String,
         documentURL: URL?,
         targetPixelWidth: Int,
-        maxPixelHeight: Int
+        maxPixelHeight: Int,
+        backingScale: CGFloat = 1.0
     ) -> DecodedImage? {
         let key = cacheKey(
             source: source,
             documentURL: documentURL,
             targetPixelWidth: targetPixelWidth,
-            maxPixelHeight: maxPixelHeight
+            maxPixelHeight: maxPixelHeight,
+            backingScale: backingScale
         )
         return cache.image(for: key)
     }
@@ -399,7 +529,8 @@ final class ImageAssetPipeline: @unchecked Sendable {
         assetStore: any AssetStore,
         documentURL: URL?,
         targetPixelWidth: Int,
-        maxPixelHeight: Int
+        maxPixelHeight: Int,
+        backingScale: CGFloat = 1.0
     ) async throws -> DecodedImage {
         try Task.checkCancellation()
 
@@ -410,11 +541,13 @@ final class ImageAssetPipeline: @unchecked Sendable {
 
         let clampedWidth = max(1, targetPixelWidth)
         let clampedHeight = max(1, maxPixelHeight)
+        let effectiveBackingScale = max(1.0, backingScale)
         let key = cacheKey(
             source: trimmed,
             documentURL: documentURL,
             targetPixelWidth: clampedWidth,
-            maxPixelHeight: clampedHeight
+            maxPixelHeight: clampedHeight,
+            backingScale: effectiveBackingScale
         )
         if let cached = cache.image(for: key) {
             return cached
@@ -449,7 +582,8 @@ final class ImageAssetPipeline: @unchecked Sendable {
                     return try ImageIODownsampler.downsample(
                         data: rawData,
                         targetPixelWidth: clampedWidth,
-                        maxPixelHeight: clampedHeight
+                        maxPixelHeight: clampedHeight,
+                        backingScale: effectiveBackingScale
                     )
                 }
                 await decodeGate.release()
@@ -485,7 +619,8 @@ final class ImageAssetPipeline: @unchecked Sendable {
                         return try ImageIODownsampler.downsample(
                             data: rawData,
                             targetPixelWidth: clampedWidth,
-                            maxPixelHeight: clampedHeight
+                            maxPixelHeight: clampedHeight,
+                            backingScale: effectiveBackingScale
                         )
                     }
                 }

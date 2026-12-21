@@ -954,7 +954,8 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
                     assetStore: self.assetStore,
                     documentURL: documentURL,
                     targetPixelWidth: maxPixelWidth,
-                    maxPixelHeight: maxPixelHeight
+                    maxPixelHeight: maxPixelHeight,
+                    backingScale: scale
                 )
                 guard !Task.isCancelled else { return }
                 entry.decodedImage = decoded

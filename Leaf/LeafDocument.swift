@@ -489,6 +489,9 @@ final class LeafDocumentController: NSDocumentController {
         if defersRegistration, let leaf = document as? LeafDocument, !leaf.isDocumentEdited {
             guard !pending.contains(leaf) else { return }
             pending.append(leaf)
+            if leaf.fileURL != nil {
+                noteNewRecentDocument(leaf)
+            }
         } else {
             super.addDocument(document)
         }
