@@ -20,6 +20,14 @@ final class SourceModeTextView: NSTextView {
         }
     }
 
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        if hasMarkedText() {
+            onComposingChanged?(false)
+        }
+        super.insertText(string, replacementRange: replacementRange)
+        onComposingChanged?(hasMarkedText())
+    }
+
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
         if MarkdownFileDrop.containsMarkdownFile(sender.draggingPasteboard) {
             return .copy

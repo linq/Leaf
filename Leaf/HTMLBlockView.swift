@@ -45,7 +45,11 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     private var isHovered = false
     private var hoverTrackingArea: NSTrackingArea?
 
+    static let editHeaderStripHeight: CGFloat = 24
+    let editHeaderStripHeight: CGFloat = HTMLBlockView.editHeaderStripHeight
+
     let htmlToggleButton = NSButton(title: "HTML", target: nil, action: nil)
+    let editorBoxView: NSView = FlippedHTMLPreviewContainer()
     let htmlTextView: CodeEditorTextView
     private let previewContainer = FlippedHTMLPreviewContainer()
 
@@ -255,7 +259,7 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         guard totalLen > 0,
               let lm = htmlTextView.layoutManager,
               let tc = htmlTextView.textContainer else {
-            return NSRect(x: htmlTextView.frame.minX, y: 10, width: max(20, htmlTextView.frame.width), height: codeLineHeight)
+            return NSRect(x: htmlTextView.frame.minX, y: editHeaderStripHeight + 10, width: max(20, htmlTextView.frame.width), height: codeLineHeight)
         }
         lm.ensureLayout(for: tc)
         let lower = max(0, min(range.lowerBound, totalLen))
@@ -365,9 +369,9 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             if let lm = htmlTextView.layoutManager, let tc = htmlTextView.textContainer {
                 lm.ensureLayout(for: tc)
                 let usedHeight = lm.usedRect(for: tc).height
-                return max(codeLineHeight + 24, ceil(max(usedHeight, codeLineHeight)) + 28)
+                return editHeaderStripHeight + max(codeLineHeight + 24, ceil(max(usedHeight, codeLineHeight)) + 28)
             }
-            return 56
+            return editHeaderStripHeight + 56
         }
 
         let insetX: CGFloat = usesSubtlePanelFrame ? 12 : 0
@@ -385,16 +389,31 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         return max(32, ceil(y + insetY))
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if isEditingSource {
+            let localPoint = convert(point, from: superview)
+            if localPoint.y < editHeaderStripHeight {
+                if !htmlToggleButton.isHidden && htmlToggleButton.frame.contains(localPoint) {
+                    return super.hitTest(point)
+                }
+                return nil
+            }
+        }
+        return super.hitTest(point)
+    }
+
     override func layout() {
         super.layout()
         let w = bounds.width
 
         htmlToggleButton.sizeToFit()
         let badgeWidth = max(44, ceil(htmlToggleButton.frame.width) + 10)
-        htmlToggleButton.frame = NSRect(x: max(4, w - badgeWidth - 6), y: 5, width: badgeWidth, height: 20)
 
         if isEditingSource {
-            htmlTextView.frame = NSRect(x: 4, y: 4, width: max(120, w - 8), height: max(32, bounds.height - 8))
+            htmlToggleButton.frame = NSRect(x: max(4, w - badgeWidth), y: 2, width: badgeWidth, height: 20)
+            let boxHeight = max(32, bounds.height - editHeaderStripHeight)
+            editorBoxView.frame = NSRect(x: 0, y: editHeaderStripHeight, width: w, height: boxHeight)
+            htmlTextView.frame = NSRect(x: 4, y: 4, width: max(120, w - 8), height: max(24, boxHeight - 8))
             htmlTextView.textContainer?.containerSize = NSSize(
                 width: max(120, htmlTextView.frame.width - 16),
                 height: CGFloat.greatestFiniteMagnitude
@@ -402,6 +421,7 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             return
         }
 
+        htmlToggleButton.frame = NSRect(x: max(4, w - badgeWidth - 6), y: 5, width: badgeWidth, height: 20)
         previewContainer.frame = bounds
         let insetX: CGFloat = usesSubtlePanelFrame ? 12 : 0
         let insetY: CGFloat = usesSubtlePanelFrame ? 10 : 4
@@ -585,6 +605,11 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         }
         addSubview(previewContainer)
 
+        editorBoxView.wantsLayer = true
+        editorBoxView.layer?.cornerRadius = 3
+        editorBoxView.layer?.borderWidth = 1
+        addSubview(editorBoxView)
+
         htmlTextView.delegate = self
         htmlTextView.isRichText = false
         htmlTextView.isEditable = true
@@ -629,7 +654,7 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             guard let self, !self.isApplyingHighlight else { return }
             self.commitHTMLIfChanged(self.htmlTextView.string)
         }
-        addSubview(htmlTextView)
+        editorBoxView.addSubview(htmlTextView)
 
         htmlToggleButton.bezelStyle = .recessed
         htmlToggleButton.controlSize = .mini
@@ -646,6 +671,7 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
 
     private func updateModeVisibility() {
         previewContainer.isHidden = isEditingSource
+        editorBoxView.isHidden = !isEditingSource
         htmlTextView.isHidden = !isEditingSource
         let showBadge = isEditingSource || isHovered || usesSubtlePanelFrame
         htmlToggleButton.isHidden = !showBadge
@@ -654,7 +680,14 @@ final class HTMLBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
 
     private func applyAppearanceColors() {
         let isHighlighted = crossBlockSelectionHighlight != .none
-        if isHighlighted {
+        if isEditingSource {
+            layer?.borderWidth = 0
+            layer?.borderColor = NSColor.clear.cgColor
+            layer?.backgroundColor = NSColor.clear.cgColor
+            editorBoxView.layer?.borderWidth = isHighlighted ? 1.5 : 1.0
+            editorBoxView.layer?.borderColor = (isHighlighted ? themePalette.accent : themePalette.codeBlockBorder).cgColor
+            editorBoxView.layer?.backgroundColor = themePalette.htmlPanelBackground.cgColor
+        } else if isHighlighted {
             layer?.borderWidth = 1.5
             layer?.borderColor = themePalette.accent.cgColor
             layer?.backgroundColor = themePalette.htmlPanelBackground.cgColor

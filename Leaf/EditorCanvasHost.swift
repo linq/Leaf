@@ -394,7 +394,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 if isAnyTextViewComposing() || session.isComposing {
                     return true
                 }
-                selectAllDocument()
+                if let codeEditor = firstResponderView as? CodeEditorTextView {
+                    codeEditor.selectAll(nil)
+                } else {
+                    selectAllDocument()
+                }
                 return true
             }
             if event.isCommandShiftV {
@@ -876,7 +880,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 }
                 let lineHeight = CGFloat(editorPreferences.codeBlockLineHeight)
                 let lineCount = max(1, block.plainText.split(separator: "\n", omittingEmptySubsequences: false).count)
-                return max(lineHeight + 20, ceil(CGFloat(lineCount) * lineHeight) + 20)
+                return CodeBlockView.headerStripHeight + max(lineHeight + 20, ceil(CGFloat(lineCount) * lineHeight) + 20)
             case .image:
                 return 192
             case .htmlBlock:
@@ -966,7 +970,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             created = makeHeavyBlockView(for: block)
         }
         guard let view = created else { return nil }
-        documentContainer.addSubview(view)
+        if let index = canvasItems.firstIndex(where: { $0.id == item.id }) {
+            addMountedSubview(view, forItemAt: index, in: canvasItems)
+        } else {
+            documentContainer.addSubview(view)
+        }
         mountedViews[item.id] = view
 
         let (_, contentWidth) = currentContentWidth()
@@ -1050,7 +1058,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let pinned = virtualize ? pinnedItemIDs(for: newItems, caretPosition: caretPosition) : []
 
         var newlyInserted: [NSView] = []
-        var estimatedY = topPadding
+        var estimatedY = initialTopY(for: newItems)
         var estimatedHeights: [(item: CanvasItem, height: CGFloat)] = []
         estimatedHeights.reserveCapacity(newItems.count)
 
@@ -1104,7 +1112,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                         created = makeHeavyBlockView(for: block)
                     }
                     if let view = created {
-                        documentContainer.addSubview(view)
+                        addMountedSubview(view, forItemAt: idx, in: newItems)
                         mountedViews[item.id] = view
                         newlyInserted.append(view)
                         finalHeight = measureMountedViewHeight(view, forWidth: contentWidth)
@@ -2299,7 +2307,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         return (data, coord)
     }
 
-    private func exitHeavyBlockBelow(_ blockID: BlockID) {
+    internal func exitHeavyBlockBelow(_ blockID: BlockID) {
         let caret = session.exitHeavyBlockBelow(at: blockID)
         reloadFromSession(caretPosition: caret, animated: true)
         notifyDocumentDidMutate()
@@ -2465,7 +2473,47 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         return result
     }
 
+    private func initialTopY(for items: [CanvasItem]) -> CGFloat {
+        if case .heavyBlock(let firstBlock) = items.first,
+           case .codeBlock = firstBlock.kind,
+           !firstBlock.isMermaidCodeBlock {
+            return max(6, topPadding - CodeBlockView.headerStripHeight)
+        }
+        return topPadding
+    }
+
+    private func addMountedSubview(_ view: NSView, forItemAt index: Int, in items: [CanvasItem]) {
+        if index > 0 {
+            for prevIdx in stride(from: index - 1, through: 0, by: -1) {
+                if let prevView = mountedViews[items[prevIdx].id], prevView.superview === documentContainer {
+                    documentContainer.addSubview(view, positioned: .above, relativeTo: prevView)
+                    return
+                }
+            }
+        }
+        if index + 1 < items.count {
+            for nextIdx in (index + 1)..<items.count {
+                if let nextView = mountedViews[items[nextIdx].id], nextView.superview === documentContainer {
+                    documentContainer.addSubview(view, positioned: .below, relativeTo: nextView)
+                    return
+                }
+            }
+        }
+        documentContainer.addSubview(view)
+    }
+
     private func interItemGap(between previous: CanvasItem, and next: CanvasItem) -> CGFloat {
+        // CodeBlockView reserves a 24pt transparent strip above its box for its floating header pill.
+        // Overlap above the box so the visible code block top border keeps the exact same margin
+        // below preceding content while hitTest passes clicks through when hidden.
+        if case .heavyBlock(let nextBlock) = next,
+           case .codeBlock = nextBlock.kind,
+           !nextBlock.isMermaidCodeBlock {
+            if case .heavyBlock(let prevBlock) = previous, case .thematicBreak = prevBlock.kind {
+                return 6 - CodeBlockView.headerStripHeight
+            }
+            return segmentGap - CodeBlockView.headerStripHeight
+        }
         // ThematicBreakView is 18pt tall (8pt top + 2pt bar + 8pt bottom).
         // With FlowTextView's 2pt vertical inset, a 6pt gap puts ~16pt above and below the 2pt line
         // (or ~8pt below an H1/H2 underline), matching Typora's 16px collapsed HR margin.
@@ -2521,7 +2569,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 }
             }
 
-            for item in canvasItems {
+            for (idx, item) in canvasItems.enumerated() {
                 guard mountedViews[item.id] == nil else { continue }
                 guard let frame = itemFrames[item.id] else { continue }
                 guard pinned.contains(item.id) || frame.intersects(mountRect) else { continue }
@@ -2534,7 +2582,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     created = makeHeavyBlockView(for: block)
                 }
                 guard let view = created else { continue }
-                documentContainer.addSubview(view)
+                addMountedSubview(view, forItemAt: idx, in: canvasItems)
                 mountedViews[item.id] = view
                 didMountOrUnmount = true
 
@@ -2565,7 +2613,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let visibleTop = scrollView.contentView.bounds.minY
 
         var aboveViewportDeltaY: CGFloat = 0
-        var y = topPadding
+        var y = initialTopY(for: canvasItems)
         var newFrames: [UUID: NSRect] = [:]
         newFrames.reserveCapacity(canvasItems.count)
 
@@ -2619,7 +2667,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let originX = floor((viewportWidth - contentWidth) / 2)
         let measured = precomputedHeights ?? computeItemHeights(forWidth: contentWidth)
 
-        var y = topPadding
+        var y = initialTopY(for: measured.map(\.item))
         var newFrames: [UUID: NSRect] = [:]
         newFrames.reserveCapacity(measured.count)
         var targetFrames: [(NSView, NSRect)] = []

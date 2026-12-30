@@ -4431,7 +4431,7 @@ final class LeafIntegrationTests: XCTestCase {
 
         // 15: Fenced JS code block defaults to clean reading state (3px radius, no line numbers, hidden controls).
         let codeView = try XCTUnwrap(host.codeBlockViews.first)
-        XCTAssertEqual(codeView.layer?.cornerRadius ?? 0, 3.0, accuracy: 0.1)
+        XCTAssertEqual(codeView.codeBoxView.layer?.cornerRadius ?? 0, 3.0, accuracy: 0.1)
         XCTAssertFalse(codeView.showLineNumbers)
         XCTAssertFalse(codeView.isControlsVisible)
 
@@ -5533,5 +5533,253 @@ final class LeafIntegrationTests: XCTestCase {
             !renderer.hasActiveWebView
         }
         XCTAssertTrue(tornDown, "Shared WKWebView should automatically tear down after idle timeout")
+    }
+
+    func testCodeMermaidAndHTMLHeaderControlsDoNotOccludeFirstLineText() throws {
+        // 1. Standalone code block at top of document: header sits above the box without clipping or overlapping text.
+        let topMarkdown = """
+        ```text
+        /pr 请基于当前分支相对于 main 的所有改动 (git diff main...HEAD), 结合 recon-integrity-bulk-triage 的 spec 和 tickets，生成完整的 PR 描述。
+        ```
+        """ + "\n"
+        let topSession = EditorSession(assetStore: InMemoryAssetStore())
+        topSession.load(markdown: topMarkdown)
+        let topWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 480),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let topHost = EditorCanvasHost(session: topSession)
+        topHost.frame = NSRect(x: 0, y: 0, width: 820, height: 480)
+        topWindow.contentView = topHost
+        topHost.layoutSubtreeIfNeeded()
+
+        let topCodeView = try XCTUnwrap(topHost.codeBlockViews.first)
+        XCTAssertGreaterThanOrEqual(topCodeView.frame.minY, 6.0)
+        XCTAssertTrue(topWindow.makeFirstResponder(topCodeView.codeTextView))
+        topCodeView.layoutSubtreeIfNeeded()
+        XCTAssertTrue(topCodeView.isControlsVisible)
+        XCTAssertLessThanOrEqual(topCodeView.languagePopup.frame.maxY, topCodeView.codeBoxView.frame.minY)
+        XCTAssertLessThanOrEqual(topCodeView.lineNumbersButton.frame.maxY, topCodeView.codeBoxView.frame.minY)
+
+        let firstLineRect = topCodeView.boundingRectInSelf(forUTF16Range: 0..<10)
+        XCTAssertFalse(
+            topCodeView.languagePopup.frame.intersects(firstLineRect),
+            "Code block language selector must not intersect first-line code text"
+        )
+        XCTAssertGreaterThanOrEqual(firstLineRect.minY, topCodeView.codeBoxView.frame.minY)
+
+        // Transparent header strip passes clicks through on the left, while hitting the visible controls on the right.
+        let leftStripPoint = NSPoint(x: topCodeView.frame.minX + 12, y: topCodeView.frame.minY + 8)
+        XCTAssertNil(topCodeView.hitTest(leftStripPoint))
+        let popupHitPoint = NSPoint(
+            x: topCodeView.frame.minX + topCodeView.languagePopup.frame.midX,
+            y: topCodeView.frame.minY + topCodeView.languagePopup.frame.midY
+        )
+        XCTAssertNotNil(topCodeView.hitTest(popupHitPoint))
+
+        // 2. Code block following a paragraph preserves the visible 12pt margin and keeps controls above the box.
+        let multiMarkdown = """
+        Preceding paragraph line.
+
+        ```swift
+        let longLine = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+        ```
+
+        ```mermaid
+        flowchart TD
+            A[Start] --> B[End]
+        ```
+
+        <div class="card"><p>Hello HTML block</p></div>
+        """ + "\n"
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: multiMarkdown)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 640),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let host = EditorCanvasHost(session: session)
+        host.frame = NSRect(x: 0, y: 0, width: 820, height: 640)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        let codeView = try XCTUnwrap(host.codeBlockViews.first)
+        let visibleCodeTopY = codeView.frame.minY + codeView.headerStripHeight
+        XCTAssertEqual(visibleCodeTopY - flowView.frame.maxY, 12.0, accuracy: 0.5)
+
+        // When hidden, clicking anywhere in the header strip passes through.
+        XCTAssertFalse(codeView.isControlsVisible)
+        let hiddenRightStripPoint = NSPoint(x: codeView.frame.maxX - 24, y: codeView.frame.minY + 8)
+        XCTAssertNil(codeView.hitTest(hiddenRightStripPoint))
+
+        // 3. Mermaid edit mode places its header controls strictly above editorBox.
+        let mermaidView = try XCTUnwrap(host.mermaidBlockViews.first)
+        mermaidView.setEditingSource(true, focusEditor: true, notifyHeight: true)
+        host.layoutSubtreeIfNeeded()
+        mermaidView.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(mermaidView.languagePopup.frame.maxY, mermaidView.editorBox.frame.minY)
+        let mermaidFirstLine = mermaidView.boundingRectInSelf(forUTF16Range: 0..<8)
+        XCTAssertFalse(mermaidView.languagePopup.frame.intersects(mermaidFirstLine))
+        let mermaidLeftStrip = NSPoint(x: mermaidView.frame.minX + 12, y: mermaidView.frame.minY + 8)
+        XCTAssertNil(mermaidView.hitTest(mermaidLeftStrip))
+
+        // 4. HTML edit mode places the HTML toggle badge strictly above editorBoxView.
+        let htmlView = try XCTUnwrap(host.htmlBlockViews.first)
+        htmlView.setEditingSource(true, focusEditor: true, notifyHeight: true)
+        host.layoutSubtreeIfNeeded()
+        htmlView.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(htmlView.htmlToggleButton.frame.maxY, htmlView.editorBoxView.frame.minY)
+        let htmlFirstLine = htmlView.boundingRectInSelf(forUTF16Range: 0..<8)
+        XCTAssertFalse(htmlView.htmlToggleButton.frame.intersects(htmlFirstLine))
+        let htmlLeftStrip = NSPoint(x: htmlView.frame.minX + 12, y: htmlView.frame.minY + 8)
+        XCTAssertNil(htmlView.hitTest(htmlLeftStrip))
+    }
+
+    func testCodeBlockIMECommitPreservesCmdACXVZAndTwoStageSelectAll() throws {
+        let markdown = """
+        Leading paragraph.
+
+        ```text
+        hello
+        ```
+
+        Trailing paragraph.
+        """ + "\n"
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 520),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let host = EditorCanvasHost(session: session)
+        let pb = NSPasteboard(name: NSPasteboard.Name("leaf.test.code-shortcuts.\(UUID().uuidString)"))
+        pb.clearContents()
+        host.clipboardPasteboard = pb
+        host.frame = NSRect(x: 0, y: 0, width: 820, height: 520)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+
+        let codeView = try XCTUnwrap(host.codeBlockViews.first)
+        XCTAssertTrue(window.makeFirstResponder(codeView.codeTextView))
+        codeView.codeTextView.setSelectedRange(NSRange(location: 5, length: 0))
+
+        // 1. Simulate real macOS Chinese IME composition + commit via insertText (without explicit unmarkText).
+        codeView.codeTextView.setMarkedText(
+            "nihao",
+            selectedRange: NSRange(location: 5, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(session.isComposing)
+        codeView.codeTextView.insertText(" 你好", replacementRange: codeView.codeTextView.markedRange())
+        XCTAssertFalse(codeView.codeTextView.hasMarkedText())
+        XCTAssertFalse(session.isComposing, "Committing IME text in CodeEditorTextView must clear session.isComposing")
+        XCTAssertEqual(codeView.codeTextView.string, "hello 你好")
+
+        // 2. First Cmd+A inside the code block selects all code inside that block (not the whole document).
+        let cmdA = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: 0
+        ))
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdA))
+        let expectedLen = ("hello 你好" as NSString).length
+        XCTAssertEqual(codeView.codeTextView.selectedRange(), NSRange(location: 0, length: expectedLen))
+        XCTAssertFalse(session.hasCrossBlockSelection)
+
+        // 3. Copy / Cut / Paste / Select All menu validation & actions work right after IME commit.
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        let cutItem = NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        let selectAllItem = NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        XCTAssertTrue(codeView.codeTextView.validateUserInterfaceItem(copyItem))
+        XCTAssertTrue(codeView.codeTextView.validateUserInterfaceItem(cutItem))
+        XCTAssertTrue(codeView.codeTextView.validateUserInterfaceItem(selectAllItem))
+
+        codeView.codeTextView.copy(nil)
+        let copied = try XCTUnwrap(pb.string(forType: .string))
+        XCTAssertTrue(copied.contains("hello 你好"))
+
+        // Partial selection copies exact raw code substring.
+        codeView.codeTextView.setSelectedRange(NSRange(location: 6, length: 2))
+        codeView.codeTextView.copy(nil)
+        XCTAssertEqual(pb.string(forType: .string), "你好")
+
+        // 4. Pressing Cmd+A twice expands from code-block selection to full-document selection.
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdA))
+        XCTAssertEqual(codeView.codeTextView.selectedRange(), NSRange(location: 0, length: expectedLen))
+        XCTAssertFalse(session.hasCrossBlockSelection)
+
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdA))
+        XCTAssertTrue(session.hasCrossBlockSelection)
+        XCTAssertEqual(host.flowTextViews[0].crossBlockSelectedRange, 0..<("Leading paragraph." as NSString).length)
+        XCTAssertEqual(host.flowTextViews[1].crossBlockSelectedRange, 0..<("Trailing paragraph." as NSString).length)
+    }
+
+    func testClickingBelowTrailingCodeBlockCreatesAndFocusesNewParagraphWhileDragStillSelects() throws {
+        let markdown = """
+        ```swift
+        let answer = 42
+        ```
+        """ + "\n"
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: markdown)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 520),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let host = EditorCanvasHost(session: session)
+        host.frame = NSRect(x: 0, y: 0, width: 820, height: 520)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+        XCTAssertEqual(host.flowTextViews.count, 0)
+        let codeView = host.codeBlockViews[0]
+
+        // 1. Dragging upward from empty space below the code block selects text instead of inserting a paragraph.
+        let belowPoint = NSPoint(x: codeView.frame.midX, y: codeView.frame.maxY + 40)
+        let insideCodePoint = NSPoint(x: codeView.frame.minX + 16, y: codeView.frame.maxY - 12)
+        host.beginDragSelection(atDocumentPoint: belowPoint, extending: false)
+        host.updateDragSelection(toDocumentPoint: insideCodePoint)
+        _ = host.endDragSelection()
+        XCTAssertEqual(host.flowTextViews.count, 0, "Dragging from below a trailing code block must not create an empty paragraph")
+        XCTAssertEqual(session.blocks.count, 1)
+
+        // 2. Simple click below the trailing code block inserts a new empty paragraph below and focuses it.
+        host.beginDragSelection(atDocumentPoint: belowPoint, extending: false)
+        _ = host.endDragSelection()
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(session.blocks.count, 2)
+        XCTAssertEqual(session.blocks[1].kind, .paragraph)
+        XCTAssertEqual(host.flowTextViews.count, 1)
+        let newFlow = host.flowTextViews[0]
+        XCTAssertTrue(window.firstResponder === newFlow)
+        XCTAssertEqual(newFlow.selectedRange(), NSRange(location: 0, length: 0))
+
+        // 3. Clicking below again does NOT add duplicate empty paragraphs.
+        let belowNewFlow = NSPoint(x: newFlow.frame.midX, y: newFlow.frame.maxY + 40)
+        host.beginDragSelection(atDocumentPoint: belowNewFlow, extending: false)
+        _ = host.endDragSelection()
+        XCTAssertEqual(session.blocks.count, 2)
+
+        // 4. User can immediately type in the newly created trailing paragraph.
+        newFlow.insertText("New line after code", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(session.blocks[1].plainText, "New line after code")
     }
 }

@@ -419,6 +419,9 @@ final class CodeEditorTextView: NSTextView {
     override func resignFirstResponder() -> Bool {
         let ok = super.resignFirstResponder()
         if ok {
+            if !hasMarkedText() {
+                onComposingChanged?(false)
+            }
             onFocusLost?()
         }
         return ok
@@ -426,6 +429,14 @@ final class CodeEditorTextView: NSTextView {
 
     override func selectAll(_ sender: Any?) {
         if let coordinator = selectionCoordinator {
+            if !coordinator.hasCanvasCrossSegmentSelection {
+                let totalLen = (string as NSString).length
+                let current = selectedRange()
+                if totalLen > 0 && (current.location != 0 || current.length != totalLen) {
+                    setSelectedRange(NSRange(location: 0, length: totalLen))
+                    return
+                }
+            }
             coordinator.selectAllDocument()
             return
         }
@@ -575,7 +586,11 @@ final class CodeEditorTextView: NSTextView {
             selectionCoordinator?.replaceCrossBlockSelection(with: text)
             return
         }
+        if hasMarkedText() {
+            onComposingChanged?(false)
+        }
         super.insertText(string, replacementRange: replacementRange)
+        onComposingChanged?(hasMarkedText())
     }
 
     override func keyDown(with event: NSEvent) {
@@ -791,7 +806,14 @@ final class CodeEditorTextView: NSTextView {
     }
 }
 
+private final class FlippedCodeBoxView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
+    static let headerStripHeight: CGFloat = 24
+    let headerStripHeight: CGFloat = CodeBlockView.headerStripHeight
+
     let blockID: BlockID
     private(set) var language: String
     private(set) var showLineNumbers: Bool = false
@@ -799,15 +821,19 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
     private(set) var findMatchRanges: [Range<Int>] = []
     private(set) var activeFindMatchRange: Range<Int>?
     private var isApplyingHighlight = false
-    private var isHovered = false
+    private var isPointerInBox = false
+    private var isPointerInHeader = false
+    private var isHovered: Bool { isPointerInBox || isPointerInHeader }
     private var isEditorFocused = false
-    private var hoverTrackingArea: NSTrackingArea?
+    private var boxTrackingArea: NSTrackingArea?
+    private var headerTrackingArea: NSTrackingArea?
 
     private var header: CodeBlockHeaderControls?
     /// Accessing a header control creates the header; internal code checks `header` instead so that code
     /// blocks nobody hovers or focuses never allocate controls.
     var languagePopup: NSPopUpButton { ensureHeader().languagePopup }
     var lineNumbersButton: NSButton { ensureHeader().lineNumbersButton }
+    let codeBoxView: NSView = FlippedCodeBoxView()
     private let gutterField = NSTextField(labelWithString: "1")
     let codeTextView: CodeEditorTextView
 
@@ -857,10 +883,14 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         storage.addLayoutManager(layoutManager)
         self.codeTextView = CodeEditorTextView(frame: .zero, textContainer: textContainer)
 
-        super.init(frame: NSRect(x: 0, y: 0, width: 680, height: 60))
+        super.init(frame: NSRect(x: 0, y: 0, width: 680, height: 60 + Self.headerStripHeight))
         wantsLayer = true
-        layer?.cornerRadius = 3
-        layer?.borderWidth = 1
+
+        codeBoxView.wantsLayer = true
+        codeBoxView.layer?.cornerRadius = 3
+        codeBoxView.layer?.borderWidth = 1
+        addSubview(codeBoxView)
+
         applyAppearanceColors()
 
         setupEditor(initialCode: block.plainText)
@@ -938,28 +968,74 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverTrackingArea {
-            removeTrackingArea(hoverTrackingArea)
+        if let boxTrackingArea {
+            removeTrackingArea(boxTrackingArea)
         }
-        let area = NSTrackingArea(
-            rect: bounds,
+        let boxRect = NSRect(
+            x: 0,
+            y: headerStripHeight,
+            width: bounds.width,
+            height: max(0, bounds.height - headerStripHeight)
+        )
+        let boxArea = NSTrackingArea(
+            rect: boxRect,
             options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
             owner: self,
-            userInfo: nil
+            userInfo: ["zone": "box"]
+        )
+        addTrackingArea(boxArea)
+        boxTrackingArea = boxArea
+        updateHeaderTrackingArea()
+    }
+
+    private func updateHeaderTrackingArea() {
+        if let headerTrackingArea {
+            removeTrackingArea(headerTrackingArea)
+            self.headerTrackingArea = nil
+        }
+        guard let header, !header.bar.isHidden && header.bar.alphaValue > 0.01 else { return }
+        let headerRect = NSRect(
+            x: header.bar.frame.minX,
+            y: 0,
+            width: header.bar.frame.width,
+            height: headerStripHeight + 2
+        )
+        let area = NSTrackingArea(
+            rect: headerRect,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: ["zone": "header"]
         )
         addTrackingArea(area)
-        hoverTrackingArea = area
+        headerTrackingArea = area
     }
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        isHovered = true
+        if let zone = event.trackingArea?.userInfo?["zone"] as? String {
+            if zone == "header" {
+                isPointerInHeader = true
+            } else {
+                isPointerInBox = true
+            }
+        } else {
+            isPointerInBox = true
+        }
         updateControlsVisibility()
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        isHovered = false
+        if let zone = event.trackingArea?.userInfo?["zone"] as? String {
+            if zone == "header" {
+                isPointerInHeader = false
+            } else {
+                isPointerInBox = false
+            }
+        } else {
+            isPointerInBox = false
+            isPointerInHeader = false
+        }
         updateControlsVisibility()
     }
 
@@ -967,7 +1043,9 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         let shouldShow = isHovered || isEditorFocused
         if shouldShow {
             NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(teardownHeaderIfIdle), object: nil)
-            setHeaderVisible(true, on: ensureHeader())
+            let controls = ensureHeader()
+            layoutHeader()
+            setHeaderVisible(true, on: controls)
         } else if let header {
             setHeaderVisible(false, on: header)
             // Release the controls a moment later, outside menu tracking, so an open language menu is never torn down.
@@ -980,6 +1058,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             view.isHidden = !visible
             view.alphaValue = visible ? 1.0 : 0.0
         }
+        updateHeaderTrackingArea()
     }
 
     @objc private func teardownHeaderIfIdle() {
@@ -988,6 +1067,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             view.removeFromSuperview()
         }
         self.header = nil
+        updateHeaderTrackingArea()
     }
 
     private func ensureHeader() -> CodeBlockHeaderControls {
@@ -997,29 +1077,31 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         let controls = CodeBlockHeaderControls()
         header = controls
         setupHeader(controls)
-        setHeaderVisible(isHovered || isEditorFocused, on: controls)
         layoutHeader()
+        setHeaderVisible(isHovered || isEditorFocused, on: controls)
         return controls
     }
 
     private func layoutHeader() {
         guard let header else { return }
         let w = bounds.width
+        let barHeight: CGFloat = 22
         let popupWidth: CGFloat = 108
-        header.languagePopup.frame = NSRect(x: max(8, w - popupWidth - 8), y: 5, width: popupWidth, height: 22)
+        header.languagePopup.frame = NSRect(x: max(4, w - popupWidth - 4), y: 0, width: popupWidth, height: barHeight)
 
         header.lineNumbersButton.sizeToFit()
-        let lnWidth = max(22, header.lineNumbersButton.frame.width + 6)
+        let lnWidth = max(22, ceil(header.lineNumbersButton.frame.width) + 6)
         header.lineNumbersButton.frame = NSRect(
-            x: max(8, header.languagePopup.frame.minX - lnWidth - 4),
-            y: 5,
+            x: max(4, header.languagePopup.frame.minX - lnWidth - 4),
+            y: 0,
             width: lnWidth,
-            height: 22
+            height: barHeight
         )
 
-        let pillMinX = header.lineNumbersButton.frame.minX - 4
-        let pillWidth = header.languagePopup.frame.maxX - pillMinX + 4
-        header.bar.frame = NSRect(x: pillMinX, y: 4, width: pillWidth, height: 24)
+        let pillMinX = max(0, header.lineNumbersButton.frame.minX - 4)
+        let pillWidth = min(w - pillMinX, header.languagePopup.frame.maxX - pillMinX + 4)
+        header.bar.frame = NSRect(x: pillMinX, y: 0, width: pillWidth, height: barHeight)
+        updateHeaderTrackingArea()
     }
 
     func computeRequiredHeight(forWidth width: CGFloat) -> CGFloat {
@@ -1029,25 +1111,38 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         if let lm = codeTextView.layoutManager, let tc = codeTextView.textContainer {
             lm.ensureLayout(for: tc)
             let usedHeight = lm.usedRect(for: tc).height
-            return max(codeLineHeight + verticalPadding * 2, ceil(max(usedHeight, codeLineHeight)) + verticalPadding * 2)
+            let boxHeight = max(codeLineHeight + verticalPadding * 2, ceil(max(usedHeight, codeLineHeight)) + verticalPadding * 2)
+            return headerStripHeight + boxHeight
         }
-        return 52
+        return headerStripHeight + 52
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPoint = convert(point, from: superview)
+        if localPoint.y < headerStripHeight {
+            if let header, !header.bar.isHidden && header.bar.alphaValue > 0.01 && header.bar.frame.contains(localPoint) {
+                return super.hitTest(point)
+            }
+            return nil
+        }
+        return super.hitTest(point)
     }
 
     override func layout() {
         super.layout()
         let w = bounds.width
 
-        // Floating lightweight language selector + line numbers toggle in top-right corner
+        // Floating lightweight language selector + line numbers toggle above top-right border
         layoutHeader()
 
         let gutterWidth: CGFloat = showLineNumbers ? 40 : 4
-        let editorHeight = max(32, bounds.height)
+        let boxHeight = max(32, bounds.height - headerStripHeight)
+        codeBoxView.frame = NSRect(x: 0, y: headerStripHeight, width: w, height: boxHeight)
         gutterField.isHidden = !showLineNumbers
         if showLineNumbers {
-            gutterField.frame = NSRect(x: 4, y: verticalPadding, width: gutterWidth - 12, height: max(20, editorHeight - verticalPadding * 2))
+            gutterField.frame = NSRect(x: 4, y: verticalPadding, width: gutterWidth - 12, height: max(20, boxHeight - verticalPadding * 2))
         }
-        codeTextView.frame = NSRect(x: gutterWidth, y: 0, width: max(120, w - gutterWidth - 4), height: editorHeight)
+        codeTextView.frame = NSRect(x: gutterWidth, y: 0, width: max(120, w - gutterWidth - 4), height: boxHeight)
         codeTextView.textContainer?.containerSize = NSSize(width: max(120, codeTextView.frame.width - 16), height: CGFloat.greatestFiniteMagnitude)
     }
 
@@ -1106,7 +1201,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         guard totalLen > 0,
               let lm = codeTextView.layoutManager,
               let tc = codeTextView.textContainer else {
-            return NSRect(x: codeTextView.frame.minX, y: verticalPadding, width: max(20, codeTextView.frame.width), height: codeLineHeight)
+            return NSRect(x: codeTextView.frame.minX, y: headerStripHeight + verticalPadding, width: max(20, codeTextView.frame.width), height: codeLineHeight)
         }
         lm.ensureLayout(for: tc)
         let lower = max(0, min(range.lowerBound, totalLen))
@@ -1215,13 +1310,13 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
 
     private func applyAppearanceColors() {
         let isHighlighted = crossBlockSelectionHighlight != .none
-        layer?.borderWidth = isHighlighted ? 1.5 : 1.0
-        layer?.borderColor = isHighlighted
+        codeBoxView.layer?.borderWidth = isHighlighted ? 1.5 : 1.0
+        codeBoxView.layer?.borderColor = isHighlighted
             ? themePalette.accent.cgColor
             : themePalette.codeBlockBorder.cgColor
-        layer?.backgroundColor = themePalette.codeBlockBackground.cgColor
+        codeBoxView.layer?.backgroundColor = themePalette.codeBlockBackground.cgColor
         if let header {
-            header.bar.layer?.backgroundColor = themePalette.codeBlockBackground.withAlphaComponent(0.92).cgColor
+            header.bar.layer?.backgroundColor = themePalette.codeBlockBackground.withAlphaComponent(0.96).cgColor
             header.bar.layer?.borderColor = themePalette.codeBlockBorder.cgColor
             header.lineNumbersButton.contentTintColor = showLineNumbers ? themePalette.accent : themePalette.secondaryText
         }
@@ -1232,9 +1327,9 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         let languagePopup = controls.languagePopup
         let lineNumbersButton = controls.lineNumbersButton
         headerBar.wantsLayer = true
-        headerBar.layer?.cornerRadius = 4
+        headerBar.layer?.cornerRadius = 5
         headerBar.layer?.borderWidth = 0.75
-        headerBar.layer?.backgroundColor = themePalette.codeBlockBackground.withAlphaComponent(0.92).cgColor
+        headerBar.layer?.backgroundColor = themePalette.codeBlockBackground.withAlphaComponent(0.96).cgColor
         headerBar.layer?.borderColor = themePalette.codeBlockBorder.cgColor
         addSubview(headerBar)
 
@@ -1290,7 +1385,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
         gutterField.alignment = .right
         gutterField.isSelectable = false
         gutterField.maximumNumberOfLines = 0
-        addSubview(gutterField)
+        codeBoxView.addSubview(gutterField)
 
         codeTextView.delegate = self
         codeTextView.isRichText = false
@@ -1336,7 +1431,7 @@ final class CodeBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate {
             guard let self, !self.isApplyingHighlight else { return }
             self.commitCodeIfChanged(self.codeTextView.string)
         }
-        addSubview(codeTextView)
+        codeBoxView.addSubview(codeTextView)
 
         lastCommittedCode = initialCode
         applyHighlightedText(initialCode, preservingSelection: false)

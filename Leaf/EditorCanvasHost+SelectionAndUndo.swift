@@ -6,6 +6,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         let startDocumentPoint: NSPoint
         let anchorPosition: DocumentPosition
         let startedInTableCell: (blockID: BlockID, coordinate: TableCellCoordinate, offset: Int)?
+        var pendingTrailingParagraphAfterBlockID: BlockID?
         var didDrag: Bool
     }
 
@@ -176,6 +177,12 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
 
     func validateClipboardMenuAction(_ action: Selector?) -> Bool? {
         guard let action else { return nil }
+        if action == #selector(NSText.selectAll(_:)) {
+            if session.mode == .source {
+                return !sourceEditorView.textView.hasMarkedText()
+            }
+            return !session.isComposing && !isAnyTextViewComposing()
+        }
         if action == #selector(NSText.copy(_:)) || action == #selector(NSText.cut(_:)) {
             if session.mode == .source {
                 return !sourceEditorView.textView.hasMarkedText()
@@ -357,6 +364,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
                     startDocumentPoint: docPoint,
                     anchorPosition: DocumentPosition(blockID: cellHit.blockID, utf16Offset: 0),
                     startedInTableCell: (cellHit.blockID, cellHit.coordinate, anchorOffset),
+                    pendingTrailingParagraphAfterBlockID: nil,
                     didDrag: true
                 )
                 return
@@ -368,7 +376,19 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
                 startDocumentPoint: docPoint,
                 anchorPosition: session.selection?.anchor ?? targetPos,
                 startedInTableCell: nil,
+                pendingTrailingParagraphAfterBlockID: nil,
                 didDrag: true
+            )
+            return
+        }
+
+        if let trailingBlockID = trailingHeavyBlockID(aboveDocumentPoint: docPoint) {
+            activeDragSelection = DragSelectionSession(
+                startDocumentPoint: docPoint,
+                anchorPosition: targetPos,
+                startedInTableCell: nil,
+                pendingTrailingParagraphAfterBlockID: trailingBlockID,
+                didDrag: false
             )
             return
         }
@@ -378,6 +398,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
                 startDocumentPoint: docPoint,
                 anchorPosition: DocumentPosition(blockID: cellHit.blockID, utf16Offset: 0),
                 startedInTableCell: cellHit,
+                pendingTrailingParagraphAfterBlockID: nil,
                 didDrag: false
             )
             session.setTableCellSelection(
@@ -395,10 +416,21 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
             startDocumentPoint: docPoint,
             anchorPosition: targetPos,
             startedInTableCell: nil,
+            pendingTrailingParagraphAfterBlockID: nil,
             didDrag: false
         )
         session.setSelection(.collapsed(at: targetPos))
         applySessionSelectionToRenderedViews(makeFirstResponder: true)
+    }
+
+    private func trailingHeavyBlockID(aboveDocumentPoint docPoint: NSPoint) -> BlockID? {
+        guard let lastItem = canvasItems.last,
+              case .heavyBlock(let lastBlock) = lastItem,
+              let lastFrame = mountedViews[lastItem.id]?.frame ?? itemFrames[lastItem.id],
+              docPoint.y > lastFrame.maxY else {
+            return nil
+        }
+        return lastBlock.id
     }
 
     /// Updates the active mouse drag selection to `docPoint` in `documentContainer` coordinates.
@@ -406,6 +438,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         guard var drag = activeDragSelection else { return }
         if hypot(docPoint.x - drag.startDocumentPoint.x, docPoint.y - drag.startDocumentPoint.y) > 2.0 {
             drag.didDrag = true
+            drag.pendingTrailingParagraphAfterBlockID = nil
             activeDragSelection = drag
         }
 
@@ -461,8 +494,15 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
     /// Finishes the active drag selection and returns `true` when it was a simple click (no drag).
     @discardableResult
     func endDragSelection() -> Bool {
+        let pendingTrailingBlockID = (activeDragSelection?.didDrag == false)
+            ? activeDragSelection?.pendingTrailingParagraphAfterBlockID
+            : nil
         let wasSimpleClick = !(activeDragSelection?.didDrag ?? false)
         activeDragSelection = nil
+        if let trailingBlockID = pendingTrailingBlockID {
+            exitHeavyBlockBelow(trailingBlockID)
+            return true
+        }
         if session.usesCanvasCrossSegmentHighlight {
             applySessionSelectionToRenderedViews(makeFirstResponder: true)
         }

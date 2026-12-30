@@ -4,6 +4,10 @@ import LeafCore
 import QuartzCore
 import UniformTypeIdentifiers
 
+private final class FlippedMermaidEditorBoxView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// Native AppKit Heavy Block view for fenced `mermaid` code blocks.
 /// - View mode (default): shows the rendered diagram seamlessly on the canvas.
 ///   Single-click selects the whole block (Delete removes, Enter edits); double-click or hover Edit opens source editing.
@@ -64,7 +68,9 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
     private var activeZoomViewer: MermaidZoomViewerController?
 
     // Edit-mode subviews
-    private let editorBox = NSView()
+    static let editHeaderStripHeight: CGFloat = 24
+    let editHeaderStripHeight: CGFloat = MermaidBlockView.editHeaderStripHeight
+    let editorBox: NSView = FlippedMermaidEditorBoxView()
     private let gutterField = NSTextField(labelWithString: "1")
     let codeTextView: CodeEditorTextView
     private var editHeader: MermaidEditHeaderControls?
@@ -252,7 +258,7 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
         guard totalLen > 0,
               let lm = codeTextView.layoutManager,
               let tc = codeTextView.textContainer else {
-            return NSRect(x: codeTextView.frame.minX, y: editorVerticalPadding, width: max(20, codeTextView.frame.width), height: codeLineHeight)
+            return NSRect(x: codeTextView.frame.minX, y: editHeaderStripHeight + editorVerticalPadding, width: max(20, codeTextView.frame.width), height: codeLineHeight)
         }
         lm.ensureLayout(for: tc)
         let lower = max(0, min(range.lowerBound, totalLen))
@@ -451,11 +457,24 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
         if !isEditingSource {
             return max(48, previewHeight)
         }
-        let editorHeight = computeEditorBoxHeight(forWidth: targetWidth)
+        let editorSectionHeight = editHeaderStripHeight + computeEditorBoxHeight(forWidth: targetWidth)
         if previewHeight > 0 {
-            return ceil(editorHeight + editorPreviewGap + previewHeight)
+            return ceil(editorSectionHeight + editorPreviewGap + previewHeight)
         }
-        return ceil(editorHeight)
+        return ceil(editorSectionHeight)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if isEditingSource {
+            let localPoint = convert(point, from: superview)
+            if localPoint.y < editHeaderStripHeight {
+                if let editHeader, editHeader.bar.frame.contains(localPoint) {
+                    return super.hitTest(point)
+                }
+                return nil
+            }
+        }
+        return super.hitTest(point)
     }
 
     override func layout() {
@@ -465,8 +484,8 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
 
         if isEditingSource {
             let editorHeight = computeEditorBoxHeight(forWidth: w)
-            editorBox.frame = NSRect(x: 0, y: 0, width: w, height: editorHeight)
             layoutEditHeader()
+            editorBox.frame = NSRect(x: 0, y: editHeaderStripHeight, width: w, height: editorHeight)
 
             let gutterWidth: CGFloat = showLineNumbers ? 40 : 4
             gutterField.isHidden = !showLineNumbers
@@ -488,7 +507,7 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
                 width: max(120, codeTextView.frame.width - 16),
                 height: CGFloat.greatestFiniteMagnitude
             )
-            currentY = editorHeight + editorPreviewGap
+            currentY = editHeaderStripHeight + editorHeight + editorPreviewGap
         }
 
         let previewHeight = max(0, bounds.height - currentY)
@@ -738,8 +757,7 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isEditingSource else { return }
                 let firstResponderView = self.window?.firstResponder as? NSView
-                let focusInsideEditor = firstResponderView.map { $0.isDescendant(of: self.editorBox) } ?? false
-                if !focusInsideEditor && self.findMatchRanges.isEmpty {
+                if !self.isFocusInsideEditArea(firstResponderView) && self.findMatchRanges.isEmpty {
                     self.setEditingSource(false, focusEditor: false, notifyHeight: true)
                 }
             }
@@ -834,6 +852,21 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
         return super.performKeyEquivalent(with: event)
     }
 
+    private func isFocusInsideEditArea(_ view: NSView?) -> Bool {
+        guard let view else { return false }
+        if view.isDescendant(of: editorBox) {
+            return true
+        }
+        if let editHeader {
+            for control in [editHeader.bar, editHeader.languagePopup, editHeader.lineNumbersButton, editHeader.doneButton] as [NSView] {
+                if view.isDescendant(of: control) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     // MARK: - Lazy Edit Header Controls
 
     private func ensureEditHeader() -> MermaidEditHeaderControls {
@@ -844,9 +877,9 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
         editHeader = controls
 
         controls.bar.wantsLayer = true
-        controls.bar.layer?.cornerRadius = 4
+        controls.bar.layer?.cornerRadius = 5
         controls.bar.layer?.borderWidth = 0.75
-        editorBox.addSubview(controls.bar)
+        addSubview(controls.bar)
 
         controls.languagePopup.isBordered = false
         controls.languagePopup.controlSize = .small
@@ -860,7 +893,7 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
         syncLanguagePopupSelection()
         controls.languagePopup.target = self
         controls.languagePopup.action = #selector(languagePopupChanged(_:))
-        editorBox.addSubview(controls.languagePopup)
+        addSubview(controls.languagePopup)
 
         controls.lineNumbersButton.setButtonType(.pushOnPushOff)
         controls.lineNumbersButton.bezelStyle = .recessed
@@ -870,7 +903,7 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
         controls.lineNumbersButton.state = showLineNumbers ? .on : .off
         controls.lineNumbersButton.target = self
         controls.lineNumbersButton.action = #selector(lineNumbersToggled(_:))
-        editorBox.addSubview(controls.lineNumbersButton)
+        addSubview(controls.lineNumbersButton)
 
         controls.doneButton.bezelStyle = .recessed
         controls.doneButton.controlSize = .small
@@ -878,7 +911,7 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
         controls.doneButton.toolTip = "完成编辑 (Esc)"
         controls.doneButton.target = self
         controls.doneButton.action = #selector(doneEditingClicked)
-        editorBox.addSubview(controls.doneButton)
+        addSubview(controls.doneButton)
 
         applyAppearanceColors()
         layoutEditHeader()
@@ -895,31 +928,32 @@ final class MermaidBlockView: NSView, HeavyBlockViewProtocol, NSTextViewDelegate
 
     private func layoutEditHeader() {
         guard let editHeader else { return }
-        let w = editorBox.bounds.width
+        let w = bounds.width
+        let barHeight: CGFloat = 22
         editHeader.doneButton.sizeToFit()
         let doneWidth = max(36, ceil(editHeader.doneButton.frame.width) + 8)
-        editHeader.doneButton.frame = NSRect(x: max(8, w - doneWidth - 8), y: 5, width: doneWidth, height: 22)
+        editHeader.doneButton.frame = NSRect(x: max(4, w - doneWidth - 4), y: 0, width: doneWidth, height: barHeight)
 
         let popupWidth: CGFloat = 100
         editHeader.languagePopup.frame = NSRect(
-            x: max(8, editHeader.doneButton.frame.minX - popupWidth - 4),
-            y: 5,
+            x: max(4, editHeader.doneButton.frame.minX - popupWidth - 4),
+            y: 0,
             width: popupWidth,
-            height: 22
+            height: barHeight
         )
 
         editHeader.lineNumbersButton.sizeToFit()
         let lnWidth = max(22, ceil(editHeader.lineNumbersButton.frame.width) + 6)
         editHeader.lineNumbersButton.frame = NSRect(
-            x: max(8, editHeader.languagePopup.frame.minX - lnWidth - 4),
-            y: 5,
+            x: max(4, editHeader.languagePopup.frame.minX - lnWidth - 4),
+            y: 0,
             width: lnWidth,
-            height: 22
+            height: barHeight
         )
 
-        let pillMinX = editHeader.lineNumbersButton.frame.minX - 4
-        let pillWidth = editHeader.doneButton.frame.maxX - pillMinX + 4
-        editHeader.bar.frame = NSRect(x: pillMinX, y: 4, width: pillWidth, height: 24)
+        let pillMinX = max(0, editHeader.lineNumbersButton.frame.minX - 4)
+        let pillWidth = min(w - pillMinX, editHeader.doneButton.frame.maxX - pillMinX + 4)
+        editHeader.bar.frame = NSRect(x: pillMinX, y: 0, width: pillWidth, height: barHeight)
     }
 
     private func syncLanguagePopupSelection() {
