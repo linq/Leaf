@@ -78,6 +78,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private var sidebarWidthConstraint: NSLayoutConstraint?
     private var sidebarTransitionToken: UInt64 = 0
     private var appearanceObserver: NotificationToken?
+    let unusedAssetCoordinator = UnusedAssetCleanupCoordinator()
 
     init(
         session: EditorSession,
@@ -151,6 +152,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private func performWindowTeardown() {
+        unusedAssetCoordinator.teardown(hostWindow: window)
         sidebarModel.workspaceStore.stopWatching()
         canvasHost.teardown()
     }
@@ -244,6 +246,24 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         Self.presentWorkspaceOpenPanel(for: window, initialDirectory: initialDirectory) { [weak self] folderURL in
             self?.openWorkspace(url: folderURL, revealSidebar: true, animated: true)
         }
+    }
+
+    // MARK: - Unused Asset Folder Audit & Trash Cleanup
+
+    private var resolvedActiveDocumentURL: URL? {
+        sidebarModel.activeDocumentURL
+            ?? canvasHost.session.documentURL
+            ?? (document as? NSDocument)?.fileURL
+    }
+
+    @objc func checkUnusedAssets(_ sender: Any?) {
+        unusedAssetCoordinator.startAudit(
+            hostWindow: window,
+            appearance: appearanceStore.palette.forcedAppearance,
+            session: canvasHost.session,
+            documentURL: resolvedActiveDocumentURL,
+            workspaceURL: sidebarModel.workspaceStore.rootURL
+        )
     }
 
     static func presentWorkspaceOpenPanel(
@@ -411,6 +431,12 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         if menuItem.action == #selector(openWorkspace(_:)) {
             return true
         }
+        if menuItem.action == #selector(checkUnusedAssets(_:)) {
+            return UnusedAssetAuditService.resolveDefaultScope(
+                documentURL: resolvedActiveDocumentURL,
+                workspaceURL: sidebarModel.workspaceStore.rootURL
+            ) != nil
+        }
         return canvasHost.validateMenuItem(menuItem)
     }
 
@@ -534,6 +560,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         let palette = appearanceStore.palette
         window?.appearance = palette.forcedAppearance
         window?.backgroundColor = palette.canvasBackground
+        unusedAssetCoordinator.applyAppearance(palette.forcedAppearance)
         rootView.effectiveAppearance.performAsCurrentDrawingAppearance {
             self.sidebarTintView.layer?.backgroundColor = palette.sidebarTint.cgColor
             self.sidebarDividerView.layer?.backgroundColor = palette.sidebarDivider.cgColor

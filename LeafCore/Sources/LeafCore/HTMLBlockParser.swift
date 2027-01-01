@@ -226,6 +226,25 @@ public enum HTMLBlockParser {
         return builder.elements
     }
 
+    /// Extracts raw `src` attribute values from `<img>` tags in an HTML fragment,
+    /// ignoring HTML comments and raw drop tags (`<script>`, `<style>`, `<title>`, `<textarea>`).
+    public static func extractImageSources(from html: String) -> [String] {
+        let tokens = tokenize(html)
+        var sources: [String] = []
+        for token in tokens {
+            guard case .startTag(let name, let attributes, _) = token,
+                  name == "img",
+                  let src = attributes["src"] else {
+                continue
+            }
+            let trimmed = src.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                sources.append(trimmed)
+            }
+        }
+        return sources
+    }
+
     // MARK: - Tokenizer
 
     private static func tokenize(_ html: String) -> [Token] {

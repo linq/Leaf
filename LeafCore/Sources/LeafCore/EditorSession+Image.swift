@@ -167,6 +167,14 @@ extension EditorSession {
         return true
     }
 
+    // MARK: - Local Image Reference Inspection
+
+    /// Returns deduplicated, normalized local relative image paths currently referenced by this
+    /// EditorSession (reflecting live unsaved edits in both Rendered Mode and Source Mode).
+    public func localImageRelativePaths() -> [String] {
+        MarkdownImageReferenceExtractor.extractLocalRelativePaths(from: sourceText)
+    }
+
     // MARK: - Path Resolution Helpers
 
     internal static func isFileURL(_ fileURL: URL, insideDirectory directoryURL: URL) -> Bool {

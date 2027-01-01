@@ -157,6 +157,12 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         revertSubmenu.addItem(withTitle: "Browse All Versions…", action: #selector(NSDocument.browseVersions(_:)), keyEquivalent: "")
         revertMenuItem.submenu = revertSubmenu
         fileMenu.addItem(revertMenuItem)
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(
+            withTitle: "Check Unused Images…",
+            action: #selector(LeafWindowController.checkUnusedAssets(_:)),
+            keyEquivalent: ""
+        )
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
