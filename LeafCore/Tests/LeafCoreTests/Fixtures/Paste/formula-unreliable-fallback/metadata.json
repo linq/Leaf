@@ -1,0 +1,7 @@
+{
+  "id": "formula-unreliable-fallback",
+  "source": "Web Math (Unreliable MathML / Visible-Only Layer)",
+  "copyAction": "select",
+  "description": "Formula containers where MathML is broken (<merror>) or absent, leaving only a visible HTML layer. Must keep a single visible text copy without duplicating or fabricating missing operators.",
+  "reviewNote": "Single readable visible copy retained without guessing operators."
+}

@@ -18,6 +18,13 @@ internal struct SmartPasteResolver: Sendable {
         if let html, hasHTML {
             let converted = ClipboardHTMLConverter().convert(html)
             if converted.hasSemanticFormatting && !converted.blocks.isEmpty {
+                if let plainText, hasPlain {
+                    return ClipboardFormulaRecovery().recoverMissingFormulas(
+                        htmlBlocks: converted.blocks,
+                        plainText: plainText,
+                        parseMarkdown: parseMarkdown
+                    )
+                }
                 return converted.blocks
             }
             // Non-semantic HTML (e.g. syntax-colored spans from code editors or plain wrapper divs):

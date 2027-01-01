@@ -1,0 +1,28 @@
+{
+  "blocks": [
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "预算", "styles": ["bold"] },
+        { "text": "：单价 $5，区间 $10 to $20，转义 $5 与 $10，未闭合 $x + 1，见 " },
+        { "text": "价目表", "link": "https://leaf.app/pricing" },
+        { "text": " 与 危险链接。" }
+      ]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "行内代码 " },
+        { "text": "$E=mc^2$", "styles": ["code"] },
+        { "text": " 与变量 " },
+        { "text": "$HOME/$USER", "styles": ["code"] },
+        { "text": "。" }
+      ]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "bash",
+      "code": "echo \"$HOME/$USER\"\necho \"$PATH\""
+    }
+  ]
+}

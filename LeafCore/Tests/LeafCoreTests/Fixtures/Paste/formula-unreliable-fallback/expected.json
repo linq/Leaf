@@ -1,0 +1,10 @@
+{
+  "blocks": [
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "当 MathML 不可靠时：f(x)，仅有可见层时：a b。" }
+      ]
+    }
+  ]
+}

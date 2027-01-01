@@ -1,0 +1,7 @@
+{
+  "id": "deepseek-live-math-select",
+  "source": "DeepSeek Web Chat (Compound Interest MathML + KaTeX)",
+  "copyAction": "select",
+  "description": "Real DeepSeek mouse-selection clipboard containing a display KaTeX compound interest formula with MathML (<msup><mo>)</mo><mi>n</mi></msup>) and duplicate katex-html visible layer, surrounded by prose, blockquote, and bold-prefix bullet list.",
+  "reviewNote": "Display formula deduplicates to a single readable expression 'A = P × (1 + r)^n' where exponent n applies to (1 + r); all surrounding prose, blockquote, and bold list labels survive roundtrip."
+}
