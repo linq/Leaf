@@ -1,0 +1,38 @@
+部署步骤
+
+先准备脚本，再建表，最后执行。
+
+python
+复制
+运行
+def greet(name):
+    if not name:
+        return "hi"
+
+    return f"hello {name}"
+
+注意事项：
+- 保留缩进
+  - 保留空行
+
+> 请勿在生产库直接覆盖旧表。
+
+sql
+Copy code
+SELECT id, name
+FROM users
+WHERE active = 1;
+
+阶段	命令
+准备	bash run.sh
+
+bash
+Copy
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "done"
+
+Copy
+plain_output_line_1
+  plain_output_line_2

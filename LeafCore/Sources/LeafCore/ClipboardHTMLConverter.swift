@@ -24,6 +24,8 @@ internal struct ClipboardHTMLConverter: Sendable {
         let name: String
         let attributes: [String: String]
         var children: [HTMLNode] = []
+        var isDroppedSubtree: Bool = false
+        var hadDroppedControlChild: Bool = false
 
         init(name: String, attributes: [String: String]) {
             self.name = name
@@ -73,7 +75,10 @@ internal struct ClipboardHTMLConverter: Sendable {
         builder.processBlockNodes(rootNodes, inlineContext: InlineContext(), quoteDepth: 0)
         builder.flushPendingInline(quoteDepth: 0)
 
-        let plain = extractPlainText(from: rootNodes)
+        var plain = extractPlainText(from: rootNodes)
+        if builder.blocks.isEmpty && plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            plain = ""
+        }
         return ConversionResult(
             blocks: builder.blocks,
             hasSemanticFormatting: semantic,
@@ -310,7 +315,7 @@ internal struct ClipboardHTMLConverter: Sendable {
         for token in tokens {
             switch token {
             case .text(let str):
-                if !stack.contains(where: { Self.droppedSubtreeTags.contains($0.name) }) {
+                if !currentParent().isDroppedSubtree {
                     currentParent().children.append(.text(str))
                 }
 
@@ -334,8 +339,21 @@ internal struct ClipboardHTMLConverter: Sendable {
                 }
 
                 let element = HTMLElement(name: name, attributes: attributes)
-                let insideDropped = stack.contains(where: { Self.droppedSubtreeTags.contains($0.name) })
-                if !insideDropped && !Self.droppedSubtreeTags.contains(name) {
+                let insideDropped = currentParent().isDroppedSubtree
+                let insideMath = stack.contains(where: { Self.isMathContainerElement($0) })
+                let isHiddenControl = Self.isHiddenControlElement(
+                    name: name,
+                    attributes: attributes,
+                    insideMathSubtree: insideMath
+                )
+                let isDroppedHere = Self.droppedSubtreeTags.contains(name) || isHiddenControl
+                element.isDroppedSubtree = insideDropped || isDroppedHere
+                if !insideDropped && isDroppedHere {
+                    if name == "button" || name == "svg" || isHiddenControl {
+                        currentParent().hadDroppedControlChild = true
+                    }
+                }
+                if !insideDropped && !isDroppedHere {
                     currentParent().children.append(.element(element))
                 }
                 if !selfClosing {
@@ -468,7 +486,7 @@ internal struct ClipboardHTMLConverter: Sendable {
 
             case "pre":
                 flushPendingInline(quoteDepth: quoteDepth)
-                let (language, code) = extractCodeBlock(from: el)
+                let (language, code) = extractCodeBlockFromPre(el)
                 appendBlock(kind: .codeBlock(language: language), runs: [InlineRun(text: code)])
 
             case "table":
@@ -495,6 +513,13 @@ internal struct ClipboardHTMLConverter: Sendable {
                     flushPendingInline(quoteDepth: quoteDepth)
                     if let imageEl = soleImageElement(in: el.children) {
                         emitImageIfSafe(imageEl)
+                        return
+                    }
+                    if let codeContainer = extractCodeContainer(from: el) {
+                        appendBlock(
+                            kind: .codeBlock(language: codeContainer.language),
+                            runs: [InlineRun(text: codeContainer.code)]
+                        )
                         return
                     }
                     processBlockNodes(el.children, inlineContext: updatedContext, quoteDepth: quoteDepth)
@@ -1070,9 +1095,14 @@ internal struct ClipboardHTMLConverter: Sendable {
             guard let colon = declaration.firstIndex(of: ":") else { continue }
             let key = declaration[..<colon].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if key == target {
-                return declaration[declaration.index(after: colon)...]
+                var value = declaration[declaration.index(after: colon)...]
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
+                if value.hasSuffix("!important") {
+                    value = String(value.dropLast("!important".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return value
             }
         }
         return nil

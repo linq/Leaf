@@ -378,6 +378,119 @@ final class SmartPasteIntegrationTests: XCTestCase {
         XCTAssertTrue(document.isDocumentEdited)
     }
 
+    // MARK: - Ticket 03: Mixed AI Code Container Paste (Visible Language, Table, Focus & Cmd+Shift+V)
+
+    func testMixedAICodeAnswerPastePreservesVisibleLanguageTableFocusAndCommandShiftVPlainText() throws {
+        let original = "#   Notes   ###\n\nStart\n"
+        let mounted = try mountDocument(markdown: original, filename: "mixed-ai-code-paste.md")
+        defer { mounted.tearDown() }
+
+        let host = mounted.host
+        let window = mounted.window
+        let document = mounted.document
+        let pb = mounted.pasteboard
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+        flowView.setSelectedRange(NSRange(location: (flowView.string as NSString).length, length: 0))
+
+        let mixedPlainText = """
+        实现代码
+        python
+        复制
+        运行
+        import csv
+
+        def mean(xs):
+            return sum(xs) / len(xs)
+        对比表
+        方案\t说明
+        csv\t标准库自带
+        建议：先用 csv。
+        """
+
+        let mixedHTML = """
+        <meta charset="utf-8">
+        <h2>实现代码</h2>
+        <div class="md-code-block md-code-block-light" style="background: rgb(249, 250, 251); border-radius: 12px;">
+          <div class="md-code-block-banner-wrap" style="position: sticky;">
+            <div class="md-code-block-banner" style="display: flex; justify-content: space-between;">
+              <span style="font-family: Menlo, monospace; font-size: 12px;">python</span>
+              <span role="button">复制</span>
+              <span role="button">运行</span>
+            </div>
+          </div>
+          <pre><span>import csv</span>
+        <span></span>
+        <span>def mean(xs):</span>
+        <span>    return sum(xs) / len(xs)</span></pre>
+        </div>
+        <h2>对比表</h2>
+        <table>
+          <thead><tr><th>方案</th><th>说明</th></tr></thead>
+          <tbody><tr><td><code>csv</code></td><td>标准库自带</td></tr></tbody>
+        </table>
+        <p>建议：先用 <code>csv</code>。</p>
+        """
+
+        populatePasteboard(pb, plainText: mixedPlainText, html: mixedHTML)
+
+        // 1. Cmd+V smart paste collapses the code container, shows visible Python language, renders following table, and focuses trailing FlowTextView
+        flowView.paste(nil)
+
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+        let codeView = try XCTUnwrap(host.codeBlockViews.first)
+        XCTAssertEqual(codeView.language, "python")
+        XCTAssertEqual(codeView.languagePopup.titleOfSelectedItem, "Python")
+        XCTAssertEqual(codeView.codeTextView.string, "import csv\n\ndef mean(xs):\n    return sum(xs) / len(xs)")
+
+        XCTAssertEqual(host.tableBlockViews.count, 1)
+        XCTAssertFalse(
+            document.session.blocks.contains { block in
+                guard block.kind == .paragraph else { return false }
+                let trimmed = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return trimmed == "python" || trimmed == "复制" || trimmed == "运行"
+            },
+            "Code toolbar language label and Copy/Run controls must not leak as prose paragraphs"
+        )
+        XCTAssertEqual(document.session.blocks.last?.runs, [
+            InlineRun(text: "建议：先用 "),
+            InlineRun(text: "csv", style: .code),
+            InlineRun(text: "。")
+        ])
+        XCTAssertTrue(
+            window.firstResponder === host.flowTextViews.last,
+            "Native edit focus must land on the trailing FlowTextView after mixed AI answer paste"
+        )
+        XCTAssertTrue(document.isDocumentEdited)
+
+        // Single Undo restores exact original Markdown (including untouched raw heading) and removes code & table views
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertEqual(host.codeBlockViews.count, 0)
+        XCTAssertEqual(host.tableBlockViews.count, 0)
+        XCTAssertFalse(document.isDocumentEdited)
+
+        // 2. Cmd+Shift+V bypasses HTML and code container recognition, inserting literal plain text only
+        let flowAfterUndo = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowAfterUndo))
+        flowAfterUndo.setSelectedRange(NSRange(location: (flowAfterUndo.string as NSString).length, length: 0))
+
+        let cmdShiftV = try makeCommandShiftVEvent(in: window)
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdShiftV))
+
+        XCTAssertEqual(host.codeBlockViews.count, 0, "Cmd+Shift+V must not create CodeBlockView")
+        XCTAssertEqual(host.tableBlockViews.count, 0, "Cmd+Shift+V must not create TableBlockView")
+        XCTAssertTrue(document.session.blocks.contains { $0.kind == .paragraph && $0.plainText == "python" })
+        XCTAssertTrue(document.session.blocks.contains { $0.kind == .paragraph && $0.plainText == "复制" })
+        XCTAssertTrue(document.session.blocks.contains { $0.kind == .paragraph && $0.plainText == "def mean(xs):" })
+        XCTAssertTrue(window.firstResponder is FlowTextView)
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+    }
+
     // MARK: - Ticket 04: Formula Recovery (Cmd+V), Literal Plain Text (Cmd+Shift+V), and Code Block Guard
 
     func testFormulaRecoveryCommandVCommandShiftVAndCodeBlockLiteralPaste() throws {

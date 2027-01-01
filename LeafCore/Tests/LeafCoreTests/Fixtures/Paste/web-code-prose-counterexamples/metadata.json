@@ -1,0 +1,7 @@
+{
+  "id": "web-code-prose-counterexamples",
+  "source": "Synthetic Web Counterexample",
+  "copyAction": "select",
+  "description": "Counterexample fixture with standalone prose words ('Python', '复制', '运行'), heading 'Python', unconfirmed non-control div, and prose note sibling beside unlabeled code blocks containing identical words.",
+  "reviewNote": "Human-reviewed counterexample verifying prose words and unconfirmed siblings are never swallowed and never inferred as code language."
+}
