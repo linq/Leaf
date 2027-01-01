@@ -14,7 +14,7 @@ final class LinkPopoverModel {
 
     var onSave: ((String, String) -> Void)?
     var onRemove: (() -> Void)?
-    var onOpen: ((URL) -> Void)?
+    var onOpen: ((LinkNavigationTarget) -> Void)?
     var onCancel: (() -> Void)?
 
     init(
@@ -31,8 +31,16 @@ final class LinkPopoverModel {
         self.documentURL = documentURL
     }
 
+    var resolvedTarget: LinkNavigationTarget? {
+        LinkNavigationTarget.resolve(from: destination, relativeTo: documentURL)
+    }
+
     var resolvedURL: URL? {
-        Self.resolveURL(from: destination, relativeTo: documentURL)
+        resolvedTarget?.resolvedURL
+    }
+
+    var canOpen: Bool {
+        resolvedTarget?.isNavigable ?? false
     }
 
     var canSave: Bool {
@@ -49,51 +57,12 @@ final class LinkPopoverModel {
     }
 
     func openDestination() {
-        guard let url = resolvedURL else { return }
-        onOpen?(url)
+        guard let target = resolvedTarget, target.isNavigable else { return }
+        onOpen?(target)
     }
 
     func cancel() {
         onCancel?()
-    }
-
-    static func resolveURL(from raw: String, relativeTo documentURL: URL? = nil) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else {
-            return nil
-        }
-
-        // Local relative or absolute filesystem paths
-        if trimmed.hasPrefix("/") {
-            return URL(fileURLWithPath: trimmed).standardizedFileURL
-        }
-        if trimmed.hasPrefix("./") || trimmed.hasPrefix("../") {
-            guard let baseDir = documentURL?.deletingLastPathComponent() else { return nil }
-            return URL(fileURLWithPath: trimmed, relativeTo: baseDir).standardizedFileURL
-        }
-
-        // Explicit scheme (https://, mailto:, file://, etc.)
-        if let url = URL(string: trimmed), let scheme = url.scheme, !scheme.isEmpty {
-            return url
-        }
-
-        // Bare domain like `leaf.app` or `docs.example.com/guide`
-        let hostPart = trimmed.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
-        let looksLikeDomain = hostPart.contains(".")
-            && !hostPart.hasPrefix(".")
-            && !hostPart.hasSuffix(".")
-            && hostPart.split(separator: ".").allSatisfy { label in
-                !label.isEmpty && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
-            }
-        if looksLikeDomain {
-            return URL(string: "https://\(trimmed)")
-        }
-
-        // Fallback for sibling local files like `guide.md` when document has a URL
-        if let baseDir = documentURL?.deletingLastPathComponent() {
-            return URL(fileURLWithPath: trimmed, relativeTo: baseDir).standardizedFileURL
-        }
-        return nil
     }
 }
 
@@ -140,7 +109,7 @@ struct LinkPopoverView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("Open Link")
-                    .disabled(model.resolvedURL == nil)
+                    .disabled(!model.canOpen)
 
                     Button(role: .destructive, action: model.remove) {
                         Image(systemName: "link.badge.minus")

@@ -5782,4 +5782,548 @@ final class LeafIntegrationTests: XCTestCase {
         newFlow.insertText("New line after code", replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertEqual(session.blocks[1].plainText, "New line after code")
     }
+
+    private func findOpenLeafDocument(at url: URL) -> LeafDocument? {
+        let canonical = WorkspaceDirectoryScanner.canonicalURL(url)
+        return NSDocumentController.shared.documents.compactMap { $0 as? LeafDocument }.first { doc in
+            guard let fileURL = doc.fileURL else { return false }
+            return WorkspaceDirectoryScanner.canonicalURL(fileURL) == canonical
+        }
+    }
+
+    private func openProseLink(
+        named label: String,
+        in sourceDoc: LeafDocument,
+        host: EditorCanvasHost
+    ) throws {
+        let paraBlock = sourceDoc.session.blocks[0]
+        let nsText = paraBlock.plainText as NSString
+        let range = nsText.range(of: label)
+        XCTAssertNotEqual(range.location, NSNotFound, "Missing prose link label \(label)")
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        flowView.setSelectedRange(NSRange(location: range.location + 1, length: 0))
+        flowView.editLink(nil)
+        let model = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertTrue(model.isEditingExistingLink)
+        XCTAssertTrue(model.canOpen)
+        model.openDestination()
+        XCTAssertNil(host.activeLinkPopover)
+    }
+
+    func testLinkPopoverResolvesLocalMarkdownTargetsFragmentsEncodingsAndExternalURLs() throws {
+        let subDir = tempDirectory.appendingPathComponent("sub", isDirectory: true)
+        let sourceURL = subDir.appendingPathComponent("index.md")
+        let dummySelection = DocumentSelection.collapsed(at: DocumentPosition(blockID: BlockID(), utf16Offset: 0))
+
+        func makeModel(destination: String, documentURL: URL? = sourceURL) -> LinkPopoverModel {
+            LinkPopoverModel(
+                targetSelection: dummySelection,
+                isEditingExistingLink: true,
+                text: "Link",
+                destination: destination,
+                documentURL: documentURL
+            )
+        }
+
+        // Bare Markdown filename resolves to sibling local Markdown, never https://guide.md.
+        let sibling = makeModel(destination: "guide.md")
+        XCTAssertTrue(sibling.canOpen)
+        XCTAssertEqual(
+            sibling.resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent("guide.md").standardizedFileURL,
+                fragment: nil,
+                rawDestination: "guide.md"
+            ))
+        )
+        XCTAssertEqual(sibling.resolvedURL, subDir.appendingPathComponent("guide.md").standardizedFileURL)
+
+        // Relative path with %20 and fragment splits on first literal '#' and decodes each part once.
+        let parentEncoded = makeModel(destination: "../guide%20name.md#intro%201")
+        XCTAssertEqual(
+            parentEncoded.resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: tempDirectory.appendingPathComponent("guide name.md").standardizedFileURL,
+                fragment: "intro 1",
+                rawDestination: "../guide%20name.md#intro%201"
+            ))
+        )
+
+        // %23 stays part of the filename; %2520 decodes once to literal %20; trailing empty '#' yields nil fragment.
+        let encodedHash = makeModel(destination: "a%23b.md#sec%231")
+        XCTAssertEqual(
+            encodedHash.resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent("a#b.md").standardizedFileURL,
+                fragment: "sec#1",
+                rawDestination: "a%23b.md#sec%231"
+            ))
+        )
+
+        let doubleEncodedSpace = makeModel(destination: "a%2520b.md#")
+        XCTAssertEqual(
+            doubleEncodedSpace.resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent("a%20b.md").standardizedFileURL,
+                fragment: nil,
+                rawDestination: "a%2520b.md#"
+            ))
+        )
+
+        // Chinese filename with literal space and Chinese fragment.
+        let chinese = makeModel(destination: "中文 指南.markdown#概述")
+        XCTAssertEqual(
+            chinese.resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent("中文 指南.markdown").standardizedFileURL,
+                fragment: "概述",
+                rawDestination: "中文 指南.markdown#概述"
+            ))
+        )
+
+        // Explicit file:// URL pointing to Markdown opens as local Markdown with fragment preserved.
+        let fileURLRaw = "file://\(tempDirectory.path)/guide%20name.md#intro"
+        let explicitFile = makeModel(destination: fileURLRaw, documentURL: nil)
+        XCTAssertEqual(
+            explicitFile.resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: tempDirectory.appendingPathComponent("guide name.md").standardizedFileURL,
+                fragment: "intro",
+                rawDestination: fileURLRaw
+            ))
+        )
+
+        // Absolute path works even from an untitled document.
+        let absPath = tempDirectory.appendingPathComponent("abs.md").path
+        let absoluteModel = makeModel(destination: absPath, documentURL: nil)
+        XCTAssertEqual(
+            absoluteModel.resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: tempDirectory.appendingPathComponent("abs.md").standardizedFileURL,
+                fragment: nil,
+                rawDestination: absPath
+            ))
+        )
+
+        // Relative Markdown path from an untitled document still enables Open so Leaf can prompt to save.
+        let untitledRelative = makeModel(destination: "guide.md", documentURL: nil)
+        XCTAssertTrue(untitledRelative.canOpen)
+        XCTAssertEqual(untitledRelative.resolvedTarget, .requiresSavedDocument(rawDestination: "guide.md"))
+        XCTAssertNil(untitledRelative.resolvedURL)
+
+        // Fragment-only destinations stay classified as current-document (never external) and stay disabled until #02.
+        let headingOnly = makeModel(destination: "#%E6%A6%82%E8%BF%B0", documentURL: nil)
+        XCTAssertFalse(headingOnly.canOpen)
+        XCTAssertEqual(headingOnly.resolvedTarget, .currentDocument(fragment: "概述"))
+
+        let loneHash = makeModel(destination: "#", documentURL: sourceURL)
+        XCTAssertFalse(loneHash.canOpen)
+        XCTAssertEqual(loneHash.resolvedTarget, .currentDocument(fragment: nil))
+
+        // Arbitrary whitespace-containing non-Markdown text does not resolve to an openable file URL.
+        XCTAssertNil(makeModel(destination: "hello world").resolvedTarget)
+
+        // Explicit https:// even ending in .md, bare domains like leaf.app, mailto:, and non-Markdown attachments stay external.
+        XCTAssertEqual(
+            makeModel(destination: "https://guide.md").resolvedTarget,
+            .external(URL(string: "https://guide.md")!)
+        )
+        XCTAssertEqual(
+            makeModel(destination: "leaf.app").resolvedTarget,
+            .external(URL(string: "https://leaf.app")!)
+        )
+        XCTAssertEqual(
+            makeModel(destination: "mailto:hello@leaf.app").resolvedTarget,
+            .external(URL(string: "mailto:hello@leaf.app")!)
+        )
+        XCTAssertEqual(
+            makeModel(destination: "./diagram.png").resolvedTarget,
+            .external(subDir.appendingPathComponent("diagram.png").standardizedFileURL)
+        )
+        XCTAssertEqual(
+            makeModel(destination: "file://remote-host/image.png").resolvedTarget,
+            .external(URL(string: "file://remote-host/image.png")!)
+        )
+    }
+
+    func testOpeningLocalMarkdownLinksFromProseAndTablePopoversOpensDocumentsAndExternalURLs() async throws {
+        let manager = NSDocumentController.shared
+        let subDir = tempDirectory.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let siblingURL = subDir.appendingPathComponent("guide.md")
+        let parentSpacedURL = tempDirectory.appendingPathComponent("guide name.md")
+        let hashFileURL = subDir.appendingPathComponent("a#b.md")
+        let literalPercentURL = subDir.appendingPathComponent("a%20b.md")
+        let chineseURL = subDir.appendingPathComponent("中文 指南.md")
+        let absFileURL = tempDirectory.appendingPathComponent("abs.md")
+        let tableTargetURL = subDir.appendingPathComponent("table-target.md")
+        let diagramURL = subDir.appendingPathComponent("diagram.png")
+
+        try "# Sibling Guide\n".write(to: siblingURL, atomically: true, encoding: .utf8)
+        try "# Parent Guide\n\n## Intro\n".write(to: parentSpacedURL, atomically: true, encoding: .utf8)
+        try "# Hash File\n".write(to: hashFileURL, atomically: true, encoding: .utf8)
+        try "# Literal Percent\n".write(to: literalPercentURL, atomically: true, encoding: .utf8)
+        try "# 中文指南\n\n## 概述\n".write(to: chineseURL, atomically: true, encoding: .utf8)
+        try "# Absolute Target\n".write(to: absFileURL, atomically: true, encoding: .utf8)
+        try "# Table Target\n".write(to: tableTargetURL, atomically: true, encoding: .utf8)
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: diagramURL)
+
+        let fileURLDestination = "file://\(absFileURL.path)"
+        let sourceURL = subDir.appendingPathComponent("index.md")
+        let sourceMarkdown = """
+        [Sibling](guide.md) [Parent](../guide%20name.md#intro) [Hash](a%23b.md) [Percent](a%2520b.md#) [Chinese](<中文 指南.md#概述>) [FileURL](\(fileURLDestination)) [Abs](\(absFileURL.path)) [WebMD](https://guide.md) [Domain](leaf.app) [Mail](mailto:hello@leaf.app) [Asset](./diagram.png)
+
+        | 名称 | 链接 |
+        | --- | --- |
+        | 新文档 | [表内新页](table-target.md) |
+        | 复用 | [表内指南](guide.md) |
+        | 缺失 | [不存在](missing.md) |
+        """ + "\n"
+        try sourceMarkdown.write(to: sourceURL, atomically: true, encoding: .utf8)
+
+        let (openedSource, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+        let sourceDoc = try XCTUnwrap(openedSource as? LeafDocument)
+        var docsToClose: [NSDocument] = [sourceDoc]
+        defer {
+            for doc in docsToClose where manager.documents.contains(doc) {
+                doc.close()
+            }
+        }
+
+        let sourceWC = try XCTUnwrap(sourceDoc.windowControllers.first as? LeafWindowController)
+        let host = sourceWC.canvasHost
+        host.frame = NSRect(x: 0, y: 0, width: 820, height: 600)
+        host.layoutSubtreeIfNeeded()
+
+        var externalURLs: [URL] = []
+        host.urlOpener = { url in
+            externalURLs.append(url)
+            return true
+        }
+
+        // Open all local Markdown variants from the prose link popover.
+        let expectedLocalTargets: [(label: String, url: URL)] = [
+            ("Sibling", siblingURL),
+            ("Parent", parentSpacedURL),
+            ("Hash", hashFileURL),
+            ("Percent", literalPercentURL),
+            ("Chinese", chineseURL),
+            ("FileURL", absFileURL),
+            ("Abs", absFileURL)
+        ]
+
+        for (label, targetURL) in expectedLocalTargets {
+            try openProseLink(named: label, in: sourceDoc, host: host)
+            let opened = await waitForCondition {
+                self.findOpenLeafDocument(at: targetURL) != nil
+            }
+            XCTAssertTrue(opened, "Expected Leaf to open local Markdown target for \(label): \(targetURL.path)")
+            if let targetDoc = findOpenLeafDocument(at: targetURL), !docsToClose.contains(where: { $0 === targetDoc }) {
+                docsToClose.append(targetDoc)
+            }
+        }
+        XCTAssertTrue(externalURLs.isEmpty, "Opening local Markdown documents must never invoke system urlOpener")
+        XCTAssertFalse(sourceDoc.session.hasDirtyBlocks)
+        XCTAssertFalse(sourceDoc.session.canUndo)
+
+        // Open a brand-new not-yet-open Markdown Document from a table cell popover.
+        let tableView = try XCTUnwrap(host.tableBlockViews.first)
+        tableView.focusCell(at: TableCellCoordinate(row: 1, column: 1), utf16Offset: 1)
+        let newTargetCell = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 1)))
+        newTargetCell.editLink(nil)
+        let tableNewModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertEqual(tableNewModel.destination, "table-target.md")
+        tableNewModel.openDestination()
+        XCTAssertNil(host.activeLinkPopover)
+        let openedFromTable = await waitForCondition {
+            self.findOpenLeafDocument(at: tableTargetURL) != nil
+        }
+        XCTAssertTrue(openedFromTable, "Expected table cell link popover to open a new local Markdown document")
+        if let tableTargetDoc = findOpenLeafDocument(at: tableTargetURL) {
+            docsToClose.append(tableTargetDoc)
+        }
+        XCTAssertTrue(externalURLs.isEmpty)
+
+        // Reuse an already-open local Markdown Document from a table cell popover.
+        tableView.focusCell(at: TableCellCoordinate(row: 2, column: 1), utf16Offset: 1)
+        let localCell = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 2, column: 1)))
+        localCell.editLink(nil)
+        let tableLocalModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertEqual(tableLocalModel.destination, "guide.md")
+        tableLocalModel.openDestination()
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertTrue(externalURLs.isEmpty)
+        XCTAssertEqual(
+            manager.documents.compactMap { $0 as? LeafDocument }.filter {
+                $0.fileURL.map(WorkspaceDirectoryScanner.canonicalURL) == WorkspaceDirectoryScanner.canonicalURL(siblingURL)
+            }.count,
+            1
+        )
+
+        // Open missing local Markdown link from a table cell popover: reports error, preserves selection, never calls urlOpener.
+        let missingURL = subDir.appendingPathComponent("missing.md")
+        tableView.focusCell(at: TableCellCoordinate(row: 3, column: 1), utf16Offset: 1)
+        let missingCell = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 3, column: 1)))
+        missingCell.editLink(nil)
+        let tableMissingModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertEqual(tableMissingModel.destination, "missing.md")
+        tableMissingModel.openDestination()
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertEqual(host.lastLinkNavigationError, .documentNotFound(url: missingURL.standardizedFileURL))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingURL.path))
+        XCTAssertTrue(externalURLs.isEmpty)
+        XCTAssertEqual(sourceDoc.session.activeTableCellSelection?.coordinate, TableCellCoordinate(row: 3, column: 1))
+        XCTAssertFalse(sourceDoc.session.hasDirtyBlocks)
+        XCTAssertFalse(sourceDoc.session.canUndo)
+
+        // External URLs (including https://guide.md, bare domain leaf.app, mailto:, and non-Markdown local attachment)
+        // each invoke urlOpener exactly once.
+        try openProseLink(named: "WebMD", in: sourceDoc, host: host)
+        try openProseLink(named: "Domain", in: sourceDoc, host: host)
+        try openProseLink(named: "Mail", in: sourceDoc, host: host)
+        try openProseLink(named: "Asset", in: sourceDoc, host: host)
+        XCTAssertEqual(externalURLs, [
+            URL(string: "https://guide.md")!,
+            URL(string: "https://leaf.app")!,
+            URL(string: "mailto:hello@leaf.app")!,
+            diagramURL.standardizedFileURL
+        ])
+        XCTAssertFalse(sourceDoc.session.hasDirtyBlocks)
+        XCTAssertFalse(sourceDoc.session.canUndo)
+    }
+
+    func testLocalMarkdownLinkNavigationFailuresPreserveSourceDocumentAndSelection() async throws {
+        let manager = NSDocumentController.shared
+
+        // 1. Untitled document opening a relative Markdown path prompts to save first.
+        let untitled = try XCTUnwrap(try manager.openUntitledDocumentAndDisplay(true) as? LeafDocument)
+        defer { if manager.documents.contains(untitled) { untitled.close() } }
+        let untitledWC = try XCTUnwrap(untitled.windowControllers.first as? LeafWindowController)
+        let untitledHost = untitledWC.canvasHost
+        var untitledExternalURLs: [URL] = []
+        untitledHost.urlOpener = { url in
+            untitledExternalURLs.append(url)
+            return true
+        }
+        untitled.session.load(markdown: "Read [Guide](guide.md) here.\n", documentURL: nil)
+        untitledHost.reloadFromSession(caretPosition: nil, animated: false)
+        let untitledFlow = try XCTUnwrap(untitledHost.flowTextViews.first)
+        untitledFlow.setSelectedRange(NSRange(location: 6, length: 4))
+        untitledFlow.editLink(nil)
+        let untitledModel = try XCTUnwrap(untitledHost.activeLinkPopoverModel)
+        XCTAssertTrue(untitledModel.canOpen)
+        untitledModel.openDestination()
+        XCTAssertEqual(untitledHost.lastLinkNavigationError, .requiresSavedDocument(destination: "guide.md"))
+        XCTAssertTrue(untitledExternalURLs.isEmpty)
+        XCTAssertEqual(untitledFlow.selectedRange(), NSRange(location: 6, length: 4))
+        XCTAssertFalse(untitled.session.hasDirtyBlocks)
+        XCTAssertFalse(untitled.session.canUndo)
+
+        // 2. Saved document testing missing file, directory path, invalid file:// URL, unreadable file, and unreadable parent dir.
+        let dirAsMD = tempDirectory.appendingPathComponent("folder.md", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirAsMD, withIntermediateDirectories: true)
+
+        let secretURL = tempDirectory.appendingPathComponent("secret.md")
+        try "# Secret\n".write(to: secretURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: secretURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: secretURL.path)
+        }
+
+        let lockedDir = tempDirectory.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        let lockedDocURL = lockedDir.appendingPathComponent("inside.md")
+        try "# Locked\n".write(to: lockedDocURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedDir.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+        }
+
+        let sourceURL = tempDirectory.appendingPathComponent("errors.md")
+        try "[Missing](missing.md) [Folder](folder.md) [BadFile](file://remote-host/doc.md) [Secret](secret.md) [Locked](locked/inside.md)\n"
+            .write(to: sourceURL, atomically: true, encoding: .utf8)
+
+        let (opened, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+        let sourceDoc = try XCTUnwrap(opened as? LeafDocument)
+        defer { if manager.documents.contains(sourceDoc) { sourceDoc.close() } }
+        let sourceWC = try XCTUnwrap(sourceDoc.windowControllers.first as? LeafWindowController)
+        let host = sourceWC.canvasHost
+        var externalURLs: [URL] = []
+        host.urlOpener = { url in
+            externalURLs.append(url)
+            return true
+        }
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        func triggerLink(_ label: String) throws -> NSRange {
+            let nsText = sourceDoc.session.blocks[0].plainText as NSString
+            let range = nsText.range(of: label)
+            let selection = NSRange(location: range.location + 1, length: 2)
+            flowView.setSelectedRange(selection)
+            flowView.editLink(nil)
+            let model = try XCTUnwrap(host.activeLinkPopoverModel)
+            model.openDestination()
+            return selection
+        }
+
+        let missingSel = try triggerLink("Missing")
+        XCTAssertEqual(
+            host.lastLinkNavigationError,
+            .documentNotFound(url: tempDirectory.appendingPathComponent("missing.md").standardizedFileURL)
+        )
+        XCTAssertEqual(flowView.selectedRange(), missingSel)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDirectory.appendingPathComponent("missing.md").path))
+
+        let folderSel = try triggerLink("Folder")
+        XCTAssertEqual(host.lastLinkNavigationError, .invalidPath(destination: "folder.md"))
+        XCTAssertEqual(flowView.selectedRange(), folderSel)
+
+        let badFileSel = try triggerLink("BadFile")
+        XCTAssertEqual(host.lastLinkNavigationError, .invalidPath(destination: "file://remote-host/doc.md"))
+        XCTAssertEqual(flowView.selectedRange(), badFileSel)
+
+        // Only assert permissionDenied when the current process cannot read 0o000 paths (non-root).
+        if !FileManager.default.isReadableFile(atPath: secretURL.path) {
+            let secretSel = try triggerLink("Secret")
+            XCTAssertEqual(host.lastLinkNavigationError, .permissionDenied(url: secretURL.standardizedFileURL))
+            XCTAssertEqual(flowView.selectedRange(), secretSel)
+
+            let lockedSel = try triggerLink("Locked")
+            XCTAssertEqual(host.lastLinkNavigationError, .permissionDenied(url: lockedDocURL.standardizedFileURL))
+            XCTAssertEqual(flowView.selectedRange(), lockedSel)
+        }
+
+        XCTAssertTrue(externalURLs.isEmpty)
+        XCTAssertFalse(sourceDoc.session.hasDirtyBlocks)
+        XCTAssertFalse(sourceDoc.session.canUndo)
+    }
+
+    func testLocalMarkdownLinkNavigationReusesOpenDocumentsPreservesLayoutAndRespectsWorkspaceBoundaries() async throws {
+        let manager = NSDocumentController.shared
+        let workspaceDir = tempDirectory.appendingPathComponent("workspace", isDirectory: true)
+        let subDir = workspaceDir.appendingPathComponent("sub", isDirectory: true)
+        let outsideDir = tempDirectory.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+        let sourceURL = subDir.appendingPathComponent("source.md")
+        let inWorkspaceSubGuideURL = subDir.appendingPathComponent("guide.md")
+        let inWorkspaceRootGuideURL = workspaceDir.appendingPathComponent("guide.md")
+        let alreadyOpenURL = workspaceDir.appendingPathComponent("already-open.md")
+        let outsideDocURL = outsideDir.appendingPathComponent("external-doc.md")
+        let symlinkAliasURL = subDir.appendingPathComponent("alias-open.md")
+
+        try "# Sub Guide (expected)\n".write(to: inWorkspaceSubGuideURL, atomically: true, encoding: .utf8)
+        try "# Root Guide (must not be chosen over source directory)\n".write(to: inWorkspaceRootGuideURL, atomically: true, encoding: .utf8)
+        try "# Already Open\n\nOriginal body.\n".write(to: alreadyOpenURL, atomically: true, encoding: .utf8)
+        try "# Outside Workspace\n".write(to: outsideDocURL, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: symlinkAliasURL, withDestinationURL: alreadyOpenURL)
+
+        let sourceMarkdown = """
+        [Self](./source.md) [OpenRel](../already-open.md) [OpenAlias](alias-open.md) [InWorkspace](guide.md) [Outside](../../outside/external-doc.md)
+        """ + "\n"
+        try sourceMarkdown.write(to: sourceURL, atomically: true, encoding: .utf8)
+
+        // Open `already-open.md` first in its own standalone window, switch it to Source Mode, and add unsaved edits.
+        let (openedExisting, _) = try await manager.openDocument(withContentsOf: alreadyOpenURL, display: true)
+        let existingDoc = try XCTUnwrap(openedExisting as? LeafDocument)
+        let existingWC = try XCTUnwrap(existingDoc.windowControllers.first as? LeafWindowController)
+        let existingWindow = try XCTUnwrap(existingWC.window)
+        existingWC.canvasHost.setEditorMode(.source, animated: false)
+        existingDoc.session.updateSourceText("# Already Open\n\nUnsaved draft in source mode.\n")
+        existingDoc.updateChangeCount(.changeDone)
+
+        // Open `source.md` in a separate window (not tabbed with `already-open.md`) and attach the Workspace.
+        let (openedSource, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+        let sourceDoc = try XCTUnwrap(openedSource as? LeafDocument)
+        let sourceWC = try XCTUnwrap(sourceDoc.windowControllers.first as? LeafWindowController)
+        let sourceWindow = try XCTUnwrap(sourceWC.window)
+        if sourceWindow.tabGroup === existingWindow.tabGroup {
+            sourceWindow.moveTabToNewWindow(nil)
+        }
+        XCTAssertFalse(sourceWindow.tabGroup === existingWindow.tabGroup)
+        sourceWC.openWorkspace(url: workspaceDir, revealSidebar: true, animated: false)
+
+        var docsToClose: [NSDocument] = [existingDoc, sourceDoc]
+        defer {
+            for doc in docsToClose where manager.documents.contains(doc) {
+                doc.updateChangeCount(.changeCleared)
+                doc.close()
+            }
+        }
+
+        let host = sourceWC.canvasHost
+        var externalURLs: [URL] = []
+        host.urlOpener = { url in
+            externalURLs.append(url)
+            return true
+        }
+
+        // 1. Self-link reuses current document without duplicating windows or dirtying state.
+        let countBeforeSelf = manager.documents.count
+        try openProseLink(named: "Self", in: sourceDoc, host: host)
+        XCTAssertEqual(manager.documents.count, countBeforeSelf)
+        XCTAssertFalse(sourceDoc.session.hasDirtyBlocks)
+
+        // 2. Different relative path and symlink to `already-open.md` both reuse the exact existing document,
+        // preserving its Source Mode, unsaved edits, and separate side-by-side window layout.
+        for label in ["OpenRel", "OpenAlias"] {
+            try openProseLink(named: label, in: sourceDoc, host: host)
+            XCTAssertEqual(
+                manager.documents.compactMap { $0 as? LeafDocument }.filter {
+                    $0.fileURL.map(WorkspaceDirectoryScanner.canonicalURL) == WorkspaceDirectoryScanner.canonicalURL(alreadyOpenURL)
+                }.count,
+                1,
+                "Opening \(label) must reuse already-open document"
+            )
+            XCTAssertEqual(existingDoc.session.mode, .source)
+            XCTAssertEqual(existingDoc.session.sourceText, "# Already Open\n\nUnsaved draft in source mode.\n")
+            XCTAssertTrue(existingDoc.isDocumentEdited)
+            XCTAssertFalse(existingWindow.tabGroup === sourceWindow.tabGroup, "Must preserve existing side-by-side window layout")
+            XCTAssertNil(existingWC.sidebarModel.workspaceStore.rootURL)
+        }
+
+        // 3. Relative `guide.md` inside a Workspace resolves against source document's directory (`sub/guide.md`),
+        // tabs into source window, and inherits the Workspace.
+        try openProseLink(named: "InWorkspace", in: sourceDoc, host: host)
+        let openedInWorkspace = await waitForCondition {
+            guard let doc = self.findOpenLeafDocument(at: inWorkspaceSubGuideURL),
+                  let win = doc.windowControllers.first?.window else {
+                return false
+            }
+            return win.tabGroup === sourceWindow.tabGroup
+        }
+        XCTAssertTrue(openedInWorkspace, "Expected in-workspace link target to open and tab into source window")
+        let inWsDoc = try XCTUnwrap(findOpenLeafDocument(at: inWorkspaceSubGuideURL))
+        docsToClose.append(inWsDoc)
+        XCTAssertNil(findOpenLeafDocument(at: inWorkspaceRootGuideURL), "Relative path must use source directory, not workspace root")
+        let inWsWC = try XCTUnwrap(inWsDoc.windowControllers.first as? LeafWindowController)
+        let inWsWindow = try XCTUnwrap(inWsWC.window)
+        XCTAssertTrue(inWsWindow.tabGroup === sourceWindow.tabGroup)
+        XCTAssertEqual(
+            inWsWC.sidebarModel.workspaceStore.rootURL.map(WorkspaceDirectoryScanner.canonicalURL),
+            WorkspaceDirectoryScanner.canonicalURL(workspaceDir)
+        )
+
+        // 4. Target outside the Workspace opens in the tab group without inheriting the source Workspace.
+        try openProseLink(named: "Outside", in: sourceDoc, host: host)
+        let openedOutside = await waitForCondition {
+            guard let doc = self.findOpenLeafDocument(at: outsideDocURL),
+                  let win = doc.windowControllers.first?.window else {
+                return false
+            }
+            return win.tabGroup === sourceWindow.tabGroup
+        }
+        XCTAssertTrue(openedOutside, "Expected outside-workspace link target to open and tab into source window")
+        let outsideDoc = try XCTUnwrap(findOpenLeafDocument(at: outsideDocURL))
+        docsToClose.append(outsideDoc)
+        let outsideWC = try XCTUnwrap(outsideDoc.windowControllers.first as? LeafWindowController)
+        let outsideWindow = try XCTUnwrap(outsideWC.window)
+        XCTAssertTrue(outsideWindow.tabGroup === sourceWindow.tabGroup)
+        XCTAssertNil(outsideWC.sidebarModel.workspaceStore.rootURL)
+        XCTAssertFalse(outsideWC.isSidebarVisible)
+
+        XCTAssertTrue(externalURLs.isEmpty)
+    }
 }

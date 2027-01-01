@@ -242,4 +242,93 @@ struct InlineInputRulesAndLinksTests {
 
         #expect(session.serializeMarkdown() == "See [**bold** link](https://example.com) and ``a`b``.!\n")
     }
+
+    @Test("local Markdown relative links in prose and tables preserve raw relative destinations, fragments, encodings, untouched blocks, and undo history")
+    func localMarkdownLinksPreserveRelativeDestinationsInProseAndTables() {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        let sourceURL = URL(fileURLWithPath: "/tmp/leaf-notes/sub/index.md")
+        let original = """
+        #   Untouched Heading  ###
+
+        Read [Guide](../guide%20name.md#intro) and [Hash](a%23b.md) and [Literal](a%2520b.md).
+
+        | 文档 | 链接 |
+        | --- | --- |
+        | 中文 | [指南](<中文 指南.md#概述>) |
+
+        * untouched *sibling*
+        """ + "\n"
+        session.load(markdown: original, documentURL: sourceURL)
+
+        // Inspecting links in prose and table does not dirty blocks or push undo records.
+        let paraID = session.blocks[1].id
+        let tableID = session.blocks[2].id
+        let guideLink = session.link(at: DocumentPosition(blockID: paraID, utf16Offset: 6))
+        #expect(guideLink?.text == "Guide")
+        #expect(guideLink?.destination == "../guide%20name.md#intro")
+
+        let hashLink = session.link(at: DocumentPosition(blockID: paraID, utf16Offset: 16))
+        #expect(hashLink?.text == "Hash")
+        #expect(hashLink?.destination == "a%23b.md")
+
+        let literalLink = session.link(at: DocumentPosition(blockID: paraID, utf16Offset: 26))
+        #expect(literalLink?.text == "Literal")
+        #expect(literalLink?.destination == "a%2520b.md")
+
+        let cellLink = session.tableCellLink(
+            blockID: tableID,
+            coordinate: TableCellCoordinate(row: 1, column: 1),
+            utf16Offset: 1
+        )
+        #expect(cellLink?.text == "指南")
+        #expect(cellLink?.destination == "中文 指南.md#概述")
+        #expect(!session.hasDirtyBlocks)
+        #expect(!session.canUndo)
+
+        // Updating a prose link keeps its raw relative destination (never rewritten to an absolute path)
+        // and leaves untouched blocks pristine.
+        _ = session.setLink(
+            in: guideLink!.selection,
+            text: "Updated Guide",
+            destination: "guide.md#intro"
+        )
+        #expect(session.blocks[0].isDirty == false)
+        #expect(session.blocks[1].isDirty == true)
+        #expect(session.blocks[2].isDirty == false)
+        #expect(session.blocks[3].isDirty == false)
+
+        // Updating a table cell link also keeps raw relative destination with spaces and fragment.
+        _ = session.setTableCellLink(
+            blockID: tableID,
+            coordinate: TableCellCoordinate(row: 1, column: 1),
+            utf16Range: cellLink!.utf16Range,
+            text: "说明",
+            destination: "../docs/说明 文档.md#节%201"
+        )
+
+        let saved = session.serializeMarkdown()
+        #expect(!saved.contains("/tmp/leaf-notes"))
+        #expect(saved.contains("[Updated Guide](guide.md#intro)"))
+        #expect(saved.contains("[说明](<../docs/说明 文档.md#节%201>)"))
+        #expect(saved.hasPrefix("#   Untouched Heading  ###\n"))
+        #expect(saved.hasSuffix("* untouched *sibling*\n"))
+
+        // Reloading serialized Markdown round-trips both prose and table links verbatim.
+        let reloaded = EditorSession(assetStore: InMemoryAssetStore())
+        reloaded.load(markdown: saved, documentURL: sourceURL)
+        #expect(reloaded.link(at: DocumentPosition(blockID: reloaded.blocks[1].id, utf16Offset: 6))?.destination == "guide.md#intro")
+        #expect(
+            reloaded.tableCellLink(
+                blockID: reloaded.blocks[2].id,
+                coordinate: TableCellCoordinate(row: 1, column: 1),
+                utf16Offset: 1
+            )?.destination == "../docs/说明 文档.md#节%201"
+        )
+
+        // Two single-step undos restore the exact original Markdown.
+        #expect(session.undo())
+        #expect(session.undo())
+        #expect(session.serializeMarkdown() == original)
+        #expect(!session.canUndo)
+    }
 }

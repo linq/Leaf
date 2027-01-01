@@ -591,6 +591,12 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         canvasHost.onOpenDroppedMarkdownURLs = { [weak self] urls in
             self?.openDroppedMarkdownFiles(urls)
         }
+        canvasHost.activeDocumentURLProvider = { [weak self] in
+            self?.resolvedActiveDocumentURL
+        }
+        canvasHost.onOpenLocalMarkdownLink = { [weak self] target in
+            self?.openLocalMarkdownLink(target)
+        }
         rootView.onKeyEquivalent = { [weak self] event in
             self?.handleWindowKeyEquivalent(event) ?? false
         }
@@ -689,12 +695,9 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                     openedController.applyWorkspacePresentation(presentation)
                 }
                 if !alreadyOpen, let openedWindow = openedController.window {
-                    if let targetAnchor = anchorWindow,
-                       openedWindow !== targetAnchor,
-                       openedWindow.tabGroup !== targetAnchor.tabGroup {
-                        targetAnchor.addTabbedWindow(openedWindow, ordered: .above)
-                        openedWindow.makeKeyAndOrderFront(nil)
-                    } else if anchorWindow == nil {
+                    if let targetAnchor = anchorWindow {
+                        tabWindowIfNeeded(openedWindow, into: targetAnchor)
+                    } else {
                         anchorWindow = openedWindow
                     }
                 }
@@ -748,12 +751,8 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 // Tab newly opened documents into the current window, while preserving existing
                 // side-by-side multi-window layouts for already-open documents.
                 if !alreadyOpen, !shouldCloseCleanUntitledPlaceholder,
-                   let openedWindow = openedController.window,
-                   let currentWindow,
-                   openedWindow !== currentWindow,
-                   openedWindow.tabGroup !== currentWindow.tabGroup {
-                    currentWindow.addTabbedWindow(openedWindow, ordered: .above)
-                    openedWindow.makeKeyAndOrderFront(nil)
+                   let openedWindow = openedController.window {
+                    self.tabWindowIfNeeded(openedWindow, into: currentWindow)
                 }
                 if shouldCloseCleanUntitledPlaceholder,
                    let currentDocument,
@@ -762,6 +761,165 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 }
             }
         }
+    }
+
+    private func openLocalMarkdownLink(_ target: LocalMarkdownLinkTarget) {
+        let canonical = WorkspaceDirectoryScanner.canonicalURL(target.url)
+
+        if let currentURL = resolvedActiveDocumentURL,
+           WorkspaceDirectoryScanner.canonicalURL(currentURL) == canonical {
+            window?.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        if let existingDocument = existingOpenDocument(forCanonicalURL: canonical) {
+            activateOpenDocument(existingDocument)
+            return
+        }
+
+        if let validationError = Self.validateLocalMarkdownFile(at: canonical, target: target) {
+            canvasHost.reportLinkNavigationError(validationError)
+            return
+        }
+
+        let sourcePresentation = currentWorkspacePresentation()
+        let targetInsideSourceWorkspace = sourcePresentation.map {
+            WorkspaceDirectoryScanner.contains(documentURL: canonical, in: $0.rootURL)
+        } ?? false
+        if let sourcePresentation {
+            workspaceCoordinator.activePresentation = sourcePresentation
+        }
+
+        let currentDocument = document as? LeafDocument
+        let shouldCloseCleanUntitledPlaceholder = currentDocument?.isCleanUntitledPlaceholder ?? false
+        let currentWindow = window
+
+        NSDocumentController.shared.openDocument(
+            withContentsOf: canonical,
+            display: true
+        ) { [weak self] openedDocument, documentWasAlreadyOpen, error in
+            let finish: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                if let error {
+                    self.canvasHost.reportLinkNavigationError(
+                        Self.classifyDocumentOpenError(error, url: target.url)
+                    )
+                    return
+                }
+                guard let leafDoc = openedDocument as? LeafDocument,
+                      let openedController = leafDoc.windowControllers.first as? LeafWindowController else {
+                    return
+                }
+                if !documentWasAlreadyOpen {
+                    if let sourcePresentation,
+                       targetInsideSourceWorkspace,
+                       openedController.sidebarModel.workspaceStore.rootURL == nil {
+                        openedController.applyWorkspacePresentation(sourcePresentation)
+                    }
+                    if let openedWindow = openedController.window {
+                        if !shouldCloseCleanUntitledPlaceholder {
+                            self.tabWindowIfNeeded(openedWindow, into: currentWindow)
+                        } else {
+                            openedWindow.makeKeyAndOrderFront(nil)
+                        }
+                    }
+                    if shouldCloseCleanUntitledPlaceholder,
+                       let currentDocument,
+                       currentDocument !== leafDoc {
+                        currentDocument.closeIfStillPlaceholder()
+                    }
+                } else {
+                    self.activateOpenDocument(leafDoc)
+                }
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(finish)
+            } else {
+                Task { @MainActor in
+                    finish()
+                }
+            }
+        }
+    }
+
+    private func tabWindowIfNeeded(_ openedWindow: NSWindow, into anchorWindow: NSWindow?) {
+        if let anchorWindow,
+           openedWindow !== anchorWindow,
+           openedWindow.tabGroup !== anchorWindow.tabGroup {
+            anchorWindow.addTabbedWindow(openedWindow, ordered: .above)
+        }
+        openedWindow.makeKeyAndOrderFront(nil)
+    }
+
+    private static func validateLocalMarkdownFile(
+        at canonical: URL,
+        target: LocalMarkdownLinkTarget
+    ) -> LinkNavigationError? {
+        var st = stat()
+        if stat(canonical.path, &st) != 0 {
+            let err = errno
+            switch err {
+            case EACCES, EPERM:
+                return .permissionDenied(url: target.url)
+            case ENOENT, ENOTDIR:
+                return .documentNotFound(url: target.url)
+            case ENAMETOOLONG, EINVAL:
+                return .invalidPath(destination: target.rawDestination)
+            default:
+                return .unreadableDocument(
+                    url: target.url,
+                    underlyingDescription: String(cString: strerror(err))
+                )
+            }
+        }
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            return .invalidPath(destination: target.rawDestination)
+        }
+        guard FileManager.default.isReadableFile(atPath: canonical.path) else {
+            return .permissionDenied(url: target.url)
+        }
+        return nil
+    }
+
+    private func existingOpenDocument(forCanonicalURL canonical: URL) -> LeafDocument? {
+        NSDocumentController.shared.documents.compactMap { $0 as? LeafDocument }.first { doc in
+            guard let fileURL = doc.fileURL ?? doc.session.documentURL else { return false }
+            return WorkspaceDirectoryScanner.canonicalURL(fileURL) == canonical
+        }
+    }
+
+    private func activateOpenDocument(_ targetDocument: LeafDocument) {
+        if targetDocument.windowControllers.isEmpty {
+            targetDocument.makeWindowControllers()
+        }
+        guard let targetWindow = targetDocument.windowControllers.first?.window else { return }
+        if let tabGroup = targetWindow.tabGroup {
+            tabGroup.selectedWindow = targetWindow
+        }
+        targetWindow.makeKeyAndOrderFront(nil)
+    }
+
+    private static func classifyDocumentOpenError(_ error: Error, url: URL) -> LinkNavigationError {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            switch nsError.code {
+            case NSFileReadNoSuchFileError, NSFileNoSuchFileError:
+                return .documentNotFound(url: url)
+            case NSFileReadNoPermissionError:
+                return .permissionDenied(url: url)
+            default:
+                break
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            if nsError.code == Int(ENOENT) {
+                return .documentNotFound(url: url)
+            }
+            if nsError.code == Int(EACCES) || nsError.code == Int(EPERM) {
+                return .permissionDenied(url: url)
+            }
+        }
+        return .unreadableDocument(url: url, underlyingDescription: error.localizedDescription)
     }
 
     private func shouldReduceMotion() -> Bool {

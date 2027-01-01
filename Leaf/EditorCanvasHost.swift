@@ -56,7 +56,10 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     var onOutlineChanged: ((DocumentOutline, BlockID?) -> Void)?
     var onActiveOutlineHeadingChanged: ((BlockID?) -> Void)?
     var onOpenDroppedMarkdownURLs: (([URL]) -> Void)?
+    var onOpenLocalMarkdownLink: ((LocalMarkdownLinkTarget) -> Void)?
+    var activeDocumentURLProvider: (() -> URL?)?
     var urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    private(set) var lastLinkNavigationError: LinkNavigationError?
     /// Test hook to force Reduce Motion on or off; when `nil`, follows macOS accessibility setting.
     var reduceMotionOverride: Bool? {
         didSet {
@@ -2917,7 +2920,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             isEditingExistingLink: false,
             text: selectedText,
             destination: "",
-            documentURL: session.documentURL
+            documentURL: currentLinkBaseDocumentURL
         )
         let rect = flowView.boundingRect(for: selection)
         presentLinkPopover(model: model, anchorRect: rect, in: flowView)
@@ -3060,7 +3063,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             isEditingExistingLink: existingLink != nil,
             text: selectedText,
             destination: existingLink?.destination ?? "",
-            documentURL: session.documentURL
+            documentURL: currentLinkBaseDocumentURL
         )
 
         dismissLinkPopover()
@@ -3085,10 +3088,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             )
             self.finishTableCellLinkEdit(blockID: blockID, coordinate: coordinate, caretOffset: caret)
         }
-        model.onOpen = { [weak self] url in
+        model.onOpen = { [weak self] target in
             guard let self else { return }
-            _ = self.urlOpener(url)
-            self.dismissLinkPopover()
+            self.openLinkTarget(target)
         }
         model.onCancel = { [weak self] in
             self?.dismissLinkPopover()
@@ -3118,7 +3120,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             isEditingExistingLink: true,
             text: link.text,
             destination: link.destination,
-            documentURL: session.documentURL
+            documentURL: currentLinkBaseDocumentURL
         )
         presentLinkPopover(model: model, anchorRect: anchorRect, in: flowView)
     }
@@ -3144,10 +3146,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             self.reloadFromSession(caretPosition: caret, animated: false)
             self.notifyDocumentDidMutate()
         }
-        model.onOpen = { [weak self] url in
+        model.onOpen = { [weak self] target in
             guard let self else { return }
-            _ = self.urlOpener(url)
-            self.dismissLinkPopover()
+            self.openLinkTarget(target)
         }
         model.onCancel = { [weak self] in
             self?.dismissLinkPopover()
@@ -3178,6 +3179,46 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
         if anchorView.window != nil {
             popover.show(relativeTo: anchorRect, of: anchorView, preferredEdge: .maxY)
+        }
+    }
+
+    private var currentLinkBaseDocumentURL: URL? {
+        activeDocumentURLProvider?() ?? session.documentURL
+    }
+
+    private func openLinkTarget(_ target: LinkNavigationTarget) {
+        lastLinkNavigationError = nil
+        dismissLinkPopover()
+
+        switch target {
+        case .external(let url):
+            _ = urlOpener(url)
+        case .currentDocument:
+            // Heading anchor jumping inside the current document is handled in ticket #02.
+            break
+        case .requiresSavedDocument(let rawDestination):
+            reportLinkNavigationError(.requiresSavedDocument(destination: rawDestination))
+        case .invalidLocalMarkdown(let rawDestination):
+            reportLinkNavigationError(.invalidPath(destination: rawDestination))
+        case .localMarkdown(let target):
+            onOpenLocalMarkdownLink?(target)
+        }
+    }
+
+    func reportLinkNavigationError(_ error: LinkNavigationError) {
+        lastLinkNavigationError = error
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = error.title
+        alert.informativeText = error.message
+        alert.addButton(withTitle: "好")
+        if let window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
         }
     }
 

@@ -16,6 +16,7 @@
 		A100002B0000000000000001 /* UnusedAssetAuditService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002B0000000000000001 /* UnusedAssetAuditService.swift */; };
 		A100002C0000000000000001 /* UnusedAssetCleanupSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002C0000000000000001 /* UnusedAssetCleanupSheet.swift */; };
 		A100000A0000000000000001 /* LinkPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A0000000000000001 /* LinkPopoverView.swift */; };
+		A100002E0000000000000001 /* LinkNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002E0000000000000001 /* LinkNavigation.swift */; };
 		A100000B0000000000000001 /* HeavyBlockViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000B0000000000000001 /* HeavyBlockViews.swift */; };
 		A100000C0000000000000001 /* TableBlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000C0000000000000001 /* TableBlockView.swift */; };
 		A100000D0000000000000001 /* ImageAssetPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000D0000000000000001 /* ImageAssetPipeline.swift */; };
@@ -96,6 +97,7 @@
 		A200002B0000000000000001 /* UnusedAssetAuditService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnusedAssetAuditService.swift; sourceTree = "<group>"; };
 		A200002C0000000000000001 /* UnusedAssetCleanupSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnusedAssetCleanupSheet.swift; sourceTree = "<group>"; };
 		A200000A0000000000000001 /* LinkPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkPopoverView.swift; sourceTree = "<group>"; };
+		A200002E0000000000000001 /* LinkNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkNavigation.swift; sourceTree = "<group>"; };
 		A200000B0000000000000001 /* HeavyBlockViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeavyBlockViews.swift; sourceTree = "<group>"; };
 		A200000C0000000000000001 /* TableBlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TableBlockView.swift; sourceTree = "<group>"; };
 		A200000D0000000000000001 /* ImageAssetPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageAssetPipeline.swift; sourceTree = "<group>"; };
@@ -184,6 +186,7 @@
 				A20000040000000000000001 /* EditorCanvasHost.swift */,
 				A20000050000000000000001 /* FlowTextView.swift */,
 				A200000A0000000000000001 /* LinkPopoverView.swift */,
+				A200002E0000000000000001 /* LinkNavigation.swift */,
 				A200000B0000000000000001 /* HeavyBlockViews.swift */,
 				A200000C0000000000000001 /* TableBlockView.swift */,
 				A200000D0000000000000001 /* ImageAssetPipeline.swift */,
@@ -399,6 +402,7 @@
 				A10000040000000000000001 /* EditorCanvasHost.swift in Sources */,
 				A10000050000000000000001 /* FlowTextView.swift in Sources */,
 				A100000A0000000000000001 /* LinkPopoverView.swift in Sources */,
+				A100002E0000000000000001 /* LinkNavigation.swift in Sources */,
 				A100000B0000000000000001 /* HeavyBlockViews.swift in Sources */,
 				A100000C0000000000000001 /* TableBlockView.swift in Sources */,
 				A100000D0000000000000001 /* ImageAssetPipeline.swift in Sources */,
