@@ -28,12 +28,14 @@ final class LinkPopoverModel {
     var destination: String {
         didSet {
             guard !isSyncingDestinationInternally else { return }
+            pickedHeadingBlockID = nil
             commitDestinationForCandidates(destination)
         }
     }
 
     private(set) var headingCandidates: [HeadingAnchor] = []
     private(set) var selectedHeadingCandidateID: BlockID?
+    private(set) var pickedHeadingBlockID: BlockID?
     private(set) var isHeadingPickerDismissed: Bool
     private(set) var isComposingText: Bool = false
     private(set) var isComposingDestination: Bool = false
@@ -128,6 +130,9 @@ final class LinkPopoverModel {
             return
         }
 
+        if newValue != destination || isComposing {
+            pickedHeadingBlockID = nil
+        }
         isComposingDestination = isComposing
         setDestinationInternally(newValue)
 
@@ -167,6 +172,7 @@ final class LinkPopoverModel {
         isComposingDestination = false
         setDestinationInternally(candidate.fragment)
         committedDestinationForCandidates = candidate.fragment
+        pickedHeadingBlockID = candidate.id
         destinationProgrammaticUpdateNonce &+= 1
 
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -436,22 +442,17 @@ private struct LinkPopoverTextField: NSViewRepresentable {
         let forceProgrammaticSync = programmaticUpdateNonce != context.coordinator.lastProgrammaticUpdateNonce
         if forceProgrammaticSync {
             context.coordinator.lastProgrammaticUpdateNonce = programmaticUpdateNonce
+        }
+
+        let isMarked = fieldEditor?.hasMarkedText() ?? false
+        let needsSync = forceProgrammaticSync || (!isMarked && nsView.stringValue != text)
+        if needsSync {
             nsView.popoverFieldEditor.performProgrammaticSync {
                 if nsView.stringValue != text {
                     nsView.stringValue = text
                 }
                 if let editor = nsView.currentEditor() as? NSTextView {
                     Self.moveCaretToEnd(of: text, in: editor)
-                }
-            }
-        } else {
-            let isMarked = fieldEditor?.hasMarkedText() ?? false
-            if !isMarked && nsView.stringValue != text {
-                nsView.popoverFieldEditor.performProgrammaticSync {
-                    nsView.stringValue = text
-                    if let editor = nsView.currentEditor() as? NSTextView {
-                        Self.moveCaretToEnd(of: text, in: editor)
-                    }
                 }
             }
         }
@@ -631,15 +632,15 @@ struct LinkPopoverView: View {
     private var headingCandidateList: some View {
         let rowHeight: CGFloat = 28
         let listHeight = min(CGFloat(model.headingCandidates.count) * rowHeight + 8, 176)
+        let selectedCandidateID = model.selectedHeadingCandidateID ?? model.headingCandidates.first?.id
 
         return ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(model.headingCandidates) { candidate in
-                        let isSelected = model.selectedHeadingCandidate?.id == candidate.id
                         LinkPopoverHeadingCandidateRow(
                             candidate: candidate,
-                            isSelected: isSelected,
+                            isSelected: candidate.id == selectedCandidateID,
                             palette: palette,
                             onSelect: { model.selectHeadingCandidate(candidate) }
                         )

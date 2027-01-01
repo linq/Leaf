@@ -297,18 +297,28 @@ public struct DocumentOutline: Equatable, Sendable {
         result.reserveCapacity(items.count)
         var usedAnchors: Set<String> = []
         usedAnchors.reserveCapacity(items.count)
+        var nextSuffixByBase: [String: Int] = [:]
+        nextSuffixByBase.reserveCapacity(items.count)
 
         for (outlineIndex, item) in items.enumerated() {
             let base = Self.normalizedHeadingAnchorBase(for: item.title)
             guard !base.isEmpty else { continue }
 
-            var unique = base
-            if usedAnchors.contains(unique) {
-                var suffix = 1
-                while usedAnchors.contains("\(base)-\(suffix)") {
-                    suffix += 1
+            let unique: String
+            if !usedAnchors.contains(base) {
+                unique = base
+                if nextSuffixByBase[base] == nil {
+                    nextSuffixByBase[base] = 1
                 }
-                unique = "\(base)-\(suffix)"
+            } else {
+                var suffix = nextSuffixByBase[base] ?? 1
+                var candidate = "\(base)-\(suffix)"
+                while usedAnchors.contains(candidate) {
+                    suffix += 1
+                    candidate = "\(base)-\(suffix)"
+                }
+                unique = candidate
+                nextSuffixByBase[base] = suffix + 1
             }
             usedAnchors.insert(unique)
 
@@ -379,8 +389,8 @@ public struct DocumentOutline: Equatable, Sendable {
 
         let needle = trimmedQuery.precomposedStringWithCanonicalMapping.lowercased()
         return anchors.filter { candidate in
-            candidate.title.precomposedStringWithCanonicalMapping.lowercased().contains(needle)
-                || candidate.anchor.precomposedStringWithCanonicalMapping.lowercased().contains(needle)
+            candidate.anchor.contains(needle)
+                || candidate.title.precomposedStringWithCanonicalMapping.lowercased().contains(needle)
         }
     }
 }

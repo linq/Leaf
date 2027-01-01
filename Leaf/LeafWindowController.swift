@@ -72,6 +72,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private(set) var isSidebarVisible: Bool = false
     private(set) var lastSidebarTransitionUsedAnimation: Bool = false
     private(set) var lastSidebarTransitionDuration: TimeInterval = 0
+    private(set) var isTornDown: Bool = false
 
     private let rootView = LeafWindowRootView()
     private let sidebarToggleAccessory = NSTitlebarAccessoryViewController()
@@ -155,7 +156,17 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         performWindowTeardown()
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        LinkNavigationCoordinator.shared.handleDocumentWindowActivated(self)
+    }
+
+    func windowDidBecomeMain(_ notification: Notification) {
+        LinkNavigationCoordinator.shared.handleDocumentWindowActivated(self)
+    }
+
     private func performWindowTeardown() {
+        isTornDown = true
+        LinkNavigationCoordinator.shared.invalidateNavigations(from: self)
         unusedAssetCoordinator.teardown(hostWindow: window)
         sidebarModel.workspaceStore.stopWatching()
         canvasHost.teardown()
@@ -773,25 +784,32 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     private func openLocalMarkdownLink(_ target: LocalMarkdownLinkTarget) {
         let canonical = WorkspaceDirectoryScanner.canonicalURL(target.url)
-        let token = LinkNavigationCoordinator.shared.beginNavigation(targetDocumentURL: canonical)
 
         if let currentURL = resolvedActiveDocumentURL,
            WorkspaceDirectoryScanner.canonicalURL(currentURL) == canonical {
+            LinkNavigationCoordinator.shared.beginNavigation(targetDocumentURL: canonical)
             window?.makeKeyAndOrderFront(nil)
-            navigateToHeadingIfPresent(in: self, target: target)
+            Self.navigateToHeadingIfPresent(in: self, target: target)
             return
         }
 
         if let existingDocument = existingOpenDocument(forCanonicalURL: canonical) {
-            activateOpenDocument(existingDocument)
-            navigateToHeadingIfPresent(in: existingDocument, target: target)
+            LinkNavigationCoordinator.shared.beginNavigation(targetDocumentURL: canonical)
+            Self.activateOpenDocument(existingDocument)
+            Self.navigateToHeadingIfPresent(in: existingDocument, target: target)
             return
         }
 
         if let validationError = Self.validateLocalMarkdownFile(at: canonical, target: target) {
+            LinkNavigationCoordinator.shared.invalidateNavigation()
             canvasHost.reportLinkNavigationError(validationError)
             return
         }
+
+        let token = LinkNavigationCoordinator.shared.beginNavigation(
+            targetDocumentURL: canonical,
+            sourceController: self
+        )
 
         let sourcePresentation = currentWorkspacePresentation()
         let targetInsideSourceWorkspace = sourcePresentation.map {
@@ -806,9 +824,12 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         let currentWindow = window
 
         let handleOpened: LocalMarkdownDocumentOpenCompletion = { [weak self] openedDocument, documentWasAlreadyOpen, error in
-            guard LinkNavigationCoordinator.shared.isCurrent(token) else {
-                // Earlier navigation completed after a newer navigation superseded it: never steal focus.
-                // Close a freshly opened undisplayed document only when the newer navigation is not
+            guard LinkNavigationCoordinator.shared.isCurrent(token),
+                  let self,
+                  !self.isTornDown else {
+                // Earlier navigation completed after a newer navigation, tab/window switch,
+                // external document open, or source window close superseded it: never steal focus.
+                // Close a freshly opened undisplayed document only when no newer navigation is
                 // waiting on the exact same canonical file (AppKit coalesces concurrent opens).
                 if !documentWasAlreadyOpen,
                    let leafDoc = openedDocument,
@@ -818,8 +839,9 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 }
                 return
             }
+            LinkNavigationCoordinator.shared.completeNavigation(token)
             if let error {
-                self?.canvasHost.reportLinkNavigationError(
+                self.canvasHost.reportLinkNavigationError(
                     Self.classifyDocumentOpenError(error, url: target.url)
                 )
                 return
@@ -838,7 +860,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                     openedController.applyWorkspacePresentation(sourcePresentation)
                 }
                 if let openedWindow = openedController.window {
-                    if let self, !shouldCloseCleanUntitledPlaceholder {
+                    if !shouldCloseCleanUntitledPlaceholder {
                         self.tabWindowIfNeeded(openedWindow, into: currentWindow)
                     } else {
                         openedWindow.makeKeyAndOrderFront(nil)
@@ -875,14 +897,6 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 }
             }
         }
-    }
-
-    private func navigateToHeadingIfPresent(in controller: LeafWindowController, target: LocalMarkdownLinkTarget) {
-        Self.navigateToHeadingIfPresent(in: controller, target: target)
-    }
-
-    private func navigateToHeadingIfPresent(in targetDocument: LeafDocument, target: LocalMarkdownLinkTarget) {
-        Self.navigateToHeadingIfPresent(in: targetDocument, target: target)
     }
 
     private static func navigateToHeadingIfPresent(in targetDocument: LeafDocument, target: LocalMarkdownLinkTarget) {
@@ -948,10 +962,6 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             guard let fileURL = doc.fileURL ?? doc.session.documentURL else { return false }
             return WorkspaceDirectoryScanner.canonicalURL(fileURL) == canonical
         }
-    }
-
-    private func activateOpenDocument(_ targetDocument: LeafDocument) {
-        Self.activateOpenDocument(targetDocument)
     }
 
     private static func activateOpenDocument(_ targetDocument: LeafDocument) {

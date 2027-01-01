@@ -3,32 +3,86 @@ import Foundation
 internal struct ReferenceLinkDefinition: Equatable, Sendable {
     /// Normalized CommonMark link label (trimmed, collapsed whitespace, lowercased).
     let normalizedLabel: String
-    /// Exact original raw Markdown text of the definition (without trailing line break).
+    /// Standalone definition text without container markers or a final line break.
     let rawMarkdown: String
+    /// Raw destination text from the definition (angle brackets stripped if wrapped in `<...>`).
+    let rawDestination: String
 }
 
-/// Extracts CommonMark link reference definitions (`[label]: destination "title"`) outside code blocks
-/// and outside occupied visible block line ranges.
+/// Extracts CommonMark link definitions between visible blocks and at paragraph starts.
 internal enum ReferenceLinkDefinitionExtractor {
     private struct SourceLine {
         let number: Int // 1-based
-        let content: String // without trailing line break
-        let lineBreak: String // "\r\n", "\n", or ""
+        let lineBreak: String
+        let effectiveContent: String // container prefixes stripped when inside a container block
+        let containerBytes: Int
+
+        var indentation: Int {
+            containerBytes + effectiveContent.utf8.prefix { $0 == 32 || $0 == 9 }.count
+        }
+    }
+
+    /// Index the source ranges once instead of scanning every list item for each line.
+    struct BlockLines {
+        var occupied = IndexSet()
+        var containers = IndexSet()
+        var paragraphEnds: [Int: Int] = [:]
+    }
+
+    struct InlineOffset {
+        let lines: Int
+        let columns: Int
+    }
+
+    struct Extraction {
+        var definitions: [ReferenceLinkDefinition] = []
+        /// cmark numbers inline nodes from the paragraph start, before stripping definitions.
+        var inlineOffsets: [Int: InlineOffset] = [:]
     }
 
     static func extract(
         from source: String,
-        occupiedLineRanges: [ClosedRange<Int>] = []
-    ) -> [ReferenceLinkDefinition] {
-        guard !source.isEmpty else { return [] }
-        let lines = splitLines(source)
-        var results: [ReferenceLinkDefinition] = []
+        blockLines: BlockLines = BlockLines()
+    ) -> Extraction {
+        var result = Extraction()
+        guard !source.isEmpty else { return result }
+        let occupied = blockLines.occupied
+        let lines = splitLines(source, containerLines: blockLines.containers)
         var activeFence: (char: Character, length: Int)? = nil
         var index = 0
 
         while index < lines.count {
             let line = lines[index]
-            let content = line.content
+
+            if occupied.contains(line.number) {
+                activeFence = nil
+                // A paragraph can start with consecutive definitions. Never search for
+                // more definitions after the first line of actual prose.
+                if let end = blockLines.paragraphEnds[line.number], end <= lines.count {
+                    let start = index
+                    let prefix = lines[index..<(end - 1)]
+                    while index < prefix.endIndex,
+                          let (definition, next) = parseDefinition(startingAt: index, in: prefix) {
+                        result.definitions.append(definition)
+                        index = next
+                    }
+                    let skipped = index - start
+                    if skipped > 0 {
+                        let initialIndent = line.indentation
+                        for visible in lines[index..<end] {
+                            result.inlineOffsets[visible.number - skipped] = InlineOffset(
+                                lines: skipped, columns: visible.indentation - initialIndent
+                            )
+                        }
+                    }
+                    index = end
+                    continue
+                }
+                index += 1
+                continue
+            }
+
+            let content = line.effectiveContent
 
             if let fence = activeFence {
                 if isClosingFence(content, char: fence.char, minLength: fence.length) {
@@ -44,61 +98,115 @@ internal enum ReferenceLinkDefinitionExtractor {
                 continue
             }
 
-            if isLineOccupied(line.number, in: occupiedLineRanges) {
-                index += 1
-                continue
-            }
-
             if let (definition, nextIndex) = parseDefinition(
                 startingAt: index,
-                in: lines,
-                occupiedLineRanges: occupiedLineRanges
+                in: lines[...],
+                occupied: occupied
             ) {
-                results.append(definition)
+                result.definitions.append(definition)
                 index = nextIndex
             } else {
                 index += 1
             }
         }
 
-        return results
+        return result
     }
 
-    private static func splitLines(_ source: String) -> [SourceLine] {
+    private static func splitLines(
+        _ source: String,
+        containerLines: IndexSet
+    ) -> [SourceLine] {
         var lines: [SourceLine] = []
         var lineNumber = 1
         var cursor = source.startIndex
 
         while cursor < source.endIndex {
             let lineStart = cursor
-            while cursor < source.endIndex, source[cursor] != "\n", source[cursor] != "\r" {
+            while cursor < source.endIndex,
+                  source[cursor] != "\n",
+                  source[cursor] != "\r",
+                  source[cursor] != "\r\n" {
                 cursor = source.index(after: cursor)
             }
             let content = String(source[lineStart..<cursor])
             var lineBreak = ""
             if cursor < source.endIndex {
-                if source[cursor] == "\r" {
-                    let next = source.index(after: cursor)
-                    if next < source.endIndex, source[next] == "\n" {
-                        lineBreak = "\r\n"
-                        cursor = source.index(after: next)
-                    } else {
-                        lineBreak = "\r"
-                        cursor = next
-                    }
+                let ch = source[cursor]
+                if ch == "\r\n" {
+                    lineBreak = "\r\n"
+                } else if ch == "\r" {
+                    lineBreak = "\r"
                 } else {
                     lineBreak = "\n"
-                    cursor = source.index(after: cursor)
                 }
+                cursor = source.index(after: cursor)
             }
-            lines.append(SourceLine(number: lineNumber, content: content, lineBreak: lineBreak))
+            let effective = containerLines.contains(lineNumber)
+                ? stripContainerPrefix(content)
+                : content
+            lines.append(
+                SourceLine(
+                    number: lineNumber,
+                    lineBreak: lineBreak,
+                    effectiveContent: effective,
+                    containerBytes: content.utf8.count - effective.utf8.count
+                )
+            )
             lineNumber += 1
         }
         return lines
     }
 
-    private static func isLineOccupied(_ lineNumber: Int, in ranges: [ClosedRange<Int>]) -> Bool {
-        ranges.contains { $0.contains(lineNumber) }
+    /// Strips nested blockquote (`>`) and list item (`-`, `*`, `+`, `1.`, `1)`) markers and
+    /// container indentation from a line inside a CommonMark container block.
+    private static func stripContainerPrefix(_ line: String) -> String {
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            var scan = idx
+            while scan < line.endIndex, line[scan] == " " || line[scan] == "\t" {
+                scan = line.index(after: scan)
+            }
+            guard scan < line.endIndex else {
+                return ""
+            }
+            let ch = line[scan]
+            if ch == ">" {
+                var after = line.index(after: scan)
+                if after < line.endIndex, line[after] == " " || line[after] == "\t" {
+                    after = line.index(after: after)
+                }
+                idx = after
+                continue
+            }
+            if ch == "-" || ch == "*" || ch == "+" {
+                let after = line.index(after: scan)
+                if after == line.endIndex || line[after] == " " || line[after] == "\t" {
+                    idx = after == line.endIndex ? after : line.index(after: after)
+                    continue
+                }
+            }
+            if ch.isASCII && ch.isNumber {
+                var digitScan = scan
+                var digits = 0
+                while digitScan < line.endIndex,
+                      line[digitScan].isASCII && line[digitScan].isNumber,
+                      digits < 10 {
+                    digits += 1
+                    digitScan = line.index(after: digitScan)
+                }
+                if digits <= 9, digitScan < line.endIndex,
+                   line[digitScan] == "." || line[digitScan] == ")" {
+                    let after = line.index(after: digitScan)
+                    if after == line.endIndex || line[after] == " " || line[after] == "\t" {
+                        idx = after == line.endIndex ? after : line.index(after: after)
+                        continue
+                    }
+                }
+            }
+            return String(line[scan...])
+        }
+        return ""
     }
 
     private static func openingFence(_ line: String) -> (char: Character, length: Int)? {
@@ -148,10 +256,10 @@ internal enum ReferenceLinkDefinitionExtractor {
 
     private static func parseDefinition(
         startingAt startIndex: Int,
-        in lines: [SourceLine],
-        occupiedLineRanges: [ClosedRange<Int>]
+        in lines: ArraySlice<SourceLine>,
+        occupied: IndexSet = []
     ) -> (ReferenceLinkDefinition, Int)? {
-        let firstLine = lines[startIndex].content
+        let firstLine = lines[startIndex].effectiveContent
         var idx = firstLine.startIndex
         var leadingSpaces = 0
         while idx < firstLine.endIndex, firstLine[idx] == " ", leadingSpaces < 4 {
@@ -168,11 +276,11 @@ internal enum ReferenceLinkDefinitionExtractor {
         var labelChars = ""
         var foundCloseBracket = false
 
-        labelLoop: while lineIdx < lines.count {
-            if lineIdx > startIndex, isLineOccupied(lines[lineIdx].number, in: occupiedLineRanges) {
+        labelLoop: while lineIdx < lines.endIndex {
+            if lineIdx > startIndex, occupied.contains(lines[lineIdx].number) {
                 return nil
             }
-            let current = lines[lineIdx].content
+            let current = lines[lineIdx].effectiveContent
             if lineIdx > startIndex, current.trimmingCharacters(in: .whitespaces).isEmpty {
                 return nil
             }
@@ -202,8 +310,8 @@ internal enum ReferenceLinkDefinitionExtractor {
             }
             labelChars.append(" ")
             lineIdx += 1
-            if lineIdx < lines.count {
-                idx = lines[lineIdx].content.startIndex
+            if lineIdx < lines.endIndex {
+                idx = lines[lineIdx].effectiveContent.startIndex
             }
         }
 
@@ -211,7 +319,7 @@ internal enum ReferenceLinkDefinitionExtractor {
         let normalizedLabel = normalizeLabel(labelChars)
         guard !normalizedLabel.isEmpty else { return nil }
 
-        let labelLine = lines[lineIdx].content
+        let labelLine = lines[lineIdx].effectiveContent
         guard idx < labelLine.endIndex, labelLine[idx] == ":" else {
             return nil
         }
@@ -221,20 +329,30 @@ internal enum ReferenceLinkDefinitionExtractor {
         skipSpacesAndTabs(in: labelLine, index: &idx)
         if idx == labelLine.endIndex {
             let nextLineIdx = lineIdx + 1
-            guard nextLineIdx < lines.count,
-                  !isLineOccupied(lines[nextLineIdx].number, in: occupiedLineRanges),
-                  !lines[nextLineIdx].content.trimmingCharacters(in: .whitespaces).isEmpty else {
+            guard nextLineIdx < lines.endIndex,
+                  !occupied.contains(lines[nextLineIdx].number),
+                  !lines[nextLineIdx].effectiveContent.trimmingCharacters(in: .whitespaces).isEmpty else {
                 return nil
             }
             lineIdx = nextLineIdx
-            idx = lines[lineIdx].content.startIndex
-            skipSpacesAndTabs(in: lines[lineIdx].content, index: &idx)
+            idx = lines[lineIdx].effectiveContent.startIndex
+            skipSpacesAndTabs(in: lines[lineIdx].effectiveContent, index: &idx)
         }
 
         // Parse destination on lines[lineIdx].
-        let destLine = lines[lineIdx].content
+        let destLine = lines[lineIdx].effectiveContent
+        let destStart = idx
         guard parseDestination(in: destLine, index: &idx) else {
             return nil
+        }
+        let rawDestinationToken = String(destLine[destStart..<idx])
+        let rawDestination: String
+        if rawDestinationToken.hasPrefix("<"),
+           rawDestinationToken.hasSuffix(">"),
+           rawDestinationToken.count >= 2 {
+            rawDestination = String(rawDestinationToken.dropFirst().dropLast())
+        } else {
+            rawDestination = rawDestinationToken
         }
 
         let destEndLineIdx = lineIdx
@@ -243,9 +361,9 @@ internal enum ReferenceLinkDefinitionExtractor {
         // Case 1: Nothing left on the destination line -> valid without title; optionally check next line for title.
         if idx == destLine.endIndex {
             let nextLineIdx = destEndLineIdx + 1
-            if nextLineIdx < lines.count,
-               !isLineOccupied(lines[nextLineIdx].number, in: occupiedLineRanges) {
-                let nextLine = lines[nextLineIdx].content
+            if nextLineIdx < lines.endIndex,
+               !occupied.contains(lines[nextLineIdx].number) {
+                let nextLine = lines[nextLineIdx].effectiveContent
                 var titleIdx = nextLine.startIndex
                 skipSpacesAndTabs(in: nextLine, index: &titleIdx)
                 if titleIdx < nextLine.endIndex,
@@ -254,14 +372,28 @@ internal enum ReferenceLinkDefinitionExtractor {
                        startingAtLine: nextLineIdx,
                        startIndex: titleIdx,
                        in: lines,
-                       occupiedLineRanges: occupiedLineRanges
+                       occupied: occupied
                    ) {
                     let raw = joinLines(lines, from: startIndex, through: titleEndLineIdx)
-                    return (ReferenceLinkDefinition(normalizedLabel: normalizedLabel, rawMarkdown: raw), titleEndLineIdx + 1)
+                    return (
+                        ReferenceLinkDefinition(
+                            normalizedLabel: normalizedLabel,
+                            rawMarkdown: raw,
+                            rawDestination: rawDestination
+                        ),
+                        titleEndLineIdx + 1
+                    )
                 }
             }
             let raw = joinLines(lines, from: startIndex, through: destEndLineIdx)
-            return (ReferenceLinkDefinition(normalizedLabel: normalizedLabel, rawMarkdown: raw), destEndLineIdx + 1)
+            return (
+                ReferenceLinkDefinition(
+                    normalizedLabel: normalizedLabel,
+                    rawMarkdown: raw,
+                    rawDestination: rawDestination
+                ),
+                destEndLineIdx + 1
+            )
         }
 
         // Case 2: Remainder on destination line -> must have whitespace separator + valid title to end of line.
@@ -271,12 +403,19 @@ internal enum ReferenceLinkDefinitionExtractor {
                   startingAtLine: destEndLineIdx,
                   startIndex: idx,
                   in: lines,
-                  occupiedLineRanges: occupiedLineRanges
+                  occupied: occupied
               ) else {
             return nil
         }
         let raw = joinLines(lines, from: startIndex, through: titleEndLineIdx)
-        return (ReferenceLinkDefinition(normalizedLabel: normalizedLabel, rawMarkdown: raw), titleEndLineIdx + 1)
+        return (
+            ReferenceLinkDefinition(
+                normalizedLabel: normalizedLabel,
+                rawMarkdown: raw,
+                rawDestination: rawDestination
+            ),
+            titleEndLineIdx + 1
+        )
     }
 
     @discardableResult
@@ -288,7 +427,12 @@ internal enum ReferenceLinkDefinitionExtractor {
         return index != start
     }
 
-    private static func parseDestination(in line: String, index: inout String.Index) -> Bool {
+    internal static func parseDestination<S: StringProtocol>(
+        in line: S,
+        index: inout S.Index,
+        stopAtLineBreak: Bool = false,
+        stopAtUnbalancedClosingParen: Bool = false
+    ) -> Bool {
         guard index < line.endIndex else { return false }
         if line[index] == "<" {
             index = line.index(after: index)
@@ -302,7 +446,7 @@ internal enum ReferenceLinkDefinitionExtractor {
                     }
                     return false
                 }
-                if ch == "<" {
+                if ch == "<" || ch == "\n" || ch == "\r" || ch == "\r\n" {
                     return false
                 }
                 if ch == ">" {
@@ -318,7 +462,7 @@ internal enum ReferenceLinkDefinitionExtractor {
         var parenDepth = 0
         while index < line.endIndex {
             let ch = line[index]
-            if ch == " " || ch == "\t" {
+            if ch == " " || ch == "\t" || (stopAtLineBreak && (ch == "\n" || ch == "\r" || ch == "\r\n")) {
                 break
             }
             if let ascii = ch.asciiValue, ascii < 0x20 || ascii == 0x7F {
@@ -334,6 +478,9 @@ internal enum ReferenceLinkDefinitionExtractor {
                 parenDepth += 1
             } else if ch == ")" {
                 if parenDepth == 0 {
+                    if stopAtUnbalancedClosingParen {
+                        break
+                    }
                     return false
                 }
                 parenDepth -= 1
@@ -350,20 +497,21 @@ internal enum ReferenceLinkDefinitionExtractor {
     private static func parseTitle(
         startingAtLine startLineIdx: Int,
         startIndex: String.Index,
-        in lines: [SourceLine],
-        occupiedLineRanges: [ClosedRange<Int>]
+        in lines: ArraySlice<SourceLine>,
+        occupied: IndexSet
     ) -> Int? {
-        let opener = lines[startLineIdx].content[startIndex]
+        let firstTitleLine = lines[startLineIdx].effectiveContent
+        let opener = firstTitleLine[startIndex]
         let closer: Character = opener == "(" ? ")" : opener
 
         var lineIdx = startLineIdx
-        var idx = lines[startLineIdx].content.index(after: startIndex)
+        var idx = firstTitleLine.index(after: startIndex)
 
-        while lineIdx < lines.count {
-            if lineIdx > startLineIdx, isLineOccupied(lines[lineIdx].number, in: occupiedLineRanges) {
+        while lineIdx < lines.endIndex {
+            if lineIdx > startLineIdx, occupied.contains(lines[lineIdx].number) {
                 return nil
             }
-            let current = lines[lineIdx].content
+            let current = lines[lineIdx].effectiveContent
             if lineIdx > startLineIdx, current.trimmingCharacters(in: .whitespaces).isEmpty {
                 return nil
             }
@@ -387,17 +535,21 @@ internal enum ReferenceLinkDefinitionExtractor {
                 idx = current.index(after: idx)
             }
             lineIdx += 1
-            if lineIdx < lines.count {
-                idx = lines[lineIdx].content.startIndex
+            if lineIdx < lines.endIndex {
+                idx = lines[lineIdx].effectiveContent.startIndex
             }
         }
         return nil
     }
 
-    private static func joinLines(_ lines: [SourceLine], from start: Int, through end: Int) -> String {
+    private static func joinLines(
+        _ lines: ArraySlice<SourceLine>,
+        from start: Int,
+        through end: Int
+    ) -> String {
         var result = ""
         for i in start...end {
-            result += lines[i].content
+            result += lines[i].effectiveContent
             if i < end {
                 result += lines[i].lineBreak
             }
@@ -405,9 +557,9 @@ internal enum ReferenceLinkDefinitionExtractor {
         return result
     }
 
-    private static func normalizeLabel(_ raw: String) -> String {
+    internal static func normalizeLabel(_ raw: String) -> String {
         let components = raw.split { ch in
-            ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+            ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "\r\n"
         }
         return components.joined(separator: " ").lowercased()
     }

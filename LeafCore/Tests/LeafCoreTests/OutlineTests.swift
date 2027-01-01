@@ -670,4 +670,101 @@ struct OutlineTests {
         #expect(session.undo())
         #expect(session.serializeMarkdown() == original)
     }
+
+    @Test("re-anchors picked heading link when editing an earlier heading causes a slug collision, with single-step undo and no BlockID leak")
+    func pickedHeadingLinkReanchorsAfterHeadingEditCollision() throws {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        let original = "# \n\n## Intro\n"
+        session.load(markdown: original)
+
+        let emptyHeadingID = session.blocks[0].id
+        let targetIntroID = session.blocks[1].id
+        let picked = try #require(session.headingLinkCandidates(forDestination: "#intro")?.first)
+        #expect(picked.blockID == targetIntroID)
+        #expect(picked.fragment == "#intro")
+
+        _ = session.setLink(
+            in: .collapsed(at: DocumentPosition(blockID: emptyHeadingID, utf16Offset: 0)),
+            text: picked.title,
+            destination: picked.fragment,
+            targetHeadingBlockID: picked.blockID
+        )
+
+        let saved = session.serializeMarkdown()
+        #expect(saved == "# [Intro](#intro-1)\n\n## Intro\n")
+        #expect(!saved.contains(emptyHeadingID.rawValue.uuidString))
+        #expect(!saved.contains(targetIntroID.rawValue.uuidString))
+
+        let reloaded = EditorSession(assetStore: InMemoryAssetStore())
+        reloaded.load(markdown: saved)
+        let savedLink = try #require(reloaded.link(at: DocumentPosition(blockID: reloaded.blocks[0].id, utf16Offset: 1)))
+        #expect(savedLink.destination == "#intro-1")
+        let resolved = try #require(reloaded.resolveHeading(forRawFragment: savedLink.destination))
+        #expect(resolved.outlineIndex == 1)
+        #expect(resolved.blockID == reloaded.blocks[1].id)
+
+        // Single-step Undo restores the empty heading; Redo restores the re-anchored link.
+        #expect(session.undo())
+        #expect(session.serializeMarkdown() == original)
+        #expect(!session.canUndo)
+        #expect(session.redo())
+        #expect(session.serializeMarkdown() == saved)
+
+        // Clearing link text after picking a heading candidate keeps visible text stable so the link still targets H2.
+        #expect(session.undo())
+        _ = session.setLink(
+            in: .collapsed(at: DocumentPosition(blockID: emptyHeadingID, utf16Offset: 0)),
+            text: "",
+            destination: picked.fragment,
+            targetHeadingBlockID: picked.blockID
+        )
+        let savedEmptyText = session.serializeMarkdown()
+        #expect(savedEmptyText == "# [#intro](#intro-1)\n\n## Intro\n")
+        let reloadedEmptyText = EditorSession(assetStore: InMemoryAssetStore())
+        reloadedEmptyText.load(markdown: savedEmptyText)
+        let resolvedEmptyText = try #require(reloadedEmptyText.resolveHeading(forRawFragment: "#intro-1"))
+        #expect(resolvedEmptyText.outlineIndex == 1)
+
+        // Without a picked targetHeadingBlockID, handwritten destination is respected verbatim.
+        #expect(session.undo())
+        _ = session.setLink(
+            in: .collapsed(at: DocumentPosition(blockID: emptyHeadingID, utf16Offset: 0)),
+            text: "Intro",
+            destination: "#intro"
+        )
+        #expect(session.serializeMarkdown() == "# [Intro](#intro)\n\n## Intro\n")
+    }
+
+    @Test("disambiguates duplicate headings and pre-existing numeric-suffix collisions uniquely in linear time")
+    func duplicateHeadingsWithNumericSuffixCollisionsResolveUniquely() {
+        // Explicit numeric suffix appearing BEFORE duplicate base titles must not be reused.
+        let beforeItems = ["概述-1", "概述", "概述", "概述"].map {
+            OutlineItem(id: BlockID(), level: 2, title: $0)
+        }
+        let beforeOutline = DocumentOutline(items: beforeItems, tree: [])
+        #expect(beforeOutline.headingAnchors.map(\.anchor) == ["概述-1", "概述", "概述-2", "概述-3"])
+
+        // Interleaved duplicate bases and explicit numeric suffixes keep every anchor unique.
+        let interleavedItems = ["概述", "概述", "概述-1", "概述", "概述-2", "概述-1"].map {
+            OutlineItem(id: BlockID(), level: 2, title: $0)
+        }
+        let interleavedOutline = DocumentOutline(items: interleavedItems, tree: [])
+        #expect(
+            interleavedOutline.headingAnchors.map(\.anchor)
+                == ["概述", "概述-1", "概述-1-1", "概述-2", "概述-2-1", "概述-1-2"]
+        )
+
+        // Large duplicate run with pre-occupied suffix `"section-50"` skips the collision cleanly.
+        var largeItems: [OutlineItem] = [OutlineItem(id: BlockID(), level: 1, title: "Section-50")]
+        largeItems.append(contentsOf: (0..<200).map { _ in OutlineItem(id: BlockID(), level: 1, title: "Section") })
+        let largeOutline = DocumentOutline(items: largeItems, tree: [])
+        let anchors = largeOutline.headingAnchorCandidates(matching: "section").map(\.anchor)
+        #expect(anchors.count == 201)
+        #expect(Set(anchors).count == 201)
+        #expect(anchors[0] == "section-50")
+        #expect(anchors[1] == "section")
+        #expect(anchors[50] == "section-49")
+        #expect(anchors[51] == "section-51")
+        #expect(anchors[200] == "section-200")
+    }
 }

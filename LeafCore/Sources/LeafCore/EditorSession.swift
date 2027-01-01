@@ -1086,17 +1086,24 @@ public final class EditorSession {
     public func setLink(
         in selection: DocumentSelection,
         text: String,
-        destination: String
+        destination: String,
+        targetHeadingBlockID: BlockID? = nil
     ) -> DocumentPosition {
         recordUndoMutation {
-            setLinkUnrecorded(in: selection, text: text, destination: destination)
+            setLinkUnrecorded(
+                in: selection,
+                text: text,
+                destination: destination,
+                targetHeadingBlockID: targetHeadingBlockID
+            )
         }
     }
 
     private func setLinkUnrecorded(
         in selection: DocumentSelection,
         text: String,
-        destination: String
+        destination: String,
+        targetHeadingBlockID: BlockID? = nil
     ) -> DocumentPosition {
         guard let range = normalizedRange(for: selection),
               range.startIndex == range.endIndex,
@@ -1109,15 +1116,31 @@ public final class EditorSession {
             return removeLink(in: selection)
         }
 
+        let originalRuns = storedBlocks[range.startIndex].block.runs
         let (merged, newOffset) = Self.applyingLink(
-            to: storedBlocks[range.startIndex].block.runs,
+            to: originalRuns,
             utf16Range: range.startOffset..<range.endOffset,
             text: text,
             destination: trimmedDestination
         )
         storedBlocks[range.startIndex].markDirty(runs: merged)
 
-        let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: newOffset)
+        var finalOffset = newOffset
+        if let targetHeadingBlockID,
+           let resolvedAnchor = headingAnchors.first(where: { $0.blockID == targetHeadingBlockID }),
+           resolvedAnchor.fragment != trimmedDestination {
+            let stableText = text.isEmpty ? trimmedDestination : text
+            let (reanchoredRuns, reanchoredOffset) = Self.applyingLink(
+                to: originalRuns,
+                utf16Range: range.startOffset..<range.endOffset,
+                text: stableText,
+                destination: resolvedAnchor.fragment
+            )
+            storedBlocks[range.startIndex].markDirty(runs: reanchoredRuns)
+            finalOffset = reanchoredOffset
+        }
+
+        let caret = DocumentPosition(blockID: storedBlocks[range.startIndex].block.id, utf16Offset: finalOffset)
         pendingTypingStyle = PendingTypingStyle(style: .plain, position: caret)
         self.selection = .collapsed(at: caret)
         return caret

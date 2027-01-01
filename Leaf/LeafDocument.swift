@@ -88,6 +88,9 @@ final class LeafDocument: NSDocument {
     }
 
     override func showWindows() {
+        LinkNavigationCoordinator.shared.beginNavigation(
+            targetDocumentURL: fileURL.map(WorkspaceDirectoryScanner.canonicalURL)
+        )
         // Finder and File > Open can bypass Leaf's drop handler. Avoid tabbing the
         // first file into an otherwise empty editor and keeping both canvases alive.
         let others = NSDocumentController.shared.documents.filter { $0 !== self }
@@ -483,6 +486,29 @@ final class LeafDocumentController: NSDocumentController {
 
     override var documents: [NSDocument] {
         pending.isEmpty ? super.documents : super.documents + pending
+    }
+
+    override func openDocument(
+        withContentsOf url: URL,
+        display displayDocument: Bool,
+        completionHandler: @escaping (NSDocument?, Bool, (any Error)?) -> Void
+    ) {
+        if displayDocument {
+            let canonical = WorkspaceDirectoryScanner.canonicalURL(url)
+            LinkNavigationCoordinator.shared.beginNavigation(targetDocumentURL: canonical)
+        }
+        super.openDocument(
+            withContentsOf: url,
+            display: displayDocument,
+            completionHandler: completionHandler
+        )
+    }
+
+    override func openUntitledDocumentAndDisplay(_ displayDocument: Bool) throws -> NSDocument {
+        if displayDocument {
+            LinkNavigationCoordinator.shared.invalidateNavigation()
+        }
+        return try super.openUntitledDocumentAndDisplay(displayDocument)
     }
 
     override func addDocument(_ document: NSDocument) {

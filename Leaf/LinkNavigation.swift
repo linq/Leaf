@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import LeafCore
 
@@ -52,7 +53,7 @@ enum LinkNavigationTarget: Equatable, Sendable {
         guard !trimmed.isEmpty else { return nil }
 
         // 1. Explicit URL scheme (RFC 3986): `https://guide.md` stays external; `file:` checks Markdown extension.
-        if let (scheme, remainder) = extractExplicitScheme(from: trimmed) {
+        if let (scheme, remainder) = LinkDestinationSyntax.extractExplicitScheme(from: trimmed) {
             if scheme == "file" {
                 return resolveExplicitFileScheme(remainder: remainder, rawDestination: trimmed)
             }
@@ -135,82 +136,106 @@ enum LinkNavigationTarget: Equatable, Sendable {
         remainder: Substring,
         rawDestination: String
     ) -> LinkNavigationTarget? {
-        let (rawPathAndAuthority, rawFragmentPart) = splitRawPathAndFragment(String(remainder))
+        let (rawAuthorityPathAndQuery, rawFragmentPart) = splitRawPathAndFragment(String(remainder))
+        let rawAuthorityAndPath: String
+        if let queryIndex = rawAuthorityPathAndQuery.firstIndex(of: "?") {
+            rawAuthorityAndPath = String(rawAuthorityPathAndQuery[..<queryIndex])
+        } else {
+            rawAuthorityAndPath = rawAuthorityPathAndQuery
+        }
+        guard !rawAuthorityAndPath.isEmpty, rawAuthorityAndPath != "//" else {
+            return nil
+        }
         let decodedFragment = decodeFragment(rawFragmentPart)
 
-        let rawPath: String
-        if rawPathAndAuthority.hasPrefix("///") {
-            rawPath = String(rawPathAndAuthority.dropFirst(2))
-        } else if rawPathAndAuthority.lowercased().hasPrefix("//localhost/") {
-            rawPath = String(rawPathAndAuthority.dropFirst("//localhost".count))
-        } else if rawPathAndAuthority.hasPrefix("/"), !rawPathAndAuthority.hasPrefix("//") {
-            rawPath = rawPathAndAuthority
+        let rawPath: String?
+        if rawAuthorityAndPath.hasPrefix("///") {
+            rawPath = String(rawAuthorityAndPath.dropFirst(2))
+        } else if rawAuthorityAndPath.lowercased().hasPrefix("//localhost/") {
+            rawPath = String(rawAuthorityAndPath.dropFirst("//localhost".count))
+        } else if rawAuthorityAndPath.hasPrefix("/"), !rawAuthorityAndPath.hasPrefix("//") {
+            rawPath = rawAuthorityAndPath
         } else {
-            let decodedAuthorityPath = singlePercentDecode(rawPathAndAuthority)
-            if decodedAuthorityPath.isEmpty || decodedAuthorityPath == "//" || isMarkdownPath(decodedAuthorityPath) {
+            rawPath = nil
+        }
+
+        if let rawPath {
+            let decodedPath = singlePercentDecode(rawPath)
+            if isMarkdownPath(decodedPath) {
+                if decodedPath.contains("\0") || decodedPath.hasSuffix("/") {
+                    return .invalidLocalMarkdown(rawDestination: rawDestination)
+                }
+                let fileURL = URL(fileURLWithPath: decodedPath).standardizedFileURL
+                return .localMarkdown(LocalMarkdownLinkTarget(
+                    url: fileURL,
+                    fragment: decodedFragment,
+                    rawDestination: rawDestination
+                ))
+            }
+        } else {
+            let decodedAuthorityPath = singlePercentDecode(rawAuthorityAndPath)
+            if isMarkdownPath(decodedAuthorityPath) {
                 return .invalidLocalMarkdown(rawDestination: rawDestination)
             }
-            guard !rawDestination.contains(where: \.isWhitespace),
-                  let url = URL(string: rawDestination) else {
-                return nil
+        }
+
+        guard !rawDestination.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        if rawDestination.contains("\\#") {
+            let escapedPathPart = rawAuthorityPathAndQuery.replacingOccurrences(of: "#", with: "%23")
+            let rebuilt: String
+            if let rawFragmentPart {
+                rebuilt = "file:\(escapedPathPart)#\(rawFragmentPart)"
+            } else {
+                rebuilt = "file:\(escapedPathPart)"
             }
+            guard let url = URL(string: rebuilt) else { return nil }
             return .external(url)
         }
-
-        let decodedPath = singlePercentDecode(rawPath)
-        if decodedPath.isEmpty || decodedPath == "/" || decodedPath.contains("\0") || decodedPath.hasSuffix("/") {
-            return .invalidLocalMarkdown(rawDestination: rawDestination)
+        guard let url = URL(string: rawDestination) else {
+            return nil
         }
-
-        let fileURL = URL(fileURLWithPath: decodedPath).standardizedFileURL
-        if isMarkdownPath(decodedPath) {
-            return .localMarkdown(LocalMarkdownLinkTarget(
-                url: fileURL,
-                fragment: decodedFragment,
-                rawDestination: rawDestination
-            ))
-        }
-        return .external(fileURL)
-    }
-
-    private static func extractExplicitScheme(from input: String) -> (scheme: String, remainder: Substring)? {
-        for index in input.indices {
-            let ch = input[index]
-            if ch == ":" {
-                guard index > input.startIndex else { return nil }
-                let candidate = input[..<index]
-                guard isValidScheme(candidate) else { return nil }
-                return (String(candidate).lowercased(), input[input.index(after: index)...])
-            }
-            if ch == "/" || ch == "?" || ch == "#" {
-                return nil
-            }
-        }
-        return nil
-    }
-
-    private static func isValidScheme(_ candidate: Substring) -> Bool {
-        guard let first = candidate.unicodeScalars.first,
-              (first >= "A" && first <= "Z") || (first >= "a" && first <= "z") else {
-            return false
-        }
-        return candidate.unicodeScalars.dropFirst().allSatisfy { scalar in
-            (scalar >= "A" && scalar <= "Z")
-                || (scalar >= "a" && scalar <= "z")
-                || (scalar >= "0" && scalar <= "9")
-                || scalar == "+"
-                || scalar == "-"
-                || scalar == "."
-        }
+        return .external(url)
     }
 
     private static func splitRawPathAndFragment(_ input: String) -> (path: String, fragment: String?) {
-        guard let hashIndex = input.firstIndex(of: "#") else {
-            return (input, nil)
+        var path = ""
+        path.reserveCapacity(input.count)
+        var i = input.startIndex
+
+        while i < input.endIndex {
+            if input[i] == "\\" {
+                var j = i
+                var slashCount = 0
+                while j < input.endIndex, input[j] == "\\" {
+                    slashCount += 1
+                    j = input.index(after: j)
+                }
+                if j < input.endIndex, input[j] == "#" {
+                    path.append(contentsOf: repeatElement("\\", count: slashCount / 2))
+                    if slashCount % 2 == 1 {
+                        // Odd number of backslashes escapes `#` as a literal path character.
+                        path.append("#")
+                        i = input.index(after: j)
+                    } else {
+                        // Even number of backslashes leaves `#` unescaped as the fragment delimiter.
+                        let fragment = String(input[input.index(after: j)...])
+                        return (path, fragment)
+                    }
+                } else {
+                    path.append(contentsOf: repeatElement("\\", count: slashCount))
+                    i = j
+                }
+            } else if input[i] == "#" {
+                let fragment = String(input[input.index(after: i)...])
+                return (path, fragment)
+            } else {
+                path.append(input[i])
+                i = input.index(after: i)
+            }
         }
-        let path = String(input[..<hashIndex])
-        let fragment = String(input[input.index(after: hashIndex)...])
-        return (path, fragment)
+        return (path, nil)
     }
 
     private static func decodeFragment(_ rawFragment: String?) -> String? {
@@ -244,18 +269,108 @@ struct LinkNavigationToken: Equatable, Hashable, Sendable {
 final class LinkNavigationCoordinator {
     static let shared = LinkNavigationCoordinator()
 
+    private struct PendingNavigation {
+        let targetDocumentURL: URL?
+        weak var sourceController: LeafWindowController?
+        weak var initialSelectedTabWindow: NSWindow?
+        let requiresLiveSourceController: Bool
+        var tabGroupObservation: NSKeyValueObservation?
+    }
+
     private(set) var latestToken = LinkNavigationToken(rawValue: 0)
-    private(set) var activeTargetDocumentURL: URL?
+    private var pendingNavigation: PendingNavigation?
+
+    var activeTargetDocumentURL: URL? {
+        pendingNavigation?.targetDocumentURL
+    }
 
     @discardableResult
-    func beginNavigation(targetDocumentURL: URL? = nil) -> LinkNavigationToken {
+    func beginNavigation(
+        targetDocumentURL: URL? = nil,
+        sourceController: LeafWindowController? = nil
+    ) -> LinkNavigationToken {
+        pendingNavigation = nil
         latestToken = LinkNavigationToken(rawValue: latestToken.rawValue &+ 1)
-        activeTargetDocumentURL = targetDocumentURL
+
+        let initialSelectedTab = sourceController?.window?.tabGroup?.selectedWindow
+        var observation: NSKeyValueObservation?
+        if let sourceWindow = sourceController?.window,
+           let tabGroup = sourceWindow.tabGroup {
+            let expectedToken = latestToken
+            observation = tabGroup.observe(\.selectedWindow, options: [.new]) { [weak self, weak sourceWindow, weak initialSelectedTab] _, change in
+                let newlySelected = change.newValue ?? nil
+                let handleChange: @MainActor () -> Void = { [weak self, weak sourceWindow, weak initialSelectedTab] in
+                    guard let self,
+                          self.latestToken == expectedToken,
+                          let sourceWindow,
+                          let newlySelected,
+                          newlySelected !== sourceWindow,
+                          newlySelected !== initialSelectedTab else {
+                        return
+                    }
+                    self.invalidateNavigation()
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated(handleChange)
+                } else {
+                    Task { @MainActor in
+                        handleChange()
+                    }
+                }
+            }
+        }
+
+        pendingNavigation = PendingNavigation(
+            targetDocumentURL: targetDocumentURL,
+            sourceController: sourceController,
+            initialSelectedTabWindow: initialSelectedTab,
+            requiresLiveSourceController: sourceController != nil,
+            tabGroupObservation: observation
+        )
+
         return latestToken
     }
 
     func isCurrent(_ token: LinkNavigationToken) -> Bool {
-        token == latestToken
+        guard token == latestToken else { return false }
+        if let pending = pendingNavigation, pending.requiresLiveSourceController {
+            guard let source = pending.sourceController, !source.isTornDown else {
+                invalidateNavigation()
+                return false
+            }
+            if let sourceWindow = source.window,
+               let selectedTab = sourceWindow.tabGroup?.selectedWindow,
+               selectedTab !== sourceWindow,
+               selectedTab !== pending.initialSelectedTabWindow {
+                invalidateNavigation()
+                return false
+            }
+        }
+        return true
+    }
+
+    func completeNavigation(_ token: LinkNavigationToken) {
+        guard token == latestToken else { return }
+        pendingNavigation = nil
+    }
+
+    func invalidateNavigation() {
+        pendingNavigation = nil
+        latestToken = LinkNavigationToken(rawValue: latestToken.rawValue &+ 1)
+    }
+
+    func invalidateNavigations(from sourceController: LeafWindowController) {
+        guard pendingNavigation?.sourceController === sourceController else { return }
+        invalidateNavigation()
+    }
+
+    func handleDocumentWindowActivated(_ controller: LeafWindowController) {
+        guard let pending = pendingNavigation,
+              pending.requiresLiveSourceController,
+              pending.sourceController !== controller else {
+            return
+        }
+        invalidateNavigation()
     }
 }
 

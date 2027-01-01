@@ -6853,6 +6853,173 @@ final class LeafIntegrationTests: XCTestCase {
         )
     }
 
+    func testDelayedLocalMarkdownOpenDoesNotStealFocusAfterTabSwitchExternalOpenOrSourceClose() async throws {
+        let manager = NSDocumentController.shared
+
+        var targetLines: [String] = ["# Target B Top"]
+        for i in 1...12 {
+            targetLines.append("")
+            targetLines.append("Target filler \(i).")
+        }
+        targetLines.append("")
+        targetLines.append("## Target Heading")
+
+        var otherLines: [String] = ["# Doc C Top"]
+        for i in 1...14 {
+            otherLines.append("")
+            otherLines.append("Other filler \(i).")
+        }
+        otherLines.append("")
+        otherLines.append("## Other Section")
+
+        let sourceAURL = tempDirectory.appendingPathComponent("focus-a.md")
+        let targetBURL = tempDirectory.appendingPathComponent("focus-b.md")
+        let otherCURL = tempDirectory.appendingPathComponent("focus-c.md")
+        let otherDURL = tempDirectory.appendingPathComponent("focus-d.md")
+
+        try "[OpenB](focus-b.md#target-heading)\n".write(to: sourceAURL, atomically: true, encoding: .utf8)
+        try (targetLines.joined(separator: "\n") + "\n").write(to: targetBURL, atomically: true, encoding: .utf8)
+        try (otherLines.joined(separator: "\n") + "\n").write(to: otherCURL, atomically: true, encoding: .utf8)
+        try (otherLines.joined(separator: "\n") + "\n").write(to: otherDURL, atomically: true, encoding: .utf8)
+
+        let managedURLs = [sourceAURL, targetBURL, otherCURL, otherDURL].map(WorkspaceDirectoryScanner.canonicalURL)
+        defer {
+            for doc in manager.documents {
+                if let url = doc.fileURL.map(WorkspaceDirectoryScanner.canonicalURL), managedURLs.contains(url) {
+                    doc.close()
+                }
+            }
+        }
+
+        func installHeldOpener(
+            on controller: LeafWindowController,
+            held: @escaping @MainActor (@escaping () -> Void) -> Void
+        ) {
+            controller.localMarkdownDocumentOpener = { url, completion in
+                manager.openDocument(withContentsOf: url, display: false) { opened, wasAlreadyOpen, error in
+                    let finish: @MainActor () -> Void = {
+                        held {
+                            completion(opened as? LeafDocument, wasAlreadyOpen, error)
+                        }
+                    }
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated(finish)
+                    } else {
+                        Task { @MainActor in finish() }
+                    }
+                }
+            }
+        }
+
+        // 1. Native tab switch: A and C share a tab group; A requests B, user switches to tab C, then B completes.
+        let (openedA, _) = try await manager.openDocument(withContentsOf: sourceAURL, display: true)
+        let docA = try XCTUnwrap(openedA as? LeafDocument)
+        let wcA = try XCTUnwrap(docA.windowControllers.first as? LeafWindowController)
+        let winA = try XCTUnwrap(wcA.window)
+        winA.setFrame(NSRect(x: 80, y: 80, width: 820, height: 480), display: true)
+        wcA.reduceMotionOverride = true
+        wcA.canvasHost.reduceMotionOverride = true
+
+        let (openedC, _) = try await manager.openDocument(withContentsOf: otherCURL, display: true)
+        let docC = try XCTUnwrap(openedC as? LeafDocument)
+        let wcC = try XCTUnwrap(docC.windowControllers.first as? LeafWindowController)
+        let winC = try XCTUnwrap(wcC.window)
+        winC.setFrame(NSRect(x: 80, y: 80, width: 820, height: 480), display: true)
+        wcC.reduceMotionOverride = true
+        wcC.canvasHost.reduceMotionOverride = true
+        if winC.tabGroup !== winA.tabGroup {
+            winA.addTabbedWindow(winC, ordered: .above)
+        }
+
+        // Scroll C to a non-zero position so we can verify C's scroll is untouched later.
+        let otherHeading = try XCTUnwrap(docC.session.outline.items.first(where: { $0.title == "Other Section" }))
+        wcC.sidebarModel.selectOutlineItem(otherHeading)
+        let scrollC = wcC.canvasHost.scrollView.contentView.bounds.minY
+        XCTAssertGreaterThan(scrollC, 80)
+
+        // Switch back to tab A and initiate delayed open of B.
+        winA.tabGroup?.selectedWindow = winA
+        winA.makeKeyAndOrderFront(nil)
+
+        var heldCompletions: [() -> Void] = []
+        installHeldOpener(on: wcA) { callback in
+            heldCompletions.append(callback)
+        }
+
+        try openProseLink(named: "OpenB", in: docA, host: wcA.canvasHost)
+        let capturedTabSwitch = await waitForCondition { heldCompletions.count == 1 }
+        XCTAssertTrue(capturedTabSwitch)
+
+        // User switches native tab to C before B finishes loading.
+        winC.tabGroup?.selectedWindow = winC
+        winC.makeKeyAndOrderFront(nil)
+        let responderC = winC.firstResponder
+
+        // Release delayed B completion: must NOT steal tab selection/focus or leave B open.
+        try XCTUnwrap(heldCompletions.first)()
+        heldCompletions.removeFirst()
+        XCTAssertTrue(winC.tabGroup?.selectedWindow === winC, "Delayed B must not steal active native tab from C")
+        XCTAssertTrue(winC.firstResponder === responderC)
+        XCTAssertEqual(wcC.canvasHost.scrollView.contentView.bounds.minY, scrollC, accuracy: 2)
+        XCTAssertNil(findOpenLeafDocument(at: targetBURL), "Undisplayed B should be cleaned up after tab switch")
+
+        // 2. External open (⌘O / NSDocumentController display:true): A requests B, user opens D, then B completes.
+        winA.tabGroup?.selectedWindow = winA
+        winA.makeKeyAndOrderFront(nil)
+        try openProseLink(named: "OpenB", in: docA, host: wcA.canvasHost)
+        let capturedExternalOpen = await waitForCondition { heldCompletions.count == 1 }
+        XCTAssertTrue(capturedExternalOpen)
+
+        let (openedD, _) = try await manager.openDocument(withContentsOf: otherDURL, display: true)
+        let docD = try XCTUnwrap(openedD as? LeafDocument)
+        let wcD = try XCTUnwrap(docD.windowControllers.first as? LeafWindowController)
+        let winD = try XCTUnwrap(wcD.window)
+        let responderD = winD.firstResponder
+
+        try XCTUnwrap(heldCompletions.first)()
+        heldCompletions.removeFirst()
+        XCTAssertTrue(winD.firstResponder === responderD)
+        if let tabGroupD = winD.tabGroup {
+            XCTAssertTrue(tabGroupD.selectedWindow === winD, "Delayed B must not steal focus from document opened via ⌘O")
+        }
+        XCTAssertNil(findOpenLeafDocument(at: targetBURL), "Undisplayed B should be cleaned up after ⌘O open")
+
+        // 3. Popover open/dismiss focus churn on A itself must NOT falsely invalidate A's own in-flight request to B.
+        winA.tabGroup?.selectedWindow = winA
+        winA.makeKeyAndOrderFront(nil)
+        try openProseLink(named: "OpenB", in: docA, host: wcA.canvasHost)
+        let capturedPopoverChurn = await waitForCondition { heldCompletions.count == 1 }
+        XCTAssertTrue(capturedPopoverChurn)
+        if let flowA = wcA.canvasHost.flowTextViews.first {
+            winA.makeFirstResponder(flowA)
+            flowA.setSelectedRange(NSRange(location: 0, length: 0))
+            flowA.editLink(nil)
+            wcA.canvasHost.dismissLinkPopover()
+        }
+        try XCTUnwrap(heldCompletions.first)()
+        heldCompletions.removeFirst()
+        let openedBDoc = try XCTUnwrap(findOpenLeafDocument(at: targetBURL), "A's own popover focus churn must not cancel B")
+        let targetHeading = try XCTUnwrap(openedBDoc.session.outline.items.first(where: { $0.title == "Target Heading" }))
+        XCTAssertEqual(
+            openedBDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: targetHeading.id, utf16Offset: 0))
+        )
+        openedBDoc.close()
+        XCTAssertNil(findOpenLeafDocument(at: targetBURL))
+
+        // 4. Closing source window A (and releasing controller) while B is in flight: delayed B must not pop open or leak.
+        winA.tabGroup?.selectedWindow = winA
+        winA.makeKeyAndOrderFront(nil)
+        try openProseLink(named: "OpenB", in: docA, host: wcA.canvasHost)
+        let capturedSourceClose = await waitForCondition { heldCompletions.count == 1 }
+        XCTAssertTrue(capturedSourceClose)
+
+        docA.close()
+        try XCTUnwrap(heldCompletions.first)()
+        heldCompletions.removeFirst()
+        XCTAssertNil(findOpenLeafDocument(at: targetBURL), "Delayed B must not open or leak after source window A closes")
+    }
+
     // MARK: - Heading Picker in Link Popover
 
     private struct ActiveLinkPopoverDestinationContext {
@@ -7516,5 +7683,747 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertTrue(document.session.redo())
         XCTAssertEqual(document.session.serializeMarkdown(), savedAfterHandwritten)
         XCTAssertTrue(externalURLs.isEmpty)
+    }
+
+    func testLinkPopoverHeadingPickerInEmptyHeadingReanchorsTargetAndRespectsHandwrittenOverride() throws {
+        let document = LeafDocument()
+        document.makeWindowControllers()
+        defer {
+            document.updateChangeCount(.changeCleared)
+            document.close()
+        }
+
+        let initialMarkdown = "# \n\n## Intro\n"
+        document.session.load(markdown: initialMarkdown, documentURL: nil)
+        let originalIntroID = document.session.blocks[1].id
+
+        let wc = try XCTUnwrap(document.windowControllers.first as? LeafWindowController)
+        let window = try XCTUnwrap(wc.window)
+        window.setFrame(NSRect(x: 0, y: 0, width: 880, height: 500), display: true)
+        window.makeKeyAndOrderFront(nil)
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        wc.reduceMotionOverride = true
+        host.reloadFromSession(caretPosition: nil, animated: false)
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        // 1. Place caret at start of empty H1, press ⌘K, pick `## Intro` candidate, confirm save.
+        let topFlow = try XCTUnwrap(host.flowTextViews.first)
+        window.makeFirstResponder(topFlow)
+        topFlow.setSelectedRange(NSRange(location: 0, length: 0))
+        topFlow.editLink(nil)
+
+        let ctx = try focusLinkPopoverDestinationField(in: host)
+        ctx.editor.string = ""
+        ctx.editor.insertText("#intro", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(ctx.model.isHeadingPickerVisible)
+        XCTAssertEqual(ctx.model.headingCandidates.map(\.id), [originalIntroID])
+
+        let returnEvent = try makeKeyDownEvent(window: ctx.popoverWindow, characters: "\r", keyCode: 36)
+        ctx.editor.keyDown(with: returnEvent)
+        XCTAssertEqual(ctx.model.text, "Intro")
+        XCTAssertEqual(ctx.model.destination, "#intro")
+        XCTAssertFalse(ctx.model.isHeadingPickerVisible)
+        XCTAssertNotNil(host.activeLinkPopover)
+
+        ctx.editor.keyDown(with: returnEvent)
+        XCTAssertNil(host.activeLinkPopover)
+
+        // Post-edit anchor for the originally picked H2 `Intro` is now `#intro-1`; no internal BlockID leaks.
+        let savedMarkdown = document.session.serializeMarkdown()
+        XCTAssertEqual(savedMarkdown, "# [Intro](#intro-1)\n\n## Intro\n")
+        for block in document.session.blocks {
+            XCTAssertFalse(savedMarkdown.contains(block.id.rawValue.uuidString))
+        }
+
+        // Reloading from serialized Markdown resolves the saved link to outline index 1 (`## Intro`), not itself.
+        let reloaded = EditorSession(assetStore: InMemoryAssetStore())
+        reloaded.load(markdown: savedMarkdown)
+        let savedLink = try XCTUnwrap(reloaded.link(at: DocumentPosition(blockID: reloaded.blocks[0].id, utf16Offset: 1)))
+        XCTAssertEqual(savedLink.destination, "#intro-1")
+        let resolvedTarget = try XCTUnwrap(reloaded.resolveHeading(forRawFragment: savedLink.destination))
+        XCTAssertEqual(resolvedTarget.outlineIndex, 1)
+        XCTAssertEqual(resolvedTarget.blockID, reloaded.blocks[1].id)
+
+        // Opening the saved link in the live window jumps caret to H2 `Intro` (index 1), not H1 (index 0).
+        let flowAfterSave = try XCTUnwrap(host.flowTextViews.first)
+        flowAfterSave.setSelectedRange(NSRange(location: 1, length: 0))
+        flowAfterSave.editLink(nil)
+        let openModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertEqual(openModel.destination, "#intro-1")
+        openModel.openDestination()
+        XCTAssertEqual(
+            document.session.selection,
+            .collapsed(at: DocumentPosition(blockID: originalIntroID, utf16Offset: 0))
+        )
+
+        // Single-step Undo restores original empty heading; single-step Redo restores `#intro-1`.
+        XCTAssertTrue(document.session.undo())
+        XCTAssertEqual(document.session.serializeMarkdown(), initialMarkdown)
+        XCTAssertFalse(document.session.canUndo)
+        XCTAssertTrue(document.session.redo())
+        XCTAssertEqual(document.session.serializeMarkdown(), savedMarkdown)
+
+        // 2. Picking a candidate and then hand-editing the destination respects the handwritten value.
+        XCTAssertTrue(document.session.undo())
+        host.reloadFromSession(caretPosition: nil, animated: false)
+        let flowForHandwritten = try XCTUnwrap(host.flowTextViews.first)
+        window.makeFirstResponder(flowForHandwritten)
+        flowForHandwritten.setSelectedRange(NSRange(location: 0, length: 0))
+        flowForHandwritten.editLink(nil)
+
+        let manualCtx = try focusLinkPopoverDestinationField(in: host)
+        manualCtx.editor.string = ""
+        manualCtx.editor.insertText("#intro", replacementRange: NSRange(location: 0, length: 0))
+        let manualReturn = try makeKeyDownEvent(window: manualCtx.popoverWindow, characters: "\r", keyCode: 36)
+        manualCtx.editor.keyDown(with: manualReturn)
+        XCTAssertEqual(manualCtx.model.text, "Intro")
+        XCTAssertEqual(manualCtx.model.destination, "#intro")
+
+        // Hand-edit destination after picking (type and replace back to `#intro`): must respect handwritten `#intro`.
+        manualCtx.editor.insertText("x", replacementRange: NSRange(location: 6, length: 0))
+        manualCtx.editor.insertText("", replacementRange: NSRange(location: 6, length: 1))
+        XCTAssertEqual(manualCtx.model.destination, "#intro")
+        // Dismiss re-opened candidate picker with Esc, then submit handwritten `#intro`.
+        let escEvent = try makeKeyDownEvent(window: manualCtx.popoverWindow, characters: "\u{1B}", keyCode: 53)
+        manualCtx.editor.keyDown(with: escEvent)
+        XCTAssertFalse(manualCtx.model.isHeadingPickerVisible)
+        manualCtx.editor.keyDown(with: manualReturn)
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertEqual(document.session.serializeMarkdown(), "# [Intro](#intro)\n\n## Intro\n")
+    }
+
+    func testEscapedHashFilenamesAndNonMarkdownFileURLsAcrossRawMarkdownPopoverAndSaveReload() async throws {
+        let manager = NSDocumentController.shared
+        let subDir = tempDirectory.appendingPathComponent("hash-nav", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let sourceURL = subDir.appendingPathComponent("index.md")
+        let dummySelection = DocumentSelection.collapsed(at: DocumentPosition(blockID: BlockID(), utf16Offset: 0))
+
+        func makeModel(destination: String, documentURL: URL? = sourceURL) -> LinkPopoverModel {
+            LinkPopoverModel(
+                targetSelection: dummySelection,
+                isEditingExistingLink: true,
+                text: "Link",
+                destination: destination,
+                documentURL: documentURL
+            )
+        }
+
+        // 1. Resolution matrix: odd/even backslashes before `#`, percent-encoded `%23` and `%2520`, and file: URLs.
+        XCTAssertEqual(
+            makeModel(destination: ##"guide\#v2.md#intro"##).resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent("guide#v2.md").standardizedFileURL,
+                fragment: "intro",
+                rawDestination: ##"guide\#v2.md#intro"##
+            ))
+        )
+        XCTAssertEqual(
+            makeModel(destination: ##"guide\\\#v2.md#intro"##).resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent(##"guide\#v2.md"##).standardizedFileURL,
+                fragment: "intro",
+                rawDestination: ##"guide\\\#v2.md#intro"##
+            ))
+        )
+        // Even backslashes leave `#` unescaped: `guide\\#v2.md` splits at `#` and is not misclassified as local Markdown.
+        XCTAssertEqual(
+            makeModel(destination: ##"guide\\#v2.md"##).resolvedTarget,
+            .external(subDir.appendingPathComponent(#"guide\"#).standardizedFileURL)
+        )
+        XCTAssertEqual(
+            makeModel(destination: ##"a\\\\#intro"##).resolvedTarget,
+            .external(subDir.appendingPathComponent(#"a\\"#).standardizedFileURL)
+        )
+        // Existing `%23` and `%2520` behaviors remain intact.
+        XCTAssertEqual(
+            makeModel(destination: "a%23b.md#intro").resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent("a#b.md").standardizedFileURL,
+                fragment: "intro",
+                rawDestination: "a%23b.md#intro"
+            ))
+        )
+        XCTAssertEqual(
+            makeModel(destination: "a%2520b.md#").resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent("a%20b.md").standardizedFileURL,
+                fragment: nil,
+                rawDestination: "a%2520b.md#"
+            ))
+        )
+
+        // Non-Markdown `file:` URLs pass through verbatim with fragment, query, and directory trailing slash intact.
+        let pdfURL = try XCTUnwrap(URL(string: "file:///tmp/doc.pdf#page=2"))
+        XCTAssertEqual(makeModel(destination: "file:///tmp/doc.pdf#page=2").resolvedTarget, .external(pdfURL))
+        let queriedPdfURL = try XCTUnwrap(URL(string: "file:///tmp/doc.pdf?q=1#page=2"))
+        XCTAssertEqual(makeModel(destination: "file:///tmp/doc.pdf?q=1#page=2").resolvedTarget, .external(queriedPdfURL))
+        let pdfWithMdQueryURL = try XCTUnwrap(URL(string: "file:///tmp/doc.pdf?file=a.md"))
+        XCTAssertEqual(makeModel(destination: "file:///tmp/doc.pdf?file=a.md").resolvedTarget, .external(pdfWithMdQueryURL))
+        let assetsDirURL = try XCTUnwrap(URL(string: "file:///tmp/assets/"))
+        XCTAssertEqual(makeModel(destination: "file:///tmp/assets/").resolvedTarget, .external(assetsDirURL))
+        // Local Markdown `file:` URLs with query parameters classify by path, opening the local Markdown Document without appending `?q=1`.
+        XCTAssertEqual(
+            makeModel(destination: "file:///tmp/a.md?q=1#intro").resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: URL(fileURLWithPath: "/tmp/a.md").standardizedFileURL,
+                fragment: "intro",
+                rawDestination: "file:///tmp/a.md?q=1#intro"
+            ))
+        )
+        XCTAssertEqual(
+            makeModel(destination: "file://localhost/tmp/a.md?foo=bar.txt#intro").resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: URL(fileURLWithPath: "/tmp/a.md").standardizedFileURL,
+                fragment: "intro",
+                rawDestination: "file://localhost/tmp/a.md?foo=bar.txt#intro"
+            ))
+        )
+        XCTAssertEqual(
+            makeModel(destination: "file:///tmp/guide.md/?q=1").resolvedTarget,
+            .invalidLocalMarkdown(rawDestination: "file:///tmp/guide.md/?q=1")
+        )
+        XCTAssertEqual(
+            makeModel(destination: "file://remote-host/tmp/a.md?q=1#intro").resolvedTarget,
+            .invalidLocalMarkdown(rawDestination: "file://remote-host/tmp/a.md?q=1#intro")
+        )
+        let explicitHTTPSURL = try XCTUnwrap(URL(string: "https://example.com/a.md?q=1#intro"))
+        XCTAssertEqual(
+            makeModel(destination: "https://example.com/a.md?q=1#intro").resolvedTarget,
+            .external(explicitHTTPSURL)
+        )
+        // Shared RFC 3986 scheme recognition consistency: uppercase/mixed schemes, schemeless paths, and escaped colons.
+        let upperHTTPSURL = try XCTUnwrap(URL(string: "HTTPS://guide.md#intro"))
+        XCTAssertEqual(makeModel(destination: "HTTPS://guide.md#intro").resolvedTarget, .external(upperHTTPSURL))
+        XCTAssertEqual(
+            makeModel(destination: "FILE:///tmp/a.md#intro").resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: URL(fileURLWithPath: "/tmp/a.md").standardizedFileURL,
+                fragment: "intro",
+                rawDestination: "FILE:///tmp/a.md#intro"
+            ))
+        )
+        XCTAssertEqual(
+            makeModel(destination: "./a:b.md#intro").resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent("a:b.md").standardizedFileURL,
+                fragment: "intro",
+                rawDestination: "./a:b.md#intro"
+            ))
+        )
+        XCTAssertEqual(
+            makeModel(destination: #"a\:b.md"#).resolvedTarget,
+            .localMarkdown(LocalMarkdownLinkTarget(
+                url: subDir.appendingPathComponent(#"a\:b.md"#).standardizedFileURL,
+                fragment: nil,
+                rawDestination: #"a\:b.md"#
+            ))
+        )
+        // Non-Markdown `file:` URLs with escaped `\#` unescape cleanly without leaking `%5C#`.
+        let escapedPdfURL = try XCTUnwrap(URL(string: "file:///tmp/doc%231.pdf"))
+        XCTAssertEqual(makeModel(destination: ##"file:///tmp/doc\#1.pdf"##).resolvedTarget, .external(escapedPdfURL))
+        XCTAssertEqual(escapedPdfURL.path, "/tmp/doc#1.pdf")
+        let escapedPdfPageURL = try XCTUnwrap(URL(string: "file:///tmp/doc%231.pdf#page=2"))
+        XCTAssertEqual(makeModel(destination: ##"file:///tmp/doc\#1.pdf#page=2"##).resolvedTarget, .external(escapedPdfPageURL))
+        // Markdown-specific trailing-slash validation still applies to `.md/` file URLs.
+        XCTAssertEqual(
+            makeModel(destination: "file:///tmp/guide.md/").resolvedTarget,
+            .invalidLocalMarkdown(rawDestination: "file:///tmp/guide.md/")
+        )
+
+        // 2. End-to-end raw Markdown, popover input, save/reload, and external URL callback verification.
+        let hashGuideURL = subDir.appendingPathComponent("guide#v2.md")
+        let slashHashGuideURL = subDir.appendingPathComponent(##"guide\#v2.md"##)
+        let pctHashURL = subDir.appendingPathComponent("a#b.md")
+        let targetBody = "# Top\n\nFiller.\n\n## Intro\n\nContent.\n"
+        try targetBody.write(to: hashGuideURL, atomically: true, encoding: .utf8)
+        try targetBody.write(to: slashHashGuideURL, atomically: true, encoding: .utf8)
+        try targetBody.write(to: pctHashURL, atomically: true, encoding: .utf8)
+
+        let indexMarkdown =
+            "[Odd1](guide\\#v2.md#intro) [Odd3](guide\\\\\\#v2.md#intro) [Pct](a%23b.md#intro) "
+            + "[PDF](file:///tmp/doc.pdf#page=2) [Assets](file:///tmp/assets/) [BadMdDir](file:///tmp/guide.md/) "
+            + "EditHere\n"
+        try indexMarkdown.write(to: sourceURL, atomically: true, encoding: .utf8)
+
+        let managedURLs = [sourceURL, hashGuideURL, slashHashGuideURL, pctHashURL].map(WorkspaceDirectoryScanner.canonicalURL)
+        defer {
+            for doc in manager.documents {
+                if let url = doc.fileURL.map(WorkspaceDirectoryScanner.canonicalURL), managedURLs.contains(url) {
+                    doc.updateChangeCount(.changeCleared)
+                    doc.close()
+                }
+            }
+        }
+
+        let (openedIndex, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+        let indexDoc = try XCTUnwrap(openedIndex as? LeafDocument)
+        let indexWC = try XCTUnwrap(indexDoc.windowControllers.first as? LeafWindowController)
+        let host = indexWC.canvasHost
+        indexWC.reduceMotionOverride = true
+        host.reduceMotionOverride = true
+
+        var externalURLs: [URL] = []
+        host.urlOpener = { url in
+            externalURLs.append(url)
+            return true
+        }
+
+        // Open raw-Markdown escaped-hash links (1 backslash, 3 backslashes, and %23).
+        try openProseLink(named: "Odd1", in: indexDoc, host: host)
+        let openedOdd1 = await waitForCondition { self.findOpenLeafDocument(at: hashGuideURL) != nil }
+        XCTAssertTrue(openedOdd1, "Raw Markdown guide\\#v2.md#intro should open guide#v2.md")
+        let odd1Doc = try XCTUnwrap(findOpenLeafDocument(at: hashGuideURL))
+        XCTAssertEqual(
+            odd1Doc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: odd1Doc.session.outline.items[1].id, utf16Offset: 0))
+        )
+        odd1Doc.close()
+
+        try openProseLink(named: "Odd3", in: indexDoc, host: host)
+        let openedOdd3 = await waitForCondition { self.findOpenLeafDocument(at: slashHashGuideURL) != nil }
+        XCTAssertTrue(openedOdd3, "Raw Markdown guide\\\\\\#v2.md#intro should open guide\\#v2.md")
+        let odd3Doc = try XCTUnwrap(findOpenLeafDocument(at: slashHashGuideURL))
+        XCTAssertEqual(
+            odd3Doc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: odd3Doc.session.outline.items[1].id, utf16Offset: 0))
+        )
+        odd3Doc.close()
+
+        try openProseLink(named: "Pct", in: indexDoc, host: host)
+        let openedPct = await waitForCondition { self.findOpenLeafDocument(at: pctHashURL) != nil }
+        XCTAssertTrue(openedPct)
+        findOpenLeafDocument(at: pctHashURL)?.close()
+        XCTAssertTrue(externalURLs.isEmpty, "Local Markdown links must not invoke external urlOpener")
+
+        // Open non-Markdown file: URLs via popover and inspect full URL, call count, and trailing slash.
+        try openProseLink(named: "PDF", in: indexDoc, host: host)
+        XCTAssertEqual(externalURLs.count, 1)
+        XCTAssertEqual(externalURLs[0].absoluteString, "file:///tmp/doc.pdf#page=2")
+        XCTAssertEqual(externalURLs[0].fragment, "page=2")
+        XCTAssertNil(host.lastLinkNavigationError)
+
+        try openProseLink(named: "Assets", in: indexDoc, host: host)
+        XCTAssertEqual(externalURLs.count, 2)
+        XCTAssertEqual(externalURLs[1].absoluteString, "file:///tmp/assets/")
+        XCTAssertTrue(externalURLs[1].hasDirectoryPath)
+        XCTAssertNil(host.lastLinkNavigationError)
+
+        try openProseLink(named: "BadMdDir", in: indexDoc, host: host)
+        XCTAssertEqual(externalURLs.count, 2, "Invalid Markdown directory URL must not fall back to urlOpener")
+        XCTAssertEqual(host.lastLinkNavigationError, .invalidPath(destination: "file:///tmp/guide.md/"))
+
+        // Popover handwritten `guide\#v2.md#intro` -> save -> reload from disk -> open still targets guide#v2.md#intro.
+        let flow = try XCTUnwrap(host.flowTextViews.first)
+        let editRange = (flow.string as NSString).range(of: "EditHere")
+        XCTAssertNotEqual(editRange.location, NSNotFound)
+        indexWC.window?.makeFirstResponder(flow)
+        flow.setSelectedRange(editRange)
+        flow.editLink(nil)
+        let editCtx = try focusLinkPopoverDestinationField(in: host)
+        editCtx.editor.string = ""
+        editCtx.editor.insertText(##"guide\#v2.md#intro"##, replacementRange: NSRange(location: 0, length: 0))
+        let saveReturn = try makeKeyDownEvent(window: editCtx.popoverWindow, characters: "\r", keyCode: 36)
+        editCtx.editor.keyDown(with: saveReturn)
+        XCTAssertNil(host.activeLinkPopover)
+
+        let savedMarkdown = indexDoc.session.serializeMarkdown()
+        XCTAssertTrue(savedMarkdown.contains(##"[EditHere](guide\#v2.md#intro)"##))
+        indexDoc.updateChangeCount(.changeCleared)
+        indexDoc.close()
+
+        try savedMarkdown.write(to: sourceURL, atomically: true, encoding: .utf8)
+        let (reopenedDoc, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+        let reopened = try XCTUnwrap(reopenedDoc as? LeafDocument)
+        let reopenedWC = try XCTUnwrap(reopened.windowControllers.first as? LeafWindowController)
+        reopenedWC.reduceMotionOverride = true
+        reopenedWC.canvasHost.reduceMotionOverride = true
+        var reopenedExternalURLs: [URL] = []
+        reopenedWC.canvasHost.urlOpener = { url in
+            reopenedExternalURLs.append(url)
+            return true
+        }
+
+        try openProseLink(named: "EditHere", in: reopened, host: reopenedWC.canvasHost)
+        let openedAfterReload = await waitForCondition { self.findOpenLeafDocument(at: hashGuideURL) != nil }
+        XCTAssertTrue(openedAfterReload, "Reloaded guide\\#v2.md#intro link must still open guide#v2.md")
+        let reloadedTargetDoc = try XCTUnwrap(findOpenLeafDocument(at: hashGuideURL))
+        XCTAssertEqual(
+            reloadedTargetDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: reloadedTargetDoc.session.outline.items[1].id, utf16Offset: 0))
+        )
+        XCTAssertTrue(reopenedExternalURLs.isEmpty)
+    }
+
+    func testQueriedLocalMarkdownFileURLAndEscapedHeadingAndMultilineDestinationsEndToEnd() async throws {
+        let manager = NSDocumentController.shared
+        let subDir = tempDirectory.appendingPathComponent("round2-link-nav", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let sourceURL = subDir.appendingPathComponent("index.md")
+        let guideURL = subDir.appendingPathComponent("guide.md")
+        let hashGuideURL = subDir.appendingPathComponent("guide#v2.md")
+        let otherHashURL = subDir.appendingPathComponent("other#v2.md")
+        let queriedTargetURL = subDir.appendingPathComponent("a.md")
+
+        let csharpBody = "# Top\n\nFiller.\n\n## Intro\n\nMore.\n\n## C#\n\nDetails.\n"
+        let otherBody = "# Other\n\n## Sec\n\nBody.\n"
+        try csharpBody.write(to: guideURL, atomically: true, encoding: .utf8)
+        try csharpBody.write(to: hashGuideURL, atomically: true, encoding: .utf8)
+        try otherBody.write(to: otherHashURL, atomically: true, encoding: .utf8)
+        try csharpBody.write(to: queriedTargetURL, atomically: true, encoding: .utf8)
+
+        let queriedFileURLString = "\(queriedTargetURL.absoluteString)?q=1#intro"
+        let indexMarkdown =
+            "[SameEsc](#C\\#) [SamePct](#C%23) "
+            + "[CrossEsc](guide.md#C\\#) [CrossPct](guide.md#C%23) "
+            + "[BothEsc](guide\\#v2.md#C\\#) "
+            + "[Before](\nguide\\#v2.md#intro) "
+            + "[BothNL](\nguide\\#v2.md#intro\n) "
+            + "[CloseNL](guide\\#v2.md#intro\n) "
+            + "[Single](guide\\#v2.md#intro) "
+            + "[AdjFirst](\nguide\\#v2.md#intro) [AdjSecond](other\\#v2.md#sec) "
+            + "[QueriedMd](\(queriedFileURLString)) "
+            + "[QueriedPDF](file:///tmp/doc.pdf?q=1#page=2) "
+            + "[DirSlash](file:///tmp/assets/) "
+            + "[HTTPSMd](https://example.com/a.md?q=1#intro) "
+            + "EditTarget\n\n"
+            + "# C#\n\nBody.\n"
+        try indexMarkdown.write(to: sourceURL, atomically: true, encoding: .utf8)
+
+        let managedURLs = [sourceURL, guideURL, hashGuideURL, otherHashURL, queriedTargetURL]
+            .map(WorkspaceDirectoryScanner.canonicalURL)
+        defer {
+            for doc in manager.documents {
+                if let url = doc.fileURL.map(WorkspaceDirectoryScanner.canonicalURL), managedURLs.contains(url) {
+                    doc.updateChangeCount(.changeCleared)
+                    doc.close()
+                }
+            }
+        }
+
+        let (openedIndex, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+        let indexDoc = try XCTUnwrap(openedIndex as? LeafDocument)
+        let indexWC = try XCTUnwrap(indexDoc.windowControllers.first as? LeafWindowController)
+        let host = indexWC.canvasHost
+        indexWC.reduceMotionOverride = true
+        host.reduceMotionOverride = true
+
+        var externalURLs: [URL] = []
+        host.urlOpener = { url in
+            externalURLs.append(url)
+            return true
+        }
+
+        // 1. Same-document `#C\#` and `#C%23` both jump to `# C#` with zero external opens.
+        let localCSharpID = indexDoc.session.outline.items[0].id
+        XCTAssertEqual(indexDoc.session.outline.items[0].title, "C#")
+
+        try openProseLink(named: "SameEsc", in: indexDoc, host: host)
+        XCTAssertNil(host.lastLinkNavigationError)
+        XCTAssertEqual(indexDoc.session.selection, .collapsed(at: DocumentPosition(blockID: localCSharpID, utf16Offset: 0)))
+
+        try openProseLink(named: "SamePct", in: indexDoc, host: host)
+        XCTAssertNil(host.lastLinkNavigationError)
+        XCTAssertEqual(indexDoc.session.selection, .collapsed(at: DocumentPosition(blockID: localCSharpID, utf16Offset: 0)))
+
+        // 2. Cross-document `guide.md#C\#`, `guide.md#C%23`, and `guide\#v2.md#C\#` all open target docs at `# C#`.
+        for label in ["CrossEsc", "CrossPct"] {
+            try openProseLink(named: label, in: indexDoc, host: host)
+            let opened = await waitForCondition { self.findOpenLeafDocument(at: guideURL) != nil }
+            XCTAssertTrue(opened, "\(label) should open guide.md")
+            let targetDoc = try XCTUnwrap(findOpenLeafDocument(at: guideURL))
+            XCTAssertEqual(targetDoc.session.outline.items[2].title, "C#")
+            XCTAssertEqual(
+                targetDoc.session.selection,
+                .collapsed(at: DocumentPosition(blockID: targetDoc.session.outline.items[2].id, utf16Offset: 0))
+            )
+            targetDoc.close()
+        }
+
+        try openProseLink(named: "BothEsc", in: indexDoc, host: host)
+        let openedBothEsc = await waitForCondition { self.findOpenLeafDocument(at: hashGuideURL) != nil }
+        XCTAssertTrue(openedBothEsc, "guide\\#v2.md#C\\# should open guide#v2.md")
+        let bothEscDoc = try XCTUnwrap(findOpenLeafDocument(at: hashGuideURL))
+        XCTAssertEqual(
+            bothEscDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: bothEscDoc.session.outline.items[2].id, utf16Offset: 0))
+        )
+        bothEscDoc.close()
+
+        // 3. Multiline destinations (`Before`, `BothNL`, `CloseNL`, `Single`, `AdjFirst`, `AdjSecond`) open exact files & headings.
+        for label in ["Before", "BothNL", "CloseNL", "Single", "AdjFirst"] {
+            try openProseLink(named: label, in: indexDoc, host: host)
+            let opened = await waitForCondition { self.findOpenLeafDocument(at: hashGuideURL) != nil }
+            XCTAssertTrue(opened, "Multiline link \(label) should open guide#v2.md")
+            let targetDoc = try XCTUnwrap(findOpenLeafDocument(at: hashGuideURL))
+            XCTAssertEqual(
+                WorkspaceDirectoryScanner.canonicalURL(try XCTUnwrap(targetDoc.fileURL)),
+                WorkspaceDirectoryScanner.canonicalURL(hashGuideURL)
+            )
+            XCTAssertEqual(targetDoc.session.outline.items[1].title, "Intro")
+            XCTAssertEqual(
+                targetDoc.session.selection,
+                .collapsed(at: DocumentPosition(blockID: targetDoc.session.outline.items[1].id, utf16Offset: 0))
+            )
+            targetDoc.close()
+        }
+
+        try openProseLink(named: "AdjSecond", in: indexDoc, host: host)
+        let openedAdjSecond = await waitForCondition { self.findOpenLeafDocument(at: otherHashURL) != nil }
+        XCTAssertTrue(openedAdjSecond, "Adjacent link after multiline link should open other#v2.md")
+        let adjSecondDoc = try XCTUnwrap(findOpenLeafDocument(at: otherHashURL))
+        XCTAssertEqual(
+            adjSecondDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: adjSecondDoc.session.outline.items[1].id, utf16Offset: 0))
+        )
+        adjSecondDoc.close()
+
+        // 4. Local Markdown `file:` URL with query string opens `a.md` at `Intro` inside Leaf with zero external opens.
+        try openProseLink(named: "QueriedMd", in: indexDoc, host: host)
+        let openedQueriedMd = await waitForCondition { self.findOpenLeafDocument(at: queriedTargetURL) != nil }
+        XCTAssertTrue(openedQueriedMd, "Queried local Markdown file URL should open a.md inside Leaf")
+        let queriedMdDoc = try XCTUnwrap(findOpenLeafDocument(at: queriedTargetURL))
+        XCTAssertEqual(
+            WorkspaceDirectoryScanner.canonicalURL(try XCTUnwrap(queriedMdDoc.fileURL)),
+            WorkspaceDirectoryScanner.canonicalURL(queriedTargetURL)
+        )
+        XCTAssertEqual(
+            queriedMdDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: queriedMdDoc.session.outline.items[1].id, utf16Offset: 0))
+        )
+        queriedMdDoc.close()
+        XCTAssertTrue(externalURLs.isEmpty, "All local Markdown and heading links must invoke urlOpener zero times")
+
+        // 5. Contrast links: PDF with query+fragment, directory trailing slash, and explicit HTTPS stay external verbatim.
+        try openProseLink(named: "QueriedPDF", in: indexDoc, host: host)
+        try openProseLink(named: "DirSlash", in: indexDoc, host: host)
+        try openProseLink(named: "HTTPSMd", in: indexDoc, host: host)
+        XCTAssertEqual(externalURLs.map(\.absoluteString), [
+            "file:///tmp/doc.pdf?q=1#page=2",
+            "file:///tmp/assets/",
+            "https://example.com/a.md?q=1#intro"
+        ])
+        XCTAssertTrue(externalURLs[1].hasDirectoryPath)
+
+        // 6. Handwritten popover target (`guide\#v2.md#C#`) -> save -> reload -> open still hits `guide#v2.md` at `# C#`.
+        let flow = try XCTUnwrap(host.flowTextViews.first)
+        let editRange = (flow.string as NSString).range(of: "EditTarget")
+        XCTAssertNotEqual(editRange.location, NSNotFound)
+        indexWC.window?.makeFirstResponder(flow)
+        flow.setSelectedRange(editRange)
+        flow.editLink(nil)
+        let editCtx = try focusLinkPopoverDestinationField(in: host)
+        editCtx.editor.string = ""
+        editCtx.editor.insertText(##"guide\#v2.md#C#"##, replacementRange: NSRange(location: 0, length: 0))
+        let saveReturn = try makeKeyDownEvent(window: editCtx.popoverWindow, characters: "\r", keyCode: 36)
+        editCtx.editor.keyDown(with: saveReturn)
+        XCTAssertNil(host.activeLinkPopover)
+
+        let savedMarkdown = indexDoc.session.serializeMarkdown()
+        XCTAssertTrue(savedMarkdown.contains(##"[EditTarget](guide\#v2.md#C#)"##))
+        indexDoc.updateChangeCount(.changeCleared)
+        indexDoc.close()
+
+        try savedMarkdown.write(to: sourceURL, atomically: true, encoding: .utf8)
+        let (reopenedRaw, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+        let reopened = try XCTUnwrap(reopenedRaw as? LeafDocument)
+        let reopenedWC = try XCTUnwrap(reopened.windowControllers.first as? LeafWindowController)
+        reopenedWC.reduceMotionOverride = true
+        reopenedWC.canvasHost.reduceMotionOverride = true
+        var reopenedExternalURLs: [URL] = []
+        reopenedWC.canvasHost.urlOpener = { url in
+            reopenedExternalURLs.append(url)
+            return true
+        }
+
+        try openProseLink(named: "EditTarget", in: reopened, host: reopenedWC.canvasHost)
+        let openedReloadedEdit = await waitForCondition { self.findOpenLeafDocument(at: hashGuideURL) != nil }
+        XCTAssertTrue(openedReloadedEdit)
+        let reloadedEditDoc = try XCTUnwrap(findOpenLeafDocument(at: hashGuideURL))
+        XCTAssertEqual(
+            reloadedEditDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: reloadedEditDoc.session.outline.items[2].id, utf16Offset: 0))
+        )
+        reloadedEditDoc.close()
+
+        // Previously multiline `[Before]` link in the edited/re-serialized paragraph also opens `guide#v2.md` at `Intro` after save/reload.
+        try openProseLink(named: "Before", in: reopened, host: reopenedWC.canvasHost)
+        let openedReloadedBefore = await waitForCondition { self.findOpenLeafDocument(at: hashGuideURL) != nil }
+        XCTAssertTrue(openedReloadedBefore)
+        let reloadedBeforeDoc = try XCTUnwrap(findOpenLeafDocument(at: hashGuideURL))
+        XCTAssertEqual(
+            reloadedBeforeDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: reloadedBeforeDoc.session.outline.items[1].id, utf16Offset: 0))
+        )
+        reloadedBeforeDoc.close()
+        XCTAssertTrue(reopenedExternalURLs.isEmpty)
+    }
+
+    func testReferenceLinkDefinitionsAcrossCRLFAndContainersAndDirtyLinkDestRoundTripEndToEnd() async throws {
+        let manager = NSDocumentController.shared
+        let subDir = tempDirectory.appendingPathComponent("round3-link-nav", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let hashGuideURL = subDir.appendingPathComponent("guide#v2.md")
+        try "# Guide\n\nFiller.\n\n## Intro\n\nDetails.\n".write(to: hashGuideURL, atomically: true, encoding: .utf8)
+
+        let key = ##"guide\#v2.md#intro"##
+        let refVariants: [(slug: String, markdown: String)] = [
+            ("lf-top", "[go][a] Edit\n\n[a]: \(key)\n"),
+            ("crlf-top", "[go][a] Edit\r\n\r\n[a]: \(key)\r\n"),
+            ("lf-quote", "[go][a] Edit\n\n> [a]: \(key)\n"),
+            ("lf-list", "[go][a] Edit\n\n- [a]: \(key)\n"),
+            ("adjacent", "[a]: \(key)\n[go][a] Edit\n")
+        ]
+
+        var managedURLs: [URL] = [WorkspaceDirectoryScanner.canonicalURL(hashGuideURL)]
+        defer {
+            for doc in manager.documents {
+                if let url = doc.fileURL.map(WorkspaceDirectoryScanner.canonicalURL), managedURLs.contains(url) {
+                    doc.updateChangeCount(.changeCleared)
+                    doc.close()
+                }
+            }
+        }
+
+        // Verify reference links on initial load and after a same-paragraph edit, save and reload.
+        for variant in refVariants {
+            let sourceURL = subDir.appendingPathComponent("base-\(variant.slug).md")
+            managedURLs.append(WorkspaceDirectoryScanner.canonicalURL(sourceURL))
+            try variant.markdown.write(to: sourceURL, atomically: true, encoding: .utf8)
+
+            let (openedRaw, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+            let doc = try XCTUnwrap(openedRaw as? LeafDocument)
+            let wc = try XCTUnwrap(doc.windowControllers.first as? LeafWindowController)
+            let host = wc.canvasHost
+            wc.reduceMotionOverride = true
+            host.reduceMotionOverride = true
+
+            var externalURLs: [URL] = []
+            host.urlOpener = { url in
+                externalURLs.append(url)
+                return true
+            }
+
+            // Initial load opens `guide#v2.md` at `## Intro` with zero external opens.
+            try openProseLink(named: "go", in: doc, host: host)
+            let openedInitial = await waitForCondition { self.findOpenLeafDocument(at: hashGuideURL) != nil }
+            XCTAssertTrue(openedInitial, "\(variant.slug) initial load should open guide#v2.md")
+            let initialTarget = try XCTUnwrap(findOpenLeafDocument(at: hashGuideURL))
+            XCTAssertEqual(
+                WorkspaceDirectoryScanner.canonicalURL(try XCTUnwrap(initialTarget.fileURL)),
+                WorkspaceDirectoryScanner.canonicalURL(hashGuideURL)
+            )
+            XCTAssertEqual(initialTarget.session.outline.items[1].title, "Intro")
+            XCTAssertEqual(
+                initialTarget.session.selection,
+                .collapsed(at: DocumentPosition(blockID: initialTarget.session.outline.items[1].id, utf16Offset: 0))
+            )
+            initialTarget.close()
+            XCTAssertTrue(externalURLs.isEmpty, "\(variant.slug) initial load must not invoke external urlOpener")
+
+            // Append `!` after `Edit` in the same paragraph without modifying the link, save to disk, and reload.
+            let para = try XCTUnwrap(doc.session.blocks.first(where: { $0.plainText.contains("Edit") }))
+            _ = doc.session.replaceText(
+                in: .collapsed(at: DocumentPosition(blockID: para.id, utf16Offset: (para.plainText as NSString).length)),
+                with: "!"
+            )
+            let saved = doc.session.serializeMarkdown()
+            doc.updateChangeCount(.changeCleared)
+            doc.close()
+
+            try saved.write(to: sourceURL, atomically: true, encoding: .utf8)
+            let (reopenedRaw, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+            let reopened = try XCTUnwrap(reopenedRaw as? LeafDocument)
+            let reopenedWC = try XCTUnwrap(reopened.windowControllers.first as? LeafWindowController)
+            let reopenedHost = reopenedWC.canvasHost
+            reopenedWC.reduceMotionOverride = true
+            reopenedHost.reduceMotionOverride = true
+            var reopenedExternalURLs: [URL] = []
+            reopenedHost.urlOpener = { url in
+                reopenedExternalURLs.append(url)
+                return true
+            }
+
+            try openProseLink(named: "go", in: reopened, host: reopenedHost)
+            let openedReloaded = await waitForCondition { self.findOpenLeafDocument(at: hashGuideURL) != nil }
+            XCTAssertTrue(openedReloaded, "\(variant.slug) reloaded link should open guide#v2.md")
+            let reloadedTarget = try XCTUnwrap(findOpenLeafDocument(at: hashGuideURL))
+            XCTAssertEqual(
+                reloadedTarget.session.selection,
+                .collapsed(at: DocumentPosition(blockID: reloadedTarget.session.outline.items[1].id, utf16Offset: 0))
+            )
+            reloadedTarget.close()
+            XCTAssertTrue(reopenedExternalURLs.isEmpty, "\(variant.slug) reloaded link must not invoke external urlOpener")
+
+            reopened.updateChangeCount(.changeCleared)
+            reopened.close()
+        }
+
+        // Verify escaped destinations survive same-paragraph edit + save + reload
+        // and still navigate to the matching heading in the current document with zero external opens.
+        let fragmentSamples: [(slug: String, linkLine: String, headingLine: String, expectedDestination: String, expectedTitle: String)] = [
+            ("literal-entity", "[go](#A&amp;copy;) Edit", "## A&amp;copy;\n\n## A©", "#A&copy;", "A&copy;"),
+            ("trailing-slash", ##"[go](#C\\) Edit"##, "## C\\\\", ##"#C\"##, ##"C\"##),
+            ("unbalanced-paren", ##"[go](#Step\)) Edit"##, "## Step)", "#Step)", "Step)"),
+            ("slash-and-paren", ##"[go](#C\\\)) Edit"##, "## C\\\\)", ##"#C\)"##, ##"C\)"##)
+        ]
+
+        for sample in fragmentSamples {
+            let sourceURL = subDir.appendingPathComponent("frag-\(sample.slug).md")
+            managedURLs.append(WorkspaceDirectoryScanner.canonicalURL(sourceURL))
+            let original = "\(sample.linkLine)\n\nFiller.\n\n\(sample.headingLine)\n\nBody.\n"
+            try original.write(to: sourceURL, atomically: true, encoding: .utf8)
+
+            let (openedRaw, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+            let doc = try XCTUnwrap(openedRaw as? LeafDocument)
+            let para = try XCTUnwrap(doc.session.blocks.first)
+            _ = doc.session.replaceText(
+                in: .collapsed(at: DocumentPosition(blockID: para.id, utf16Offset: (para.plainText as NSString).length)),
+                with: "!"
+            )
+            let saved = doc.session.serializeMarkdown()
+            XCTAssertTrue(doc.session.undo(), "\(sample.slug) undo should succeed")
+            XCTAssertEqual(doc.session.serializeMarkdown(), original, "\(sample.slug) undo should restore exact original")
+            doc.updateChangeCount(.changeCleared)
+            doc.close()
+
+            try saved.write(to: sourceURL, atomically: true, encoding: .utf8)
+            let (reopenedRaw, _) = try await manager.openDocument(withContentsOf: sourceURL, display: true)
+            let reopened = try XCTUnwrap(reopenedRaw as? LeafDocument)
+            let reopenedWC = try XCTUnwrap(reopened.windowControllers.first as? LeafWindowController)
+            let reopenedHost = reopenedWC.canvasHost
+            reopenedWC.reduceMotionOverride = true
+            reopenedHost.reduceMotionOverride = true
+            var externalURLs: [URL] = []
+            reopenedHost.urlOpener = { url in
+                externalURLs.append(url)
+                return true
+            }
+
+            let reloadedPara = try XCTUnwrap(reopened.session.blocks.first)
+            let reloadedLink = try XCTUnwrap(reopened.session.link(at: DocumentPosition(blockID: reloadedPara.id, utf16Offset: 1)))
+            XCTAssertEqual(reloadedLink.text, "go", "\(sample.slug) reloaded link text")
+            XCTAssertEqual(reloadedLink.destination, sample.expectedDestination, "\(sample.slug) reloaded destination")
+            XCTAssertEqual(reloadedPara.plainText, "go Edit!", "\(sample.slug) reloaded prose")
+
+            let headingItem = try XCTUnwrap(reopened.session.outline.items.first)
+            XCTAssertEqual(headingItem.title, sample.expectedTitle, "\(sample.slug) heading title")
+            try openProseLink(named: "go", in: reopened, host: reopenedHost)
+            XCTAssertNil(reopenedHost.lastLinkNavigationError, "\(sample.slug) should resolve heading without error")
+            XCTAssertEqual(
+                reopened.session.selection,
+                .collapsed(at: DocumentPosition(blockID: headingItem.id, utf16Offset: 0)),
+                "\(sample.slug) should navigate to exact heading"
+            )
+            XCTAssertTrue(externalURLs.isEmpty, "\(sample.slug) must not invoke external urlOpener")
+
+            reopened.updateChangeCount(.changeCleared)
+            reopened.close()
+        }
     }
 }

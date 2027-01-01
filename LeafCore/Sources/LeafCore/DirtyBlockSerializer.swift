@@ -182,7 +182,7 @@ internal struct DirtyBlockSerializer: Sendable {
         if let parser {
             existing = parser.parse(candidate).referenceLinkDefinitions
         } else {
-            existing = ReferenceLinkDefinitionExtractor.extract(from: candidate)
+            existing = ReferenceLinkDefinitionExtractor.extract(from: candidate).definitions
         }
         var presentLabels = Set(existing.map(\.normalizedLabel))
         var missing: [ReferenceLinkDefinition] = []
@@ -197,11 +197,7 @@ internal struct DirtyBlockSerializer: Sendable {
         let hadTrailingNewline = candidate.hasSuffix("\r\n") || candidate.hasSuffix("\n")
         var trimmed = candidate
         while trimmed.hasSuffix("\r\n") || trimmed.hasSuffix("\n") {
-            if trimmed.hasSuffix("\r\n") {
-                trimmed.removeLast(2)
-            } else {
-                trimmed.removeLast()
-            }
+            trimmed.removeLast()
         }
 
         let missingBlock = missing.map(\.rawMarkdown).joined(separator: lineEnding)
@@ -685,7 +681,7 @@ internal struct DirtyBlockSerializer: Sendable {
                     insideLinkLabel: true
                 )
                 if !groupContent.isEmpty {
-                    let formattedDest = destination.contains(where: \.isWhitespace) ? "<\(destination)>" : destination
+                    let formattedDest = serializeLinkDestination(destination)
                     result += "[\(groupContent)](\(formattedDest))"
                 }
                 index = cursor
@@ -703,6 +699,104 @@ internal struct DirtyBlockSerializer: Sendable {
             }
         }
         return result
+    }
+
+    private func serializeLinkDestination(_ destination: String) -> String {
+        let needsAngleBrackets = destination.contains(where: \.isWhitespace)
+            || destination.hasPrefix("<")
+        let unbalancedParens = needsAngleBrackets
+            ? Set<String.Index>()
+            : unbalancedParenthesisIndices(in: destination)
+        let preservePathHashEscapes: Bool
+        if let (scheme, _) = LinkDestinationSyntax.extractExplicitScheme(from: destination),
+           scheme != "file" {
+            preservePathHashEscapes = false
+        } else {
+            preservePathHashEscapes = true
+        }
+
+        var result = ""
+        result.reserveCapacity(destination.count + 4)
+        var inFragment = false
+        var idx = destination.startIndex
+
+        while idx < destination.endIndex {
+            let ch = destination[idx]
+            if ch == "\\" {
+                var runEnd = idx
+                var slashCount = 0
+                while runEnd < destination.endIndex, destination[runEnd] == "\\" {
+                    slashCount += 1
+                    runEnd = destination.index(after: runEnd)
+                }
+
+                // Before the first unescaped `#` in a local/file destination, backslash runs
+                // immediately preceding `#` already encode path `#` parity (e.g. `guide\#v2.md#intro`,
+                // `a\\#intro`, `guide\\\#v2.md#intro`) and must be emitted verbatim.
+                if preservePathHashEscapes, !inFragment, runEnd < destination.endIndex, destination[runEnd] == "#" {
+                    result.append(contentsOf: destination[idx...runEnd])
+                    if slashCount % 2 == 0 {
+                        inFragment = true
+                    }
+                    idx = destination.index(after: runEnd)
+                    continue
+                }
+
+                // Otherwise each literal `\` must be escaped when followed by another `\`,
+                // CommonMark ASCII punctuation (including an unbalanced paren or angle bracket),
+                // or the closing delimiter (`)` or `>`) at the end of the destination.
+                let nextAfterRun = runEnd < destination.endIndex ? destination[runEnd] : nil
+                let escapesFollowing = nextAfterRun == nil || isASCIIPunctuation(nextAfterRun!)
+                if escapesFollowing {
+                    result.append(contentsOf: repeatElement("\\", count: slashCount * 2))
+                } else {
+                    result.append(contentsOf: repeatElement("\\", count: (slashCount - 1) * 2 + 1))
+                }
+                idx = runEnd
+                continue
+            }
+
+            // cmark decodes character references in destinations on every parse.
+            // Protect literal references without rewriting ordinary URL query separators.
+            if ch == "&", destination[idx...].starts(with: /&(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9a-fA-F]+);/) {
+                result.append("&amp;")
+            } else if ch == "#", !inFragment {
+                inFragment = true
+                result.append(ch)
+            } else if needsAngleBrackets, ch == "<" || ch == ">" {
+                result.append("\\")
+                result.append(ch)
+            } else if !needsAngleBrackets, unbalancedParens.contains(idx) {
+                result.append("\\")
+                result.append(ch)
+            } else {
+                result.append(ch)
+            }
+            idx = destination.index(after: idx)
+        }
+
+        return needsAngleBrackets ? "<\(result)>" : result
+    }
+
+    private func unbalancedParenthesisIndices(in text: String) -> Set<String.Index> {
+        var openStack: [String.Index] = []
+        var unbalanced: Set<String.Index> = []
+        for idx in text.indices {
+            let ch = text[idx]
+            if ch == "(" {
+                openStack.append(idx)
+            } else if ch == ")" {
+                if openStack.isEmpty {
+                    unbalanced.insert(idx)
+                } else {
+                    openStack.removeLast()
+                }
+            }
+        }
+        for openIdx in openStack {
+            unbalanced.insert(openIdx)
+        }
+        return unbalanced
     }
 
     private func serializeStyledGroup(

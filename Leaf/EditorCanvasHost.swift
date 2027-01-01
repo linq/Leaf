@@ -3160,7 +3160,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             let caret = self.session.setLink(
                 in: model.targetSelection,
                 text: text,
-                destination: destination
+                destination: destination,
+                targetHeadingBlockID: model.pickedHeadingBlockID
             )
             self.dismissLinkPopover()
             self.reloadFromSession(caretPosition: caret, animated: false)
