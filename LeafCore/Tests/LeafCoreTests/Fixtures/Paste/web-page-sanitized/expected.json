@@ -1,0 +1,41 @@
+{
+  "blocks": [
+    {
+      "kind": "heading",
+      "level": 2,
+      "runs": [{ "text": "Web Guide" }]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "Visit " },
+        { "text": "docs", "link": "https://leaf.app" },
+        { "text": " and click safely." }
+      ]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "ordered",
+      "number": 1,
+      "depth": 0,
+      "runs": [{ "text": "First step" }]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "ordered",
+      "number": 2,
+      "depth": 0,
+      "runs": [{ "text": "Second step" }]
+    },
+    {
+      "kind": "blockquote",
+      "depth": 1,
+      "runs": [{ "text": "Stay minimal." }]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "swift",
+      "code": "let x = 1 + 2"
+    }
+  ]
+}

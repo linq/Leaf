@@ -1,0 +1,43 @@
+{
+  "blocks": [
+    {
+      "kind": "heading",
+      "level": 1,
+      "runs": [{ "text": "Architecture" }]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "Keep " },
+        { "text": "AST", "styles": ["bold"] },
+        { "text": " as source of truth." }
+      ]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "task",
+      "checked": true,
+      "depth": 0,
+      "runs": [{ "text": "Native canvas" }]
+    },
+    {
+      "kind": "table",
+      "alignments": ["left", "right"],
+      "headers": [
+        [{ "text": "Layer" }],
+        [{ "text": "Role" }]
+      ],
+      "rows": [
+        [
+          [{ "text": "Core" }],
+          [{ "text": "LeafCore", "styles": ["code"] }]
+        ]
+      ]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "swift",
+      "code": "let ok = true"
+    }
+  ]
+}

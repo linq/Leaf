@@ -1,0 +1,40 @@
+{
+  "blocks": [
+    {
+      "kind": "heading",
+      "level": 2,
+      "runs": [{ "text": "Design Notes" }]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "Keep " },
+        { "text": "bold", "styles": ["bold"] },
+        { "text": ", " },
+        { "text": "italic", "styles": ["italic"] },
+        { "text": ", " },
+        { "text": "removed", "styles": ["strikethrough"] },
+        { "text": ", and " },
+        { "text": "inlineCode()", "styles": ["code"] },
+        { "text": "." }
+      ]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "unordered",
+      "depth": 0,
+      "runs": [{ "text": "Top item" }]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "unordered",
+      "depth": 1,
+      "runs": [{ "text": "Nested child" }]
+    },
+    {
+      "kind": "blockquote",
+      "depth": 1,
+      "runs": [{ "text": "Quoted summary" }]
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+# Architecture
+
+Keep **AST** as source of truth.
+
+- [x] Native canvas
+
+| Layer | Role |
+| --- | ---: |
+| Core | `LeafCore` |
+
+```swift
+let ok = true
+```

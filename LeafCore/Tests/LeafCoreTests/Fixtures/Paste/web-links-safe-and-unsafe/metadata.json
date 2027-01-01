@@ -1,0 +1,7 @@
+{
+  "id": "web-links-safe-and-unsafe",
+  "source": "Web Page (Links)",
+  "copyAction": "select",
+  "description": "Links with safe schemes (https, mailto, relative path) and unsafe schemes (javascript:, obfuscated java\\tscript:, data:) pasted from HTML.",
+  "reviewNote": "Safe destinations survive; unsafe schemes lose their linkDestination while keeping readable link text."
+}

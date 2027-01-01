@@ -24,7 +24,10 @@ let package = Package(
         ),
         .testTarget(
             name: "LeafCoreTests",
-            dependencies: ["LeafCore"]
+            dependencies: ["LeafCore"],
+            resources: [
+                .copy("Fixtures")
+            ]
         )
     ]
 )

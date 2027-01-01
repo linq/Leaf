@@ -1,0 +1,10 @@
+## Checklist
+
+Read [Leaf Docs](https://leaf.app/docs) before **shipping**.
+
+- [x] Verify tests
+- [ ] Tag release
+
+```swift
+let version = "1.0"
+```

@@ -1,0 +1,25 @@
+{
+  "blocks": [
+    {
+      "kind": "table",
+      "alignments": ["left", "center", "right"],
+      "headers": [
+        [{ "text": "Feature" }],
+        [{ "text": "Status" }],
+        [{ "text": "Ref" }]
+      ],
+      "rows": [
+        [
+          [{ "text": "Paste", "styles": ["bold"] }],
+          [{ "text": "Ready", "styles": ["code"] }],
+          [{ "text": "Docs", "link": "https://leaf.app/docs" }]
+        ],
+        [
+          [{ "text": "Undo" }],
+          [{ "text": "Done" }],
+          [{ "text": "" }]
+        ]
+      ]
+    }
+  ]
+}
