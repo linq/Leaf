@@ -79,6 +79,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let model: LinkPopoverModel
         let anchorRect: NSRect
         weak var anchorView: NSView?
+        weak var tableView: TableBlockView?
     }
 
     private struct ActiveImagePopover {
@@ -2924,12 +2925,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
 
         let selectedText = session.plainText(in: selection)
-        let model = LinkPopoverModel(
+        let model = makeLinkPopoverModel(
             targetSelection: selection,
             isEditingExistingLink: false,
             text: selectedText,
-            destination: "",
-            documentURL: currentLinkBaseDocumentURL
+            destination: ""
         )
         let rect = flowView.boundingRect(for: selection)
         presentLinkPopover(model: model, anchorRect: rect, in: flowView)
@@ -3019,6 +3019,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         if restoreFocus, let restoreView = current.anchorView, let window = restoreView.window {
             window.makeFirstResponder(restoreView)
         }
+        current.tableView?.setLinkPopoverPresented(false)
         return current.popover
     }
 
@@ -3064,15 +3065,14 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let selectedText = existingLink?.text ?? session.tableCellPlainText(
             in: TableCellSelection(blockID: blockID, coordinate: coordinate, utf16Range: targetRange)
         )
-        let model = LinkPopoverModel(
+        let model = makeLinkPopoverModel(
             targetSelection: DocumentSelection(
                 anchor: DocumentPosition(blockID: blockID, utf16Offset: targetRange.lowerBound),
                 focus: DocumentPosition(blockID: blockID, utf16Offset: targetRange.upperBound)
             ),
             isEditingExistingLink: existingLink != nil,
             text: selectedText,
-            destination: existingLink?.destination ?? "",
-            documentURL: currentLinkBaseDocumentURL
+            destination: existingLink?.destination ?? ""
         )
 
         dismissLinkPopover()
@@ -3105,7 +3105,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             self?.dismissLinkPopover()
         }
 
-        showLinkPopover(model: model, anchorRect: anchorRect, anchorView: cellView)
+        let tableView = mountedViews[blockID.rawValue] as? TableBlockView
+        showLinkPopover(model: model, anchorRect: anchorRect, anchorView: cellView, tableView: tableView)
     }
 
     private func finishTableCellLinkEdit(blockID: BlockID, coordinate: TableCellCoordinate, caretOffset: Int) {
@@ -3124,14 +3125,31 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     private func presentLinkPopover(for link: InlineLink, anchorRect: NSRect, in flowView: FlowTextView) {
-        let model = LinkPopoverModel(
+        let model = makeLinkPopoverModel(
             targetSelection: link.selection,
             isEditingExistingLink: true,
             text: link.text,
-            destination: link.destination,
-            documentURL: currentLinkBaseDocumentURL
+            destination: link.destination
         )
         presentLinkPopover(model: model, anchorRect: anchorRect, in: flowView)
+    }
+
+    private func makeLinkPopoverModel(
+        targetSelection: DocumentSelection,
+        isEditingExistingLink: Bool,
+        text: String,
+        destination: String
+    ) -> LinkPopoverModel {
+        LinkPopoverModel(
+            targetSelection: targetSelection,
+            isEditingExistingLink: isEditingExistingLink,
+            text: text,
+            destination: destination,
+            documentURL: currentLinkBaseDocumentURL,
+            headingCandidatesProvider: { [weak self] queryDestination in
+                self?.session.headingLinkCandidates(forDestination: queryDestination)
+            }
+        )
     }
 
     private func presentLinkPopover(model: LinkPopoverModel, anchorRect: NSRect, in flowView: FlowTextView) {
@@ -3166,24 +3184,29 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         showLinkPopover(model: model, anchorRect: anchorRect, anchorView: flowView)
     }
 
-    private func showLinkPopover(model: LinkPopoverModel, anchorRect: NSRect, anchorView: NSView) {
+    private func showLinkPopover(
+        model: LinkPopoverModel,
+        anchorRect: NSRect,
+        anchorView: NSView,
+        tableView: TableBlockView? = nil
+    ) {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = !shouldReduceMotion()
         popover.appearance = themePalette.forcedAppearance
         popover.delegate = self
-        popover.contentViewController = NSHostingController(
-            rootView: LinkPopoverView(
-                model: model,
-                appearanceStore: appearanceStore
-            )
+        popover.contentViewController = LinkPopoverHostingController(
+            model: model,
+            appearanceStore: appearanceStore
         )
 
+        tableView?.setLinkPopoverPresented(true)
         linkPopoverSession = ActiveLinkPopover(
             popover: popover,
             model: model,
             anchorRect: anchorRect,
-            anchorView: anchorView
+            anchorView: anchorView,
+            tableView: tableView
         )
 
         if anchorView.window != nil {

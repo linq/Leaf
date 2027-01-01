@@ -474,4 +474,200 @@ struct OutlineTests {
         #expect(renderedLive?.title == "Live Source Heading")
         #expect(session.navigateToOutlineItem(blockID: renderedLive!.blockID) == DocumentPosition(blockID: renderedLive!.blockID, utf16Offset: 0))
     }
+
+    @Test("filters live heading link candidates only for current-document fragments and round-trips saved prose and table links")
+    func headingLinkCandidateFilteringAndSavedLinkRoundTrip() throws {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        let original = """
+        #   Untouched Top  ###
+
+        Intro paragraph here.
+
+        | 章节 | 跳转 |
+        | --- | --- |
+        | 索引 | 待补充 |
+
+        # !!!
+
+        ## Section `1.1`
+
+        ## Cafe\u{0301} Notes
+
+        ## 概述
+
+        ## 概述
+
+        ## 概述-1
+
+        * untouched *tail*
+        """ + "\n"
+
+        session.load(markdown: original)
+        let outlineItems = session.outline.items
+        // Outline items: [Untouched Top, !!!, Section 1.1, Café Notes, 概述, 概述, 概述-1]
+        #expect(outlineItems.count == 7)
+
+        // 1. Non-current-document destinations return nil (never suggest current-document headings).
+        #expect(session.headingLinkCandidates(forDestination: "") == nil)
+        #expect(session.headingLinkCandidates(forDestination: "   ") == nil)
+        #expect(session.headingLinkCandidates(forDestination: "intro") == nil)
+        #expect(session.headingLinkCandidates(forDestination: "guide.md#概述") == nil)
+        #expect(session.headingLinkCandidates(forDestination: "./guide.md#section-11") == nil)
+        #expect(session.headingLinkCandidates(forDestination: "https://example.com#概述") == nil)
+        #expect(session.headingLinkCandidates(forDestination: "file:///tmp/guide.md#概述") == nil)
+
+        // 2. Lone `#` lists all non-empty heading anchors in document order with levels, visible titles, and unique anchors.
+        let allCandidates = session.headingLinkCandidates(forDestination: "#")
+        #expect(allCandidates != nil)
+        #expect(allCandidates?.map(\.level) == [1, 2, 2, 2, 2, 2])
+        #expect(allCandidates?.map(\.title) == [
+            "Untouched Top",
+            "Section 1.1",
+            "Cafe\u{0301} Notes",
+            "概述",
+            "概述",
+            "概述-1"
+        ])
+        #expect(allCandidates?.map(\.fragment) == [
+            "#untouched-top",
+            "#section-11",
+            "#caf\u{00E9}-notes",
+            "#概述",
+            "#概述-1",
+            "#概述-1-1"
+        ])
+
+        // 3. Filtering matches visible title OR anchor substring (case-insensitive, Unicode canonical equivalence) in document order.
+        let overviewAll = session.headingLinkCandidates(forDestination: "#概述")
+        #expect(overviewAll?.map(\.fragment) == ["#概述", "#概述-1", "#概述-1-1"])
+
+        let overviewWithSuffix = session.headingLinkCandidates(forDestination: "#概述-1")
+        #expect(overviewWithSuffix?.map(\.fragment) == ["#概述-1", "#概述-1-1"])
+
+        // Match by visible title with space/punctuation and by generated anchor slug.
+        #expect(session.headingLinkCandidates(forDestination: "#SECTION 1.1")?.map(\.fragment) == ["#section-11"])
+        #expect(session.headingLinkCandidates(forDestination: "#section-11")?.map(\.fragment) == ["#section-11"])
+        #expect(session.headingLinkCandidates(forDestination: "#caf\u{00E9}")?.map(\.fragment) == ["#caf\u{00E9}-notes"])
+        #expect(session.headingLinkCandidates(forDestination: "#Cafe\u{0301}")?.map(\.fragment) == ["#caf\u{00E9}-notes"])
+
+        // No match returns empty array (not nil), allowing handwritten destinations.
+        #expect(session.headingLinkCandidates(forDestination: "#nonexistent") == [])
+
+        // Candidate queries alone never dirty blocks or record undo history.
+        #expect(!session.hasDirtyBlocks)
+        #expect(!session.canUndo)
+
+        // 4. Live unsaved heading edits immediately appear in candidates across Undo, Redo, and Source/Rendered mode switches.
+        let sectionBlockID = outlineItems[2].id
+        _ = session.replaceText(
+            in: DocumentSelection(
+                anchor: DocumentPosition(blockID: sectionBlockID, utf16Offset: 0),
+                focus: DocumentPosition(blockID: sectionBlockID, utf16Offset: 11)
+            ),
+            with: "动态标题"
+        )
+        #expect(session.headingLinkCandidates(forDestination: "#动态")?.map(\.fragment) == ["#动态标题"])
+        #expect(session.headingLinkCandidates(forDestination: "#section-11") == [])
+        #expect(session.undo())
+        #expect(session.headingLinkCandidates(forDestination: "#section-11")?.map(\.fragment) == ["#section-11"])
+        #expect(session.redo())
+        #expect(session.headingLinkCandidates(forDestination: "#动态")?.map(\.fragment) == ["#动态标题"])
+        #expect(session.undo())
+        #expect(session.headingLinkCandidates(forDestination: "#section-11")?.map(\.fragment) == ["#section-11"])
+
+        // Source Mode live edits and switching back to Rendered Mode keep candidates synchronized.
+        session.setMode(.source)
+        let editedSource = session.sourceText.replacingOccurrences(of: "## Section `1.1`", with: "## 源码标题")
+        _ = session.updateSourceText(editedSource)
+        #expect(session.headingLinkCandidates(forDestination: "#源码")?.map(\.fragment) == ["#源码标题"])
+        #expect(session.headingLinkCandidates(forDestination: "#section-11") == [])
+        session.setMode(.rendered)
+        #expect(session.headingLinkCandidates(forDestination: "#源码")?.map(\.fragment) == ["#源码标题"])
+
+        // Reload clean original fixture before link-saving round-trip verification.
+        session.load(markdown: original)
+
+        // 5. Saving picked duplicate-heading candidates in prose and table serializes plain Markdown
+        //    without internal BlockIDs, preserves untouched blocks byte-for-byte, and resolves back to exact headings.
+        let duplicateCandidates = try #require(session.headingLinkCandidates(forDestination: "#概述"))
+        #expect(duplicateCandidates.count == 3)
+        let firstOverview = duplicateCandidates[0]
+        let secondOverview = duplicateCandidates[1]
+        let thirdOverview = duplicateCandidates[2]
+
+        let paraID = session.blocks[1].id
+        let tableID = session.blocks[2].id
+
+        _ = session.setLink(
+            in: DocumentSelection(
+                anchor: DocumentPosition(blockID: paraID, utf16Offset: 0),
+                focus: DocumentPosition(blockID: paraID, utf16Offset: 5)
+            ),
+            text: "第一概述",
+            destination: firstOverview.fragment
+        )
+        _ = session.setLink(
+            in: DocumentSelection(
+                anchor: DocumentPosition(blockID: paraID, utf16Offset: 10),
+                focus: DocumentPosition(blockID: paraID, utf16Offset: 14)
+            ),
+            text: secondOverview.title,
+            destination: secondOverview.fragment
+        )
+        _ = session.setTableCellLink(
+            blockID: tableID,
+            coordinate: TableCellCoordinate(row: 1, column: 1),
+            utf16Range: 0..<3,
+            text: thirdOverview.title,
+            destination: thirdOverview.fragment
+        )
+
+        #expect(session.blocks[0].isDirty == false)
+        #expect(session.blocks[1].isDirty == true)
+        #expect(session.blocks[2].isDirty == true)
+        #expect(session.blocks.last?.isDirty == false)
+
+        let saved = session.serializeMarkdown()
+        #expect(saved.hasPrefix("#   Untouched Top  ###\n"))
+        #expect(saved.hasSuffix("* untouched *tail*\n"))
+        #expect(saved.contains("[第一概述](#概述)"))
+        #expect(saved.contains("[概述](#概述-1)"))
+        #expect(saved.contains("[概述-1](#概述-1-1)"))
+        // Ensure no internal BlockID UUID ever leaks into saved Markdown.
+        for item in outlineItems {
+            #expect(!saved.contains(item.id.rawValue.uuidString))
+        }
+
+        // Reload serialized Markdown and verify every saved link resolves back to the exact target heading.
+        let reloaded = EditorSession(assetStore: InMemoryAssetStore())
+        reloaded.load(markdown: saved)
+        let reloadedOutline = reloaded.outline.items
+        let reloadedParaID = reloaded.blocks[1].id
+        let reloadedTableID = reloaded.blocks[2].id
+
+        let savedFirst = reloaded.link(at: DocumentPosition(blockID: reloadedParaID, utf16Offset: 1))
+        let savedSecond = reloaded.link(at: DocumentPosition(blockID: reloadedParaID, utf16Offset: 11))
+        let savedThird = reloaded.tableCellLink(
+            blockID: reloadedTableID,
+            coordinate: TableCellCoordinate(row: 1, column: 1),
+            utf16Offset: 1
+        )
+        #expect(savedFirst?.destination == "#概述")
+        #expect(savedSecond?.destination == "#概述-1")
+        #expect(savedThird?.destination == "#概述-1-1")
+
+        #expect(reloaded.resolveHeading(forRawFragment: savedFirst!.destination)?.blockID == reloadedOutline[4].id)
+        #expect(reloaded.resolveHeading(forRawFragment: savedSecond!.destination)?.blockID == reloadedOutline[5].id)
+        #expect(reloaded.resolveHeading(forRawFragment: savedThird!.destination)?.blockID == reloadedOutline[6].id)
+
+        // Single-step Undo/Redo restores table and prose edits cleanly.
+        #expect(session.undo())
+        #expect(session.tableCellLink(blockID: tableID, coordinate: TableCellCoordinate(row: 1, column: 1), utf16Offset: 1) == nil)
+        #expect(session.redo())
+        #expect(session.tableCellLink(blockID: tableID, coordinate: TableCellCoordinate(row: 1, column: 1), utf16Offset: 1)?.destination == "#概述-1-1")
+        #expect(session.undo())
+        #expect(session.undo())
+        #expect(session.undo())
+        #expect(session.serializeMarkdown() == original)
+    }
 }

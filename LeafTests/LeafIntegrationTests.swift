@@ -6852,4 +6852,669 @@ final class LeafIntegrationTests: XCTestCase {
             .collapsed(at: DocumentPosition(blockID: slowTargetHeading.id, utf16Offset: 0))
         )
     }
+
+    // MARK: - Heading Picker in Link Popover
+
+    private struct ActiveLinkPopoverDestinationContext {
+        let popover: NSPopover
+        let model: LinkPopoverModel
+        let rootView: NSView
+        let popoverWindow: NSWindow
+        let destinationField: LinkPopoverNSTextField
+        let editor: LinkPopoverFieldEditor
+    }
+
+    private func findLinkPopoverTextField(
+        identifier: String,
+        in rootView: NSView
+    ) -> LinkPopoverNSTextField? {
+        if let field = rootView as? LinkPopoverNSTextField,
+           field.accessibilityIdentifier() == identifier {
+            return field
+        }
+        for subview in rootView.subviews {
+            if let found = findLinkPopoverTextField(identifier: identifier, in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func findHeadingCandidateButton(
+        identifier: String,
+        in rootView: NSView
+    ) -> LinkPopoverHeadingCandidateButton? {
+        if let button = rootView as? LinkPopoverHeadingCandidateButton,
+           button.accessibilityIdentifier() == identifier {
+            return button
+        }
+        for subview in rootView.subviews {
+            if let found = findHeadingCandidateButton(identifier: identifier, in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func focusLinkPopoverDestinationField(
+        in host: EditorCanvasHost
+    ) throws -> ActiveLinkPopoverDestinationContext {
+        let popover = try XCTUnwrap(host.activeLinkPopover)
+        let model = try XCTUnwrap(host.activeLinkPopoverModel)
+        let rootView = try XCTUnwrap(popover.contentViewController?.view)
+        rootView.layoutSubtreeIfNeeded()
+        let destField = try XCTUnwrap(
+            findLinkPopoverTextField(identifier: "leaf.linkPopover.destinationField", in: rootView)
+        )
+        let popoverWindow = try XCTUnwrap(destField.window)
+        popoverWindow.makeFirstResponder(destField)
+        let editor = try XCTUnwrap(destField.currentEditor() as? LinkPopoverFieldEditor)
+        return ActiveLinkPopoverDestinationContext(
+            popover: popover,
+            model: model,
+            rootView: rootView,
+            popoverWindow: popoverWindow,
+            destinationField: destField,
+            editor: editor
+        )
+    }
+
+    private func clickHeadingCandidateButton(
+        anchor: String,
+        in rootView: NSView
+    ) throws {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        rootView.layoutSubtreeIfNeeded()
+        let identifier = "leaf.linkPopover.headingCandidate.\(anchor)"
+        let button = try XCTUnwrap(
+            findHeadingCandidateButton(identifier: identifier, in: rootView),
+            "Expected rendered heading candidate button with identifier \(identifier)"
+        )
+        button.performClick(nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        rootView.layoutSubtreeIfNeeded()
+    }
+
+    private func makeKeyDownEvent(
+        window: NSWindow,
+        characters: String,
+        keyCode: UInt16
+    ) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: characters,
+            charactersIgnoringModifiers: characters,
+            isARepeat: false,
+            keyCode: keyCode
+        ))
+    }
+
+    func testLinkPopoverHeadingPickerInProseCreateEditKeyboardMouseIMELayeredEscapeAndOpen() async throws {
+        let document = LeafDocument()
+        document.makeWindowControllers()
+        defer {
+            document.updateChangeCount(.changeCleared)
+            document.close()
+        }
+
+        var lines: [String] = [
+            "#   Untouched Top  ###",
+            "",
+            "Start  自定义文本 [旧链接](https://old.example) end.",
+            "",
+            "| 栏目 | 入口 |",
+            "| --- | --- |",
+            "| 空单元格 |  |",
+            "| 已有链接 | [保留文字](https://table.old) |"
+        ]
+        for i in 1...12 {
+            lines.append("")
+            lines.append("Leading filler paragraph \(i) pushing headings below viewport.")
+        }
+        lines.append("")
+        lines.append("## Section `1.1`")
+        for i in 1...10 {
+            lines.append("")
+            lines.append("Middle filler paragraph \(i).")
+        }
+        lines.append("")
+        lines.append("## 概述")
+        for i in 1...8 {
+            lines.append("")
+            lines.append("First overview filler \(i).")
+        }
+        lines.append("")
+        lines.append("## 概述")
+        for i in 1...8 {
+            lines.append("")
+            lines.append("Second overview filler \(i).")
+        }
+        lines.append("")
+        lines.append("## 概述-1")
+        lines.append("")
+        lines.append("* untouched *tail*")
+
+        let initialMarkdown = lines.joined(separator: "\n") + "\n"
+        document.session.load(markdown: initialMarkdown, documentURL: nil)
+        let wc = try XCTUnwrap(document.windowControllers.first as? LeafWindowController)
+        let window = try XCTUnwrap(wc.window)
+        window.setFrame(NSRect(x: 0, y: 0, width: 880, height: 500), display: true)
+        window.makeKeyAndOrderFront(nil)
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        wc.reduceMotionOverride = true
+        host.reloadFromSession(caretPosition: nil, animated: false)
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        var externalURLs: [URL] = []
+        host.urlOpener = { url in
+            externalURLs.append(url)
+            return true
+        }
+
+        // Rename `## Section \`1.1\`` in memory without saving to verify live unsaved headings appear in candidates.
+        let sectionHeadingID = document.session.outline.items[1].id
+        _ = document.session.replaceText(
+            in: DocumentSelection(
+                anchor: DocumentPosition(blockID: sectionHeadingID, utf16Offset: 0),
+                focus: DocumentPosition(blockID: sectionHeadingID, utf16Offset: 11)
+            ),
+            with: "实时草稿标题"
+        )
+        host.reloadFromSession(caretPosition: nil, animated: false)
+        let markdownAfterHeadingEdit = document.session.serializeMarkdown()
+
+        let topFlow = try XCTUnwrap(host.flowTextViews.first)
+        let topTextNS = topFlow.string as NSString
+        let emptyInsertOffset = topTextNS.range(of: "Start ").location + 6
+
+        // 1. Prose create with empty text: filter, suppress non-local, Chinese IME composition,
+        //    keyboard arrows + Return (fill only, no auto-save), second Return (save), open jump, Undo/Redo.
+        window.makeFirstResponder(topFlow)
+        topFlow.setSelectedRange(NSRange(location: emptyInsertOffset, length: 0))
+        topFlow.editLink(nil)
+
+        let createCtx = try focusLinkPopoverDestinationField(in: host)
+        let createModel = createCtx.model
+        let createEditor = createCtx.editor
+        let createPopoverWindow = createCtx.popoverWindow
+        XCTAssertFalse(createModel.isEditingExistingLink)
+        XCTAssertEqual(createModel.text, "")
+        XCTAssertFalse(createModel.isHeadingPickerVisible)
+
+        // Cross-document paths and external URLs must NOT trigger current-document heading candidates.
+        for nonLocal in ["guide.md#概述", "./guide.md#概述", "https://example.com#概述"] {
+            createEditor.string = ""
+            createEditor.insertText(nonLocal, replacementRange: NSRange(location: 0, length: 0))
+            XCTAssertFalse(createModel.isHeadingPickerVisible, "Unexpected picker for \(nonLocal)")
+            XCTAssertTrue(createModel.headingCandidates.isEmpty)
+        }
+
+        // Type `#`: picker opens with all live headings (including unsaved `实时草稿标题`).
+        createEditor.string = ""
+        createEditor.insertText("#", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(createModel.isHeadingPickerVisible)
+        XCTAssertEqual(
+            createModel.headingCandidates.map(\.fragment),
+            ["#untouched-top", "#实时草稿标题", "#概述", "#概述-1", "#概述-1-1"]
+        )
+        let initialSelectedID = createModel.selectedHeadingCandidate?.id
+        XCTAssertEqual(initialSelectedID, createModel.headingCandidates.first?.id)
+
+        // Chinese IME composition: arrows, Return, and Esc must NOT move picker, pick heading, save, or close.
+        createEditor.setMarkedText(
+            "gaishu",
+            selectedRange: NSRange(location: 6, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(createEditor.hasMarkedText())
+        XCTAssertTrue(createModel.isComposingDestination)
+        XCTAssertEqual(createModel.headingCandidates.count, 5, "Composing raw pinyin must not drop candidates prematurely")
+
+        let downDuringIME = try makeKeyDownEvent(window: createPopoverWindow, characters: String(UnicodeScalar(NSDownArrowFunctionKey)!), keyCode: 125)
+        let upDuringIME = try makeKeyDownEvent(window: createPopoverWindow, characters: String(UnicodeScalar(NSUpArrowFunctionKey)!), keyCode: 126)
+        let returnDuringIME = try makeKeyDownEvent(window: createPopoverWindow, characters: "\r", keyCode: 36)
+        let escDuringIME = try makeKeyDownEvent(window: createPopoverWindow, characters: "\u{1B}", keyCode: 53)
+
+        createEditor.keyDown(with: downDuringIME)
+        XCTAssertEqual(createModel.selectedHeadingCandidate?.id, initialSelectedID)
+        createEditor.keyDown(with: upDuringIME)
+        XCTAssertEqual(createModel.selectedHeadingCandidate?.id, initialSelectedID)
+        createEditor.keyDown(with: returnDuringIME)
+        XCTAssertNotNil(host.activeLinkPopover)
+        XCTAssertTrue(createModel.isHeadingPickerVisible)
+        XCTAssertEqual(document.session.serializeMarkdown(), markdownAfterHeadingEdit)
+        createEditor.keyDown(with: escDuringIME)
+        XCTAssertNotNil(host.activeLinkPopover)
+        XCTAssertTrue(createModel.isHeadingPickerVisible)
+
+        // Commit IME candidate `概述`: does NOT pick a heading or submit; filters candidates to matching headings.
+        createEditor.insertText("概述", replacementRange: createEditor.markedRange())
+        XCTAssertFalse(createEditor.hasMarkedText())
+        XCTAssertFalse(createModel.isComposingDestination)
+        XCTAssertNotNil(host.activeLinkPopover)
+        XCTAssertTrue(createModel.isHeadingPickerVisible)
+        XCTAssertEqual(createModel.destination, "#概述")
+        XCTAssertEqual(createModel.headingCandidates.map(\.fragment), ["#概述", "#概述-1", "#概述-1-1"])
+        XCTAssertEqual(document.session.serializeMarkdown(), markdownAfterHeadingEdit)
+
+        // Also verify `setMarkedText` -> `unmarkText()` commits filter cleanly without picking or saving.
+        createEditor.setMarkedText(
+            "-1",
+            selectedRange: NSRange(location: 2, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(createEditor.hasMarkedText())
+        XCTAssertEqual(createModel.headingCandidates.map(\.fragment), ["#概述", "#概述-1", "#概述-1-1"])
+        createEditor.unmarkText()
+        XCTAssertFalse(createEditor.hasMarkedText())
+        XCTAssertEqual(createModel.destination, "#概述-1")
+        XCTAssertEqual(createModel.headingCandidates.map(\.fragment), ["#概述-1", "#概述-1-1"])
+        XCTAssertNotNil(host.activeLinkPopover)
+
+        // Navigate back to `#概述`, then use Down -> Down -> Up to highlight `#概述-1`, press Return (fills only, no save).
+        createEditor.string = ""
+        createEditor.insertText("#概述", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertEqual(createModel.selectedHeadingCandidate?.fragment, "#概述")
+
+        let downEvent = try makeKeyDownEvent(window: createPopoverWindow, characters: String(UnicodeScalar(NSDownArrowFunctionKey)!), keyCode: 125)
+        let upEvent = try makeKeyDownEvent(window: createPopoverWindow, characters: String(UnicodeScalar(NSUpArrowFunctionKey)!), keyCode: 126)
+        let returnEvent = try makeKeyDownEvent(window: createPopoverWindow, characters: "\r", keyCode: 36)
+
+        createEditor.keyDown(with: downEvent)
+        XCTAssertEqual(createModel.selectedHeadingCandidate?.fragment, "#概述-1")
+        createEditor.keyDown(with: downEvent)
+        XCTAssertEqual(createModel.selectedHeadingCandidate?.fragment, "#概述-1-1")
+        createEditor.keyDown(with: upEvent)
+        XCTAssertEqual(createModel.selectedHeadingCandidate?.fragment, "#概述-1")
+
+        // First Return selects candidate into destination + fills empty text, closes picker, does NOT save.
+        createEditor.keyDown(with: returnEvent)
+        XCTAssertNotNil(host.activeLinkPopover)
+        XCTAssertFalse(createModel.isHeadingPickerVisible)
+        XCTAssertEqual(createModel.destination, "#概述-1")
+        XCTAssertEqual(createModel.text, "概述")
+        XCTAssertEqual(document.session.serializeMarkdown(), markdownAfterHeadingEdit)
+
+        // Second Return commits the link, closes popover, preserves untouched top/tail blocks, and omits BlockIDs.
+        createEditor.keyDown(with: returnEvent)
+        XCTAssertNil(host.activeLinkPopover)
+        let savedAfterProseCreate = document.session.serializeMarkdown()
+        XCTAssertTrue(savedAfterProseCreate.hasPrefix("#   Untouched Top  ###\n"))
+        XCTAssertTrue(savedAfterProseCreate.hasSuffix("* untouched *tail*\n"))
+        XCTAssertTrue(savedAfterProseCreate.contains("[概述](#概述-1)"))
+        for item in document.session.outline.items {
+            XCTAssertFalse(savedAfterProseCreate.contains(item.id.rawValue.uuidString))
+        }
+
+        // Opening the newly saved prose link through the popover jumps to the 2nd "概述" heading.
+        let secondOverview = document.session.outline.items[3]
+        XCTAssertEqual(secondOverview.title, "概述")
+        let flowAfterSave = try XCTUnwrap(host.flowTextViews.first)
+        let savedLinkRange = (flowAfterSave.string as NSString).range(of: "概述")
+        XCTAssertNotEqual(savedLinkRange.location, NSNotFound)
+        flowAfterSave.setSelectedRange(NSRange(location: savedLinkRange.location + 1, length: 0))
+        flowAfterSave.editLink(nil)
+        let openSavedProseModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertTrue(openSavedProseModel.isEditingExistingLink)
+        XCTAssertTrue(openSavedProseModel.canOpen)
+        openSavedProseModel.openDestination()
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertNil(host.lastLinkNavigationError)
+        XCTAssertEqual(
+            document.session.selection,
+            .collapsed(at: DocumentPosition(blockID: secondOverview.id, utf16Offset: 0))
+        )
+        XCTAssertGreaterThan(host.scrollView.contentView.bounds.minY, 150)
+
+        // Single-step Undo restores pre-link state; Redo restores `[概述](#概述-1)`.
+        host.scrollView.contentView.scroll(to: .zero)
+        host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+        XCTAssertTrue(document.session.undo())
+        host.reloadFromSession(caretPosition: nil, animated: false)
+        XCTAssertEqual(document.session.serializeMarkdown(), markdownAfterHeadingEdit)
+        XCTAssertTrue(document.session.redo())
+        host.reloadFromSession(caretPosition: nil, animated: false)
+        XCTAssertEqual(document.session.serializeMarkdown(), savedAfterProseCreate)
+
+        // 2. Prose create with selected text + mouse click rendered candidate while IME marked text is active
+        //    (verifying marked text is cleared, selected text is preserved, and subsequent Esc works) + layered Esc cancel.
+        let refreshedFlow = try XCTUnwrap(host.flowTextViews.first)
+        let customRange = (refreshedFlow.string as NSString).range(of: "自定义文本")
+        window.makeFirstResponder(refreshedFlow)
+        refreshedFlow.setSelectedRange(customRange)
+        refreshedFlow.editLink(nil)
+
+        let selectCtx = try focusLinkPopoverDestinationField(in: host)
+        let selectModel = selectCtx.model
+        let selectEditor = selectCtx.editor
+        let selectPopoverWindow = selectCtx.popoverWindow
+        XCTAssertEqual(selectModel.text, "自定义文本")
+
+        selectEditor.insertText("#概述", replacementRange: NSRange(location: 0, length: 0))
+        // Start IME marked text, then click the real rendered candidate button for `#概述-1-1`.
+        selectEditor.setMarkedText(
+            "yi",
+            selectedRange: NSRange(location: 2, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(selectEditor.hasMarkedText())
+        XCTAssertTrue(selectModel.isComposingDestination)
+        XCTAssertTrue(selectModel.isHeadingPickerVisible)
+
+        try clickHeadingCandidateButton(anchor: "概述-1-1", in: selectCtx.rootView)
+        XCTAssertEqual(selectModel.destination, "#概述-1-1")
+        XCTAssertEqual(selectCtx.destinationField.stringValue, "#概述-1-1")
+        XCTAssertFalse(selectModel.isComposingDestination)
+        XCTAssertFalse(selectEditor.hasMarkedText())
+        XCTAssertEqual(selectModel.text, "自定义文本", "Mouse selection must preserve selected text")
+        XCTAssertFalse(selectModel.isHeadingPickerVisible)
+        XCTAssertNotNil(host.activeLinkPopover)
+        XCTAssertEqual(document.session.serializeMarkdown(), savedAfterProseCreate)
+
+        // Verify pressing Esc from Text field closes only the picker without shifting focus away from Text field,
+        // and Esc when first responder is outside the text fields still closes only the picker first.
+        selectPopoverWindow.makeFirstResponder(selectCtx.destinationField)
+        let reopenedSelectEditor = try XCTUnwrap(selectCtx.destinationField.currentEditor() as? LinkPopoverFieldEditor)
+        reopenedSelectEditor.string = ""
+        reopenedSelectEditor.insertText("#概述", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(selectModel.isHeadingPickerVisible)
+
+        let selectTextField = try XCTUnwrap(
+            findLinkPopoverTextField(identifier: "leaf.linkPopover.textField", in: selectCtx.rootView)
+        )
+        selectPopoverWindow.makeFirstResponder(selectTextField)
+        let escEvent = try makeKeyDownEvent(window: selectPopoverWindow, characters: "\u{1B}", keyCode: 53)
+        selectPopoverWindow.sendEvent(escEvent)
+        XCTAssertFalse(selectModel.isHeadingPickerVisible, "First Esc from Text field should close picker only")
+        XCTAssertNotNil(host.activeLinkPopover)
+        XCTAssertTrue(selectPopoverWindow.firstResponder === selectTextField.currentEditor())
+
+        // Reopen picker by editing destination query, move focus to popover hosting controller,
+        // and verify LinkPopoverHostingController handles layered Esc outside text fields.
+        selectPopoverWindow.makeFirstResponder(selectCtx.destinationField)
+        let reopenedForHostEsc = try XCTUnwrap(selectCtx.destinationField.currentEditor() as? LinkPopoverFieldEditor)
+        reopenedForHostEsc.string = ""
+        reopenedForHostEsc.insertText("#概述-1", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(selectModel.isHeadingPickerVisible)
+        selectPopoverWindow.makeFirstResponder(selectCtx.popover.contentViewController)
+        selectPopoverWindow.sendEvent(escEvent)
+        XCTAssertFalse(selectModel.isHeadingPickerVisible, "First Esc outside text field should close picker only")
+        XCTAssertNotNil(host.activeLinkPopover)
+
+        // Second Esc cancels popover and restores focus, selection, and exact undo history (no new undo entry).
+        let canRedoBeforeCancel = document.session.canRedo
+        selectPopoverWindow.sendEvent(escEvent)
+        XCTAssertNil(host.activeLinkPopover, "Second Esc should close link popover")
+        XCTAssertTrue(window.firstResponder === refreshedFlow, "Cancelling popover must restore focus to FlowTextView")
+        XCTAssertEqual(refreshedFlow.selectedRange(), customRange, "Cancelling popover must preserve original selection")
+        XCTAssertEqual(document.session.serializeMarkdown(), savedAfterProseCreate)
+        XCTAssertEqual(document.session.canRedo, canRedoBeforeCancel)
+        XCTAssertTrue(document.session.undo())
+        XCTAssertEqual(document.session.serializeMarkdown(), markdownAfterHeadingEdit, "Cancel must not push an undo record")
+        XCTAssertTrue(document.session.redo())
+        host.reloadFromSession(caretPosition: nil, animated: false)
+
+        // 3. Edit existing prose link via field editor + key events: preserves existing link text; saving updates & jumps.
+        let flowForEdit = try XCTUnwrap(host.flowTextViews.first)
+        let oldLinkRange = (flowForEdit.string as NSString).range(of: "旧链接")
+        flowForEdit.setSelectedRange(NSRange(location: oldLinkRange.location + 1, length: 0))
+        flowForEdit.editLink(nil)
+        let editCtx = try focusLinkPopoverDestinationField(in: host)
+        let editModel = editCtx.model
+        XCTAssertTrue(editModel.isEditingExistingLink)
+        XCTAssertEqual(editModel.text, "旧链接")
+        XCTAssertEqual(editModel.destination, "https://old.example")
+        XCTAssertFalse(editModel.isHeadingPickerVisible)
+
+        editCtx.editor.string = ""
+        editCtx.editor.insertText("#概述-1-1", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(editModel.isHeadingPickerVisible)
+        XCTAssertEqual(editModel.headingCandidates.map(\.fragment), ["#概述-1-1"])
+
+        let editReturn = try makeKeyDownEvent(window: editCtx.popoverWindow, characters: "\r", keyCode: 36)
+        editCtx.editor.keyDown(with: editReturn)
+        XCTAssertEqual(editModel.text, "旧链接")
+        XCTAssertEqual(editModel.destination, "#概述-1-1")
+        XCTAssertFalse(editModel.isHeadingPickerVisible)
+        XCTAssertNotNil(host.activeLinkPopover)
+
+        editCtx.editor.keyDown(with: editReturn)
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertTrue(document.session.serializeMarkdown().contains("[旧链接](#概述-1-1)"))
+
+        let thirdOverview = document.session.outline.items[4]
+        XCTAssertEqual(thirdOverview.title, "概述-1")
+        let flowAfterEdit = try XCTUnwrap(host.flowTextViews.first)
+        let editedLinkRange = (flowAfterEdit.string as NSString).range(of: "旧链接")
+        XCTAssertNotEqual(editedLinkRange.location, NSNotFound)
+        flowAfterEdit.setSelectedRange(NSRange(location: editedLinkRange.location + 1, length: 0))
+        flowAfterEdit.editLink(nil)
+        let openEditedModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertTrue(openEditedModel.canOpen)
+        openEditedModel.openDestination()
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertEqual(
+            document.session.selection,
+            .collapsed(at: DocumentPosition(blockID: thirdOverview.id, utf16Offset: 0))
+        )
+        XCTAssertTrue(externalURLs.isEmpty)
+    }
+
+    func testLinkPopoverHeadingPickerInTableCellCreateEditLayeredEscapeHandwrittenAndOpen() throws {
+        let document = LeafDocument()
+        document.makeWindowControllers()
+        defer {
+            document.updateChangeCount(.changeCleared)
+            document.close()
+        }
+
+        var lines: [String] = [
+            "#   Untouched Table Top  ###",
+            "",
+            "| 场景 | 链接 |",
+            "| --- | --- |",
+            "| 新建空单元格 |  |",
+            "| 编辑已有链接 | [保留表文字](https://table.old) |",
+            "| 选区取消 | 保留选区内容 |"
+        ]
+        for i in 1...14 {
+            lines.append("")
+            lines.append("Table filler paragraph \(i) pushing headings below viewport.")
+        }
+        lines.append("")
+        lines.append("## 概述")
+        for i in 1...8 {
+            lines.append("")
+            lines.append("First overview body \(i).")
+        }
+        lines.append("")
+        lines.append("## 概述")
+        for i in 1...8 {
+            lines.append("")
+            lines.append("Second overview body \(i).")
+        }
+        lines.append("")
+        lines.append("## 概述-1")
+        lines.append("")
+        lines.append("* untouched *table tail*")
+
+        let initialMarkdown = lines.joined(separator: "\n") + "\n"
+        document.session.load(markdown: initialMarkdown, documentURL: nil)
+        let wc = try XCTUnwrap(document.windowControllers.first as? LeafWindowController)
+        let window = try XCTUnwrap(wc.window)
+        window.setFrame(NSRect(x: 0, y: 0, width: 880, height: 500), display: true)
+        window.makeKeyAndOrderFront(nil)
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        wc.reduceMotionOverride = true
+        host.reloadFromSession(caretPosition: nil, animated: false)
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        var externalURLs: [URL] = []
+        host.urlOpener = { url in
+            externalURLs.append(url)
+            return true
+        }
+
+        let tableView = try XCTUnwrap(host.tableBlockViews.first)
+
+        // 1. Table cell non-empty selection + IME composition + layered Escape restores cell focus, selection & clean history.
+        let selCoord = TableCellCoordinate(row: 3, column: 1)
+        tableView.focusCell(at: selCoord, utf16Offset: 0)
+        let selCell = try XCTUnwrap(tableView.cellView(at: selCoord))
+        let nonEmptyRange = NSRange(location: 0, length: 4)
+        selCell.setSelectedRange(nonEmptyRange)
+        selCell.editLink(nil)
+
+        let cancelCtx = try focusLinkPopoverDestinationField(in: host)
+        XCTAssertEqual(cancelCtx.model.text, "保留选区")
+        cancelCtx.editor.insertText("#", replacementRange: NSRange(location: 0, length: 0))
+        cancelCtx.editor.setMarkedText(
+            "gaishu",
+            selectedRange: NSRange(location: 6, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        let tableReturnDuringIME = try makeKeyDownEvent(window: cancelCtx.popoverWindow, characters: "\r", keyCode: 36)
+        let tableEscEvent = try makeKeyDownEvent(window: cancelCtx.popoverWindow, characters: "\u{1B}", keyCode: 53)
+        cancelCtx.editor.keyDown(with: tableReturnDuringIME)
+        cancelCtx.editor.keyDown(with: tableEscEvent)
+        XCTAssertNotNil(host.activeLinkPopover)
+        XCTAssertTrue(cancelCtx.model.isHeadingPickerVisible)
+
+        // Commit IME text `概述` in table popover -> filters candidates without selecting or saving.
+        cancelCtx.editor.insertText("概述", replacementRange: cancelCtx.editor.markedRange())
+        XCTAssertEqual(cancelCtx.model.headingCandidates.map(\.fragment), ["#概述", "#概述-1", "#概述-1-1"])
+        XCTAssertFalse(document.session.hasDirtyBlocks)
+
+        // Layered Escape: first closes picker, second closes popover and restores non-empty cell selection & clean history.
+        cancelCtx.popoverWindow.sendEvent(tableEscEvent)
+        XCTAssertFalse(cancelCtx.model.isHeadingPickerVisible)
+        XCTAssertNotNil(host.activeLinkPopover)
+        cancelCtx.popoverWindow.sendEvent(tableEscEvent)
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertTrue(window.firstResponder === selCell, "Table popover cancel must restore focus to TableCellTextView")
+        XCTAssertEqual(selCell.selectedRange(), nonEmptyRange, "Table popover cancel must preserve non-empty selection")
+        XCTAssertFalse(document.session.hasDirtyBlocks)
+        XCTAssertFalse(document.session.canUndo)
+        XCTAssertEqual(document.session.serializeMarkdown(), initialMarkdown)
+
+        // 2. Table cell create (empty text) with keyboard selection fills empty text, saves on second Return, and jumps on open.
+        let emptyCoord = TableCellCoordinate(row: 1, column: 1)
+        tableView.focusCell(at: emptyCoord, utf16Offset: 0)
+        let emptyCell = try XCTUnwrap(tableView.cellView(at: emptyCoord))
+        emptyCell.editLink(nil)
+        let createCtx = try focusLinkPopoverDestinationField(in: host)
+        createCtx.editor.insertText("#概述", replacementRange: NSRange(location: 0, length: 0))
+
+        let downEvent = try makeKeyDownEvent(window: createCtx.popoverWindow, characters: String(UnicodeScalar(NSDownArrowFunctionKey)!), keyCode: 125)
+        let returnEvent = try makeKeyDownEvent(window: createCtx.popoverWindow, characters: "\r", keyCode: 36)
+        createCtx.editor.keyDown(with: downEvent)
+        createCtx.editor.keyDown(with: downEvent)
+        XCTAssertEqual(createCtx.model.selectedHeadingCandidate?.fragment, "#概述-1-1")
+
+        // First Return fills destination & empty text without saving.
+        createCtx.editor.keyDown(with: returnEvent)
+        XCTAssertNotNil(host.activeLinkPopover)
+        XCTAssertEqual(createCtx.model.destination, "#概述-1-1")
+        XCTAssertEqual(createCtx.model.text, "概述-1")
+        XCTAssertFalse(document.session.hasDirtyBlocks)
+
+        // Second Return saves link in table cell while untouched blocks stay byte-exact.
+        createCtx.editor.keyDown(with: returnEvent)
+        XCTAssertNil(host.activeLinkPopover)
+        let savedAfterTableCreate = document.session.serializeMarkdown()
+        XCTAssertTrue(savedAfterTableCreate.hasPrefix("#   Untouched Table Top  ###\n"))
+        XCTAssertTrue(savedAfterTableCreate.hasSuffix("* untouched *table tail*\n"))
+        XCTAssertTrue(savedAfterTableCreate.contains("[概述-1](#概述-1-1)"))
+
+        // Open the newly created table cell link through popover -> jumps to 3rd overview heading.
+        tableView.focusCell(at: emptyCoord, utf16Offset: 1)
+        emptyCell.editLink(nil)
+        let openCreatedModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertTrue(openCreatedModel.canOpen)
+        openCreatedModel.openDestination()
+        XCTAssertNil(host.activeLinkPopover)
+        let thirdOverview = document.session.outline.items[3]
+        XCTAssertEqual(thirdOverview.title, "概述-1")
+        XCTAssertEqual(
+            document.session.selection,
+            .collapsed(at: DocumentPosition(blockID: thirdOverview.id, utf16Offset: 0))
+        )
+        XCTAssertGreaterThan(host.scrollView.contentView.bounds.minY, 150)
+
+        // 3. Table cell edit existing link by mouse-clicking a rendered heading candidate: preserves text, saves, jumps.
+        host.scrollView.contentView.scroll(to: .zero)
+        host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+        host.layoutSubtreeIfNeeded()
+        let tableViewForEdit = try XCTUnwrap(host.tableBlockViews.first)
+        let existingCoord = TableCellCoordinate(row: 2, column: 1)
+        tableViewForEdit.focusCell(at: existingCoord, utf16Offset: 1)
+        let existingCell = try XCTUnwrap(tableViewForEdit.cellView(at: existingCoord))
+        existingCell.editLink(nil)
+
+        let editClickCtx = try focusLinkPopoverDestinationField(in: host)
+        XCTAssertEqual(editClickCtx.model.text, "保留表文字")
+        editClickCtx.editor.string = ""
+        editClickCtx.editor.insertText("#概述", replacementRange: NSRange(location: 0, length: 0))
+        try clickHeadingCandidateButton(anchor: "概述-1", in: editClickCtx.rootView)
+        XCTAssertEqual(editClickCtx.model.destination, "#概述-1")
+        XCTAssertEqual(editClickCtx.model.text, "保留表文字")
+        XCTAssertFalse(editClickCtx.model.isHeadingPickerVisible)
+        XCTAssertNotNil(host.activeLinkPopover)
+
+        let editClickReturn = try makeKeyDownEvent(window: editClickCtx.popoverWindow, characters: "\r", keyCode: 36)
+        editClickCtx.editor.keyDown(with: editClickReturn)
+        XCTAssertNil(host.activeLinkPopover)
+        let savedAfterTableMousePick = document.session.serializeMarkdown()
+        XCTAssertTrue(savedAfterTableMousePick.contains("[保留表文字](#概述-1)"))
+
+        tableViewForEdit.focusCell(at: existingCoord, utf16Offset: 1)
+        existingCell.editLink(nil)
+        let openEditedTableModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertTrue(openEditedTableModel.canOpen)
+        openEditedTableModel.openDestination()
+        let secondOverview = document.session.outline.items[2]
+        XCTAssertEqual(secondOverview.title, "概述")
+        XCTAssertEqual(
+            document.session.selection,
+            .collapsed(at: DocumentPosition(blockID: secondOverview.id, utf16Offset: 0))
+        )
+
+        // 4. Table cell edit with handwritten non-matching `#future-section` saves immediately, Undo/Redo restores cleanly.
+        host.scrollView.contentView.scroll(to: .zero)
+        host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+        host.layoutSubtreeIfNeeded()
+        let tableViewForHandwritten = try XCTUnwrap(host.tableBlockViews.first)
+        tableViewForHandwritten.focusCell(at: existingCoord, utf16Offset: 1)
+        let existingCellForHandwritten = try XCTUnwrap(tableViewForHandwritten.cellView(at: existingCoord))
+        existingCellForHandwritten.editLink(nil)
+
+        let handwrittenCtx = try focusLinkPopoverDestinationField(in: host)
+        handwrittenCtx.editor.string = ""
+        handwrittenCtx.editor.insertText("#future-section", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertFalse(handwrittenCtx.model.isHeadingPickerVisible)
+        XCTAssertTrue(handwrittenCtx.model.headingCandidates.isEmpty)
+        XCTAssertTrue(handwrittenCtx.model.canSave)
+
+        let saveHandwrittenReturn = try makeKeyDownEvent(window: handwrittenCtx.popoverWindow, characters: "\r", keyCode: 36)
+        handwrittenCtx.editor.keyDown(with: saveHandwrittenReturn)
+        XCTAssertNil(host.activeLinkPopover)
+        let savedAfterHandwritten = document.session.serializeMarkdown()
+        XCTAssertTrue(savedAfterHandwritten.contains("[保留表文字](#future-section)"))
+
+        // Single-step Undo restores previous table cell link; Redo brings back handwritten fragment.
+        XCTAssertTrue(document.session.undo())
+        XCTAssertEqual(document.session.serializeMarkdown(), savedAfterTableMousePick)
+        XCTAssertTrue(document.session.redo())
+        XCTAssertEqual(document.session.serializeMarkdown(), savedAfterHandwritten)
+        XCTAssertTrue(externalURLs.isEmpty)
+    }
 }

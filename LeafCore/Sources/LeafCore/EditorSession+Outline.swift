@@ -368,6 +368,21 @@ public struct DocumentOutline: Equatable, Sendable {
         }
         return nil
     }
+
+    /// Returns document-order heading anchors filtered by whether the visible title or generated
+    /// anchor contains `query` (case-insensitive, Unicode canonical equivalence).
+    /// Returns all heading anchors when `query` is empty or whitespace-only.
+    public func headingAnchorCandidates(matching query: String = "") -> [HeadingAnchor] {
+        let anchors = headingAnchors
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else { return anchors }
+
+        let needle = trimmedQuery.precomposedStringWithCanonicalMapping.lowercased()
+        return anchors.filter { candidate in
+            candidate.title.precomposedStringWithCanonicalMapping.lowercased().contains(needle)
+                || candidate.anchor.precomposedStringWithCanonicalMapping.lowercased().contains(needle)
+        }
+    }
 }
 
 extension EditorSession {
@@ -384,6 +399,25 @@ extension EditorSession {
     /// Live document-order heading anchors derived from `outline`, skipping empty-anchor headings.
     public var headingAnchors: [HeadingAnchor] {
         outline.headingAnchors
+    }
+
+    /// Extracts the fragment query when `destination` targets a current-document heading fragment
+    /// (starts with `#` after optional leading whitespace). Returns `nil` for empty text,
+    /// cross-document paths (e.g. `guide.md#intro`), and external URLs.
+    public static func currentDocumentFragmentQuery(from destination: String) -> String? {
+        let leadingTrimmed = destination.drop(while: \.isWhitespace)
+        guard leadingTrimmed.first == "#" else { return nil }
+        return String(leadingTrimmed.dropFirst())
+    }
+
+    /// Returns live document-order heading candidates when `destination` begins with a
+    /// current-document fragment `#`, filtered by the query after `#`.
+    /// Returns `nil` when `destination` does not target a current-document fragment.
+    public func headingLinkCandidates(forDestination destination: String) -> [HeadingAnchor]? {
+        guard let query = Self.currentDocumentFragmentQuery(from: destination) else {
+            return nil
+        }
+        return outline.headingAnchorCandidates(matching: query)
     }
 
     /// Resolves a single-decoded heading fragment (without leading `#`) against the live `outline`.

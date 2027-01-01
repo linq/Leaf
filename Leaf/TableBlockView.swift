@@ -1476,6 +1476,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
     private(set) var rowViews: [TableRowView] = []
     private(set) var isHovered: Bool = false
     private(set) var isFocused: Bool = false
+    private(set) var isLinkPopoverPresented: Bool = false
     private(set) var isCrossBlockSelected: Bool = false
 
     private let gridContainer = FlippedTableContainerView()
@@ -1771,7 +1772,19 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
 
     /// Drops editors that are neither first responder, composing, nor under the pointer,
     /// once the table no longer has focus.
+    func setLinkPopoverPresented(_ presented: Bool) {
+        guard isLinkPopoverPresented != presented else { return }
+        isLinkPopoverPresented = presented
+        if !presented {
+            let stillInside = (window?.firstResponder as? NSView)?.isDescendant(of: self) ?? false
+            if !stillInside {
+                releaseIdleCellEditors()
+            }
+        }
+    }
+
     func releaseIdleCellEditors() {
+        guard !isLinkPopoverPresented else { return }
         for rowView in rowViews {
             for cellHost in rowView.cellHosts where !cellHost.isPointerInside {
                 cellHost.removeEditor()
@@ -2043,6 +2056,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
                 // Defer focus-loss check so moving between sibling cells in the same table doesn't flicker
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
+                    guard !self.isLinkPopoverPresented else { return }
                     let stillInside = (self.window?.firstResponder as? NSView)?.isDescendant(of: self) ?? false
                     if !stillInside && self.isFocused {
                         self.isFocused = false
