@@ -377,4 +377,167 @@ final class SmartPasteIntegrationTests: XCTestCase {
         XCTAssertTrue(document.session.serializeMarkdown().contains("**SHOULD NOT PASTE**"))
         XCTAssertTrue(document.isDocumentEdited)
     }
+
+    // MARK: - Ticket 02: Code Editor Multi-Line Paste (VS Code Python, Cmd+V vs Cmd+Shift+V, Code Block & Table Cell Targets)
+
+    private var vscodePythonPlainText: String {
+        """
+        import json
+        from pathlib import Path
+
+
+        def load(path: str) -> dict:
+            \"\"\"读取配置，缺省返回空字典。\"\"\"
+            p = Path(path)
+            if not p.exists():
+                return {}
+            return json.loads(p.read_text(encoding="utf-8"))
+
+
+        class Brewer:
+            def __init__(self, dose: float, ratio: float = 15.0):
+                self.dose = dose
+                self.ratio = ratio
+
+            def water(self) -> float:
+                return self.dose * self.ratio  # 总注水量
+        """ + "\n"
+    }
+
+    private var vscodePythonHTML: String {
+        #"<meta charset='utf-8'><div style="color: #cccccc;background-color: #1f1f1f;font-family: Menlo, Monaco, 'Courier New', monospace;font-weight: normal;font-size: 12px;line-height: 18px;white-space: pre;"><div><span style="color: #c586c0;">import</span><span style="color: #cccccc;"> json</span></div><div><span style="color: #c586c0;">from</span><span style="color: #cccccc;"> pathlib </span><span style="color: #c586c0;">import</span><span style="color: #cccccc;"> Path</span></div><br><br><div><span style="color: #569cd6;">def</span><span style="color: #cccccc;"> </span><span style="color: #dcdcaa;">load</span><span style="color: #cccccc;">(</span><span style="color: #9cdcfe;">path</span><span style="color: #cccccc;">: </span><span style="color: #4ec9b0;">str</span><span style="color: #cccccc;">) -&gt; </span><span style="color: #4ec9b0;">dict</span><span style="color: #cccccc;">:</span></div><div><span style="color: #cccccc;">    </span><span style="color: #ce9178;">"""读取配置，缺省返回空字典。"""</span></div><div><span style="color: #cccccc;">    p </span><span style="color: #d4d4d4;">=</span><span style="color: #cccccc;"> Path(path)</span></div><div><span style="color: #cccccc;">    </span><span style="color: #c586c0;">if</span><span style="color: #cccccc;"> </span><span style="color: #569cd6;">not</span><span style="color: #cccccc;"> p.exists():</span></div><div><span style="color: #cccccc;">        </span><span style="color: #c586c0;">return</span><span style="color: #cccccc;"> {}</span></div><div><span style="color: #cccccc;">    </span><span style="color: #c586c0;">return</span><span style="color: #cccccc;"> json.loads(p.read_text(</span><span style="color: #9cdcfe;">encoding</span><span style="color: #d4d4d4;">=</span><span style="color: #ce9178;">"utf-8"</span><span style="color: #cccccc;">))</span></div><br><br><div><span style="color: #569cd6;">class</span><span style="color: #cccccc;"> </span><span style="color: #4ec9b0;">Brewer</span><span style="color: #cccccc;">:</span></div><div><span style="color: #cccccc;">    </span><span style="color: #569cd6;">def</span><span style="color: #cccccc;"> </span><span style="color: #dcdcaa;">__init__</span><span style="color: #cccccc;">(</span><span style="color: #9cdcfe;">self</span><span style="color: #cccccc;">, </span><span style="color: #9cdcfe;">dose</span><span style="color: #cccccc;">: </span><span style="color: #4ec9b0;">float</span><span style="color: #cccccc;">, </span><span style="color: #9cdcfe;">ratio</span><span style="color: #cccccc;">: </span><span style="color: #4ec9b0;">float</span><span style="color: #cccccc;"> </span><span style="color: #d4d4d4;">=</span><span style="color: #cccccc;"> </span><span style="color: #b5cea8;">15.0</span><span style="color: #cccccc;">):</span></div><div><span style="color: #cccccc;">        </span><span style="color: #569cd6;">self</span><span style="color: #cccccc;">.dose </span><span style="color: #d4d4d4;">=</span><span style="color: #cccccc;"> dose</span></div><div><span style="color: #cccccc;">        </span><span style="color: #569cd6;">self</span><span style="color: #cccccc;">.ratio </span><span style="color: #d4d4d4;">=</span><span style="color: #cccccc;"> ratio</span></div><br><div><span style="color: #cccccc;">    </span><span style="color: #569cd6;">def</span><span style="color: #cccccc;"> </span><span style="color: #dcdcaa;">water</span><span style="color: #cccccc;">(</span><span style="color: #9cdcfe;">self</span><span style="color: #cccccc;">) -&gt; </span><span style="color: #4ec9b0;">float</span><span style="color: #cccccc;">:</span></div><div><span style="color: #cccccc;">        </span><span style="color: #c586c0;">return</span><span style="color: #cccccc;"> </span><span style="color: #569cd6;">self</span><span style="color: #cccccc;">.dose </span><span style="color: #d4d4d4;">*</span><span style="color: #cccccc;"> </span><span style="color: #569cd6;">self</span><span style="color: #cccccc;">.ratio  </span><span style="color: #6a9955;"># 总注水量</span></div><br></div>"#
+    }
+
+    func testVSCodePythonDualFormatPasteVsCommandShiftVPlainTextWithFocusAndUndo() throws {
+        let original = "#   Notes   ###\n\nIntro\n"
+        let mounted = try mountDocument(markdown: original, filename: "vscode-python-paste.md")
+        defer { mounted.tearDown() }
+
+        let host = mounted.host
+        let window = mounted.window
+        let document = mounted.document
+        let pb = mounted.pasteboard
+
+        let expected19Lines = String(vscodePythonPlainText.dropLast())
+
+        // 1. Normal Cmd+V in prose creates a single unlabelled CodeBlockView with all 19 lines and moves editing focus into it
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+        flowView.setSelectedRange(NSRange(location: (flowView.string as NSString).length, length: 0))
+
+        populatePasteboard(pb, plainText: vscodePythonPlainText, html: vscodePythonHTML)
+        flowView.paste(nil)
+
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+        let codeView = host.codeBlockViews[0]
+        XCTAssertEqual(codeView.language, "")
+        XCTAssertEqual(codeView.codeTextView.string, expected19Lines)
+        XCTAssertEqual(
+            codeView.codeTextView.string.split(separator: "\n", omittingEmptySubsequences: false).count,
+            19
+        )
+        XCTAssertTrue(
+            window.firstResponder === codeView.codeTextView,
+            "Native editing focus must land inside the newly pasted CodeBlockView"
+        )
+        XCTAssertTrue(document.isDocumentEdited)
+
+        // Single Undo restores untouched raw heading, removes the CodeBlockView, and returns focus to FlowTextView
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(host.codeBlockViews.count, 0)
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+        XCTAssertTrue(window.firstResponder is FlowTextView)
+
+        // 2. Cmd+Shift+V on the exact same VS Code pasteboard bypasses code-block detection and inserts literal plain paragraphs
+        let flowAfterUndo = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowAfterUndo))
+        flowAfterUndo.setSelectedRange(NSRange(location: (flowAfterUndo.string as NSString).length, length: 0))
+
+        let cmdShiftV = try makeCommandShiftVEvent(in: window)
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdShiftV))
+
+        XCTAssertEqual(host.codeBlockViews.count, 0, "Cmd+Shift+V must bypass code-editor block detection")
+        XCTAssertTrue(document.session.blocks.contains {
+            $0.kind == .paragraph && $0.runs == [InlineRun(text: "    def __init__(self, dose: float, ratio: float = 15.0):")]
+        })
+        XCTAssertTrue(window.firstResponder is FlowTextView)
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+    }
+
+    func testVSCodePasteInsideExistingCodeBlockAndTableCellPreservesScopeNeighborsAndFocus() throws {
+        let original = """
+        ```python
+        # existing
+        ```
+
+        | Key | Value |
+        | --- | --- |
+        | keepA | old |
+        | keepB | keepC |
+        """ + "\n"
+        let mounted = try mountDocument(markdown: original, filename: "vscode-targets.md")
+        defer { mounted.tearDown() }
+
+        let host = mounted.host
+        let window = mounted.window
+        let document = mounted.document
+        let pb = mounted.pasteboard
+
+        populatePasteboard(pb, plainText: vscodePythonPlainText, html: vscodePythonHTML)
+
+        // 1. Pasting inside an existing CodeBlockView inserts raw text only without nesting a new CodeBlockView
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+        let codeView = host.codeBlockViews[0]
+        XCTAssertTrue(window.makeFirstResponder(codeView.codeTextView))
+        codeView.codeTextView.setSelectedRange(
+            NSRange(location: (codeView.codeTextView.string as NSString).length, length: 0)
+        )
+        codeView.codeTextView.paste(nil)
+
+        XCTAssertEqual(host.codeBlockViews.count, 1, "Pasting inside an existing code block must not create a nested code block")
+        XCTAssertEqual(host.codeBlockViews[0].language, "python")
+        XCTAssertTrue(host.codeBlockViews[0].codeTextView.string.hasPrefix("# existingimport json\nfrom pathlib import Path"))
+        XCTAssertTrue(host.codeBlockViews[0].codeTextView.string.contains("def __init__(self, dose: float, ratio: float = 15.0):"))
+        XCTAssertTrue(
+            window.firstResponder === host.codeBlockViews[0].codeTextView,
+            "Editing focus must stay inside the existing CodeEditorTextView"
+        )
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(host.codeBlockViews[0].codeTextView.string, "# existing")
+
+        // 2. Pasting inside a TableCellTextView flattens into that single cell, leaves neighbors untouched, and keeps cell focus
+        XCTAssertEqual(host.tableBlockViews.count, 1)
+        let targetCoord = TableCellCoordinate(row: 1, column: 1)
+        let tableView = host.tableBlockViews[0]
+        let targetCell = try XCTUnwrap(tableView.cellView(at: targetCoord))
+        XCTAssertTrue(window.makeFirstResponder(targetCell))
+        targetCell.setSelectedRange(NSRange(location: 0, length: (targetCell.string as NSString).length))
+        targetCell.paste(nil)
+
+        XCTAssertEqual(host.codeBlockViews.count, 1, "Pasting into a table cell must not insert a new CodeBlockView")
+        XCTAssertEqual(host.tableBlockViews.count, 1)
+        let updatedTable = host.tableBlockViews[0]
+        let updatedCell = try XCTUnwrap(updatedTable.cellView(at: targetCoord))
+        XCTAssertFalse(updatedCell.string.contains("\n"), "Table cell paste must flatten line breaks")
+        XCTAssertTrue(updatedCell.string.contains("import json"))
+        XCTAssertTrue(updatedCell.string.contains("__init__"))
+        XCTAssertEqual(updatedTable.cellView(at: TableCellCoordinate(row: 0, column: 0))?.string, "Key")
+        XCTAssertEqual(updatedTable.cellView(at: TableCellCoordinate(row: 0, column: 1))?.string, "Value")
+        XCTAssertEqual(updatedTable.cellView(at: TableCellCoordinate(row: 1, column: 0))?.string, "keepA")
+        XCTAssertEqual(updatedTable.cellView(at: TableCellCoordinate(row: 2, column: 0))?.string, "keepB")
+        XCTAssertEqual(updatedTable.cellView(at: TableCellCoordinate(row: 2, column: 1))?.string, "keepC")
+        XCTAssertTrue(
+            window.firstResponder === updatedCell,
+            "Editing focus must remain on the active TableCellTextView"
+        )
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+    }
 }

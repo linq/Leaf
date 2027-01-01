@@ -16,6 +16,21 @@ internal struct SmartPasteResolver: Sendable {
         let hasHTML = html.map { !$0.isEmpty } ?? false
 
         if let html, hasHTML {
+            if let snippet = ClipboardCodeEditorDetector().detectStandaloneCode(plainText: plainText, html: html) {
+                return [
+                    StoredBlock(
+                        block: Block(
+                            id: BlockID(),
+                            kind: .codeBlock(language: snippet.language),
+                            runs: [InlineRun(text: snippet.code)],
+                            isDirty: true
+                        ),
+                        rawMarkdown: nil,
+                        separatorBefore: nil
+                    )
+                ]
+            }
+
             let converted = ClipboardHTMLConverter().convert(html)
             if converted.hasSemanticFormatting && !converted.blocks.isEmpty {
                 return converted.blocks
@@ -32,5 +47,23 @@ internal struct SmartPasteResolver: Sendable {
             return parseMarkdown(plainText)
         }
         return []
+    }
+
+    /// Resolves raw text for pasting directly inside an existing `.codeBlock` or `.htmlBlock`,
+    /// preferring `plainText` (normalized to `\n`) and recovering exact line boundaries, blank
+    /// lines, and decoded entities when only HTML is present.
+    func resolveLiteralBlockText(plainText: String?, html: String?) -> String {
+        if let plainText, !plainText.isEmpty {
+            return plainText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        }
+        if let html, !html.isEmpty {
+            if let snippet = ClipboardCodeEditorDetector().detectStandaloneCode(plainText: nil, html: html) {
+                return snippet.code
+            }
+            return ClipboardHTMLConverter().convert(html).plainText
+        }
+        return ""
     }
 }

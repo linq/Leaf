@@ -1,0 +1,7 @@
+{
+  "id": "vscode-python-html-only",
+  "source": "VS Code (HTML-only)",
+  "copyAction": "html-only",
+  "description": "VS Code 19-line Python HTML payload without plain text, testing line-boundary, consecutive blank-line, indentation, and entity (&gt;) reconstruction from HTML alone.",
+  "reviewNote": "Missing input.txt must remain absent. Must reconstruct the exact 19-line unlabelled codeBlock matching vscode-python-select."
+}

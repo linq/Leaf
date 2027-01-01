@@ -1,0 +1,7 @@
+{
+  "id": "vscode-python-select",
+  "source": "VS Code",
+  "copyAction": "select",
+  "description": "19-line Python snippet copied from VS Code with syntax-colored line divs, Menlo/monospace font, white-space: pre, consecutive blank lines, 4/8-space indentation, docstrings, __init__, and inline # comment.",
+  "reviewNote": "Must paste as a single unlabelled codeBlock (language '') with all 19 lines preserved verbatim: first two lines separate, consecutive blank lines and indentation intact, __init__ literal without bold, and # comment literal."
+}

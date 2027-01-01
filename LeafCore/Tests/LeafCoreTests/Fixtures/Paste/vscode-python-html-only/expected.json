@@ -1,0 +1,9 @@
+{
+  "blocks": [
+    {
+      "kind": "codeBlock",
+      "language": "",
+      "code": "import json\nfrom pathlib import Path\n\n\ndef load(path: str) -> dict:\n    \"\"\"读取配置，缺省返回空字典。\"\"\"\n    p = Path(path)\n    if not p.exists():\n        return {}\n    return json.loads(p.read_text(encoding=\"utf-8\"))\n\n\nclass Brewer:\n    def __init__(self, dose: float, ratio: float = 15.0):\n        self.dose = dose\n        self.ratio = ratio\n\n    def water(self) -> float:\n        return self.dose * self.ratio  # 总注水量"
+    }
+  ]
+}

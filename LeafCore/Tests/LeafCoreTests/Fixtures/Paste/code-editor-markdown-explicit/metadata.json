@@ -1,0 +1,7 @@
+{
+  "id": "code-editor-markdown-explicit",
+  "source": "Code Editor (Markdown Buffer)",
+  "copyAction": "select",
+  "description": "Markdown heading and bold list copied from a monospace white-space:pre code editor explicitly annotated with data-language='markdown'.",
+  "reviewNote": "Must continue routing to Markdown parsing (heading + list with bold), not a codeBlock."
+}

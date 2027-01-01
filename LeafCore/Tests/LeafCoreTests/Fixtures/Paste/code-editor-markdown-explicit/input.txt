@@ -1,0 +1,4 @@
+# Release Notes
+
+- **Fast**
+- Keeps `inline_code`
