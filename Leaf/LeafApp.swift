@@ -214,6 +214,11 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: "t"
         )
         insertTableItem.keyEquivalentModifierMask = [.command, .option]
+        editMenu.addItem(
+            withTitle: "Add Property",
+            action: #selector(EditorCanvasHost.addFrontMatterProperty(_:)),
+            keyEquivalent: ""
+        )
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 

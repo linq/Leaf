@@ -32,6 +32,9 @@ extension EditorSession {
             lineEnding = parsed.lineEnding
             lineEndingProfile = parsed.lineEndingProfile
             referenceLinkDefinitions = parsed.referenceLinkDefinitions
+            documentLeadingBOM = parsed.leadingBOM
+            frontMatterStorage = parsed.frontMatter
+            hasFrontMatterChanges = false
             hasSourceEdits = false
             sourceOutlineCache = nil
             hasStructuralChanges = false

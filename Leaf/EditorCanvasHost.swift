@@ -88,6 +88,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     internal var _sourceEditorView: SourceModeEditorView?
     internal var _externalChangeBanner: ExternalChangeBannerView?
     internal var _findReplaceBar: FindReplaceBarView?
+    internal var _frontMatterView: FrontMatterPropertiesView?
+    internal(set) var isFrontMatterCollapsed: Bool = false
     /// Created on first switch to Source Mode (or access) so rendered-mode windows never pay for a dormant NSTextView.
     var sourceEditorView: SourceModeEditorView { ensureSourceEditorView() }
     /// Created on first external conflict (or access) so normal windows never pay for hidden banner controls.
@@ -198,7 +200,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
     private let horizontalMargin: CGFloat = 56
     private var maxReadingWidth: CGFloat { CGFloat(appearanceStore.preferences.maxReadingWidth) }
-    private let topPadding: CGFloat = 24
+    internal let topPadding: CGFloat = 24
     internal let bottomPadding: CGFloat = 48
     private let segmentGap: CGFloat = 12
     static let transitionDuration: TimeInterval = LeafMotion.standardDuration
@@ -261,6 +263,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         cachedMeasuredHeights.removeAll()
         canvasItems.removeAll()
         imagePipeline.cache.removeAll()
+        _frontMatterView?.removeFromSuperview()
+        _frontMatterView = nil
         _sourceEditorView?.textView.textStorage?.setAttributedString(NSAttributedString())
     }
 
@@ -290,6 +294,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         _sourceEditorView?.applyAppearance(palette: palette, preferences: preferences)
         _findReplaceBar?.applyAppearance(palette: palette)
         _externalChangeBanner?.applyAppearance(palette: palette)
+        _frontMatterView?.applyAppearance(palette: palette)
 
         cachedMeasuredHeights.removeAll()
 
@@ -377,7 +382,12 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let firstResponderView = window?.firstResponder as? NSView
         let isResponderInSelf = firstResponderView?.isDescendant(of: self) == true
         let isResponderInFindBar = _findReplaceBar.map { firstResponderView?.isDescendant(of: $0) == true } ?? false
-        let isResponderInEditingCanvas = isResponderInSelf && !isResponderInFindBar
+        let isResponderInFrontMatter = _frontMatterView.map { firstResponderView?.isDescendant(of: $0) == true } ?? false
+        let isResponderInEditingCanvas = isResponderInSelf && !isResponderInFindBar && !isResponderInFrontMatter
+
+        if isResponderInFrontMatter && handleFrontMatterKeyEquivalent(event) {
+            return true
+        }
 
         if isResponderInSelf && handleFindKeyEquivalent(event) {
             return true
@@ -487,7 +497,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             menuItem.state = appearanceStore.paragraphFocusEnabled ? .on : .off
             return true
         }
-        if menuItem.action == #selector(insertTable(_:)) || menuItem.action == #selector(editLink(_:)) {
+        if menuItem.action == #selector(insertTable(_:))
+            || menuItem.action == #selector(editLink(_:))
+            || menuItem.action == #selector(addFrontMatterProperty(_:)) {
             return session.mode == .rendered && !session.isComposing && !isAnyTextViewComposing()
         }
         return true
@@ -526,6 +538,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         switch targetMode {
         case .source:
             cancelTypewriterScrollAndClearLock()
+            _frontMatterView?.exitRawYAMLEditingWithoutCommit()
             session.setMode(.source)
             layoutCanvasItems(animated: false, newlyInserted: [])
             sourceEditorView.loadSourceText(session.sourceText, preservingScrollAndSelection: false)
@@ -1101,6 +1114,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             itemFrames.removeValue(forKey: id)
         }
 
+        syncFrontMatterViewFromSession()
+
         let virtualize = newItems.count > Self.virtualizationItemThreshold
         let (viewportWidth, contentWidth) = currentContentWidth()
         let originX = floor((viewportWidth - contentWidth) / 2)
@@ -1110,7 +1125,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let pinned = virtualize ? pinnedItemIDs(for: newItems, caretPosition: caretPosition) : []
 
         var newlyInserted: [NSView] = []
-        var estimatedY = initialTopY(for: newItems)
+        var estimatedY = initialTopY(for: newItems, contentWidth: contentWidth)
         var estimatedHeights: [(item: CanvasItem, height: CGFloat)] = []
         estimatedHeights.reserveCapacity(newItems.count)
 
@@ -2558,13 +2573,16 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         return result
     }
 
-    private func initialTopY(for items: [CanvasItem]) -> CGFloat {
+    private func initialTopY(for items: [CanvasItem], contentWidth: CGFloat) -> CGFloat {
+        let fmHeight = frontMatterPanelHeight(forWidth: contentWidth)
+        let baseTop = fmHeight > 0 ? (topPadding + fmHeight + Self.frontMatterBottomGap) : topPadding
         if case .heavyBlock(let firstBlock) = items.first,
            case .codeBlock = firstBlock.kind,
            !firstBlock.isMermaidCodeBlock {
-            return max(6, topPadding - CodeBlockView.headerStripHeight)
+            let minimumY = fmHeight > 0 ? (topPadding + fmHeight) : 6
+            return max(minimumY, baseTop - CodeBlockView.headerStripHeight)
         }
-        return topPadding
+        return baseTop
     }
 
     private func addMountedSubview(_ view: NSView, forItemAt index: Int, in items: [CanvasItem]) {
@@ -2699,7 +2717,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let visibleTop = scrollView.contentView.bounds.minY
 
         var aboveViewportDeltaY: CGFloat = 0
-        var y = initialTopY(for: canvasItems)
+        _ = layoutFrontMatterView(originX: originX, contentWidth: contentWidth)
+        var y = initialTopY(for: canvasItems, contentWidth: contentWidth)
         var newFrames: [UUID: NSRect] = [:]
         newFrames.reserveCapacity(canvasItems.count)
 
@@ -2756,7 +2775,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let originX = floor((viewportWidth - contentWidth) / 2)
         let measured = precomputedHeights ?? computeItemHeights(forWidth: contentWidth)
 
-        var y = initialTopY(for: measured.map(\.item))
+        _ = layoutFrontMatterView(originX: originX, contentWidth: contentWidth)
+        var y = initialTopY(for: measured.map(\.item), contentWidth: contentWidth)
         var newFrames: [UUID: NSRect] = [:]
         newFrames.reserveCapacity(measured.count)
         var targetFrames: [(CanvasItem, NSView, NSRect)] = []

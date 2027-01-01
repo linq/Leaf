@@ -359,6 +359,10 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         canvasHost.toggleParagraphFocus(sender)
     }
 
+    @objc func addFrontMatterProperty(_ sender: Any?) {
+        canvasHost.addFrontMatterProperty(sender)
+    }
+
     @objc func undo(_ sender: Any?) {
         canvasHost.undo(sender)
     }

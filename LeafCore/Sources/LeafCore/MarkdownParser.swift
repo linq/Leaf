@@ -72,6 +72,9 @@ internal struct ParsedDocument: Equatable, Sendable {
     var lineEnding: String
     var lineEndingProfile: LineEndingProfile = .lf
     var referenceLinkDefinitions: [ReferenceLinkDefinition] = []
+    var leadingBOM: String = ""
+    var frontMatter: FrontMatterStorage? = nil
+    var frontMatterPrefixUTF16Length: Int = 0
 }
 
 /// Internal parser protocol encapsulating `swift-markdown` (ADR-0004).
@@ -148,9 +151,16 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
     }
 
     func parse(_ source: String) -> ParsedDocument {
-        let lineEndingProfile = LineEndingPreserver.analyze(source)
-        let lineEnding = lineEndingProfile.defaultLineEnding
-        guard !source.isEmpty else {
+        let extraction = FrontMatterParser.extract(from: source)
+        let bodySource = extraction.bodySource
+        let lineEndingProfile = LineEndingPreserver.analyze(bodySource)
+        let lineEnding = FrontMatterParser.resolveDocumentLineEnding(
+            bodyMarkdown: bodySource,
+            bodyProfile: lineEndingProfile,
+            frontMatter: extraction.frontMatter
+        )
+
+        guard !bodySource.isEmpty else {
             return ParsedDocument(
                 blocks: [
                     StoredBlock(
@@ -161,12 +171,15 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
                 ],
                 trailingTrivia: "",
                 lineEnding: lineEnding,
-                lineEndingProfile: lineEndingProfile
+                lineEndingProfile: lineEndingProfile,
+                leadingBOM: extraction.leadingBOM,
+                frontMatter: extraction.frontMatter,
+                frontMatterPrefixUTF16Length: extraction.prefixUTF16Length
             )
         }
 
-        let document = Markdown.Document(parsing: source, options: [.disableSmartOpts])
-        var ctx = ParseContext(source: source)
+        let document = Markdown.Document(parsing: bodySource, options: [.disableSmartOpts])
+        var ctx = ParseContext(source: bodySource)
         var occupiedLineRanges: [ClosedRange<Int>] = []
 
         for child in document.blockChildren {
@@ -201,14 +214,14 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
         }
 
         let referenceLinkDefinitions = ReferenceLinkDefinitionExtractor.extract(
-            from: source,
+            from: bodySource,
             occupiedLineRanges: occupiedLineRanges
         )
 
         if ctx.storedBlocks.isEmpty {
             // Whitespace-only or definitions-only Document: keep a single editable paragraph
             // while preserving original bytes until edited (and trailing newline convention after edits).
-            let (bodySlice, trailingBreak) = splitTrailingLineBreak(source)
+            let (bodySlice, trailingBreak) = splitTrailingLineBreak(bodySource)
             return ParsedDocument(
                 blocks: [
                     StoredBlock(
@@ -220,17 +233,23 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
                 trailingTrivia: trailingBreak,
                 lineEnding: lineEnding,
                 lineEndingProfile: lineEndingProfile,
-                referenceLinkDefinitions: referenceLinkDefinitions
+                referenceLinkDefinitions: referenceLinkDefinitions,
+                leadingBOM: extraction.leadingBOM,
+                frontMatter: extraction.frontMatter,
+                frontMatterPrefixUTF16Length: extraction.prefixUTF16Length
             )
         }
 
-        let trailingTrivia = String(source.utf8[ctx.cursor..<source.utf8.endIndex]) ?? ""
+        let trailingTrivia = String(bodySource.utf8[ctx.cursor..<bodySource.utf8.endIndex]) ?? ""
         return ParsedDocument(
             blocks: ctx.storedBlocks,
             trailingTrivia: trailingTrivia,
             lineEnding: lineEnding,
             lineEndingProfile: lineEndingProfile,
-            referenceLinkDefinitions: referenceLinkDefinitions
+            referenceLinkDefinitions: referenceLinkDefinitions,
+            leadingBOM: extraction.leadingBOM,
+            frontMatter: extraction.frontMatter,
+            frontMatterPrefixUTF16Length: extraction.prefixUTF16Length
         )
     }
 

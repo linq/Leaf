@@ -26,6 +26,9 @@ public final class EditorSession {
     internal var lineEnding: String = "\n"
     internal var lineEndingProfile: LineEndingProfile = .lf
     internal var referenceLinkDefinitions: [ReferenceLinkDefinition] = []
+    internal var documentLeadingBOM: String = ""
+    internal var frontMatterStorage: FrontMatterStorage? = nil
+    internal var hasFrontMatterChanges: Bool = false
     internal var sourceBuffer: String = ""
     internal var hasSourceEdits: Bool = false
     internal struct SourceOutlineCache {
@@ -88,10 +91,11 @@ public final class EditorSession {
     }
 
     public var hasDirtyBlocks: Bool {
+        let frontMatterDirty = hasFrontMatterChanges || (frontMatterStorage?.isDirty ?? false)
         if mode == .source {
-            return hasSourceEdits || hasStructuralChanges || storedBlocks.contains { $0.block.isDirty }
+            return hasSourceEdits || hasStructuralChanges || frontMatterDirty || storedBlocks.contains { $0.block.isDirty }
         }
-        return hasStructuralChanges || storedBlocks.contains { $0.block.isDirty }
+        return hasStructuralChanges || frontMatterDirty || storedBlocks.contains { $0.block.isDirty }
     }
 
     public var canvasProjection: CanvasProjection {
@@ -141,6 +145,9 @@ public final class EditorSession {
         self.lineEnding = parsed.lineEnding
         self.lineEndingProfile = parsed.lineEndingProfile
         self.referenceLinkDefinitions = parsed.referenceLinkDefinitions
+        self.documentLeadingBOM = parsed.leadingBOM
+        self.frontMatterStorage = parsed.frontMatter
+        self.hasFrontMatterChanges = false
         self.sourceBuffer = markdown
         self.hasSourceEdits = false
         self.sourceOutlineCache = nil
@@ -168,6 +175,8 @@ public final class EditorSession {
             lineEnding: lineEnding,
             lineEndingProfile: lineEndingProfile,
             referenceLinkDefinitions: referenceLinkDefinitions,
+            frontMatter: frontMatterStorage,
+            leadingBOM: documentLeadingBOM,
             parser: parser
         )
     }
@@ -183,6 +192,9 @@ public final class EditorSession {
             self.lineEnding = parsed.lineEnding
             self.lineEndingProfile = parsed.lineEndingProfile
             self.referenceLinkDefinitions = parsed.referenceLinkDefinitions
+            self.documentLeadingBOM = parsed.leadingBOM
+            self.frontMatterStorage = parsed.frontMatter
+            self.hasFrontMatterChanges = false
             self.hasSourceEdits = false
             self.sourceOutlineCache = nil
             self.hasStructuralChanges = false
@@ -195,6 +207,8 @@ public final class EditorSession {
             lineEnding: lineEnding,
             lineEndingProfile: lineEndingProfile,
             referenceLinkDefinitions: referenceLinkDefinitions,
+            frontMatter: frontMatterStorage,
+            leadingBOM: documentLeadingBOM,
             parser: parser
         )
         let dirtyIndices = Set(storedBlocks.indices.filter { storedBlocks[$0].block.isDirty })
@@ -259,8 +273,14 @@ public final class EditorSession {
         if result.stage == .canonical {
             trailingTrivia = serializer.canonicalTrailingNewline(from: trailingTrivia, lineEnding: lineEnding)
         }
-        lineEndingProfile = LineEndingPreserver.analyze(result.markdown)
-        lineEnding = lineEndingProfile.defaultLineEnding
+        lineEndingProfile = LineEndingPreserver.analyze(result.bodyMarkdown)
+        lineEnding = FrontMatterParser.resolveDocumentLineEnding(
+            bodyMarkdown: result.bodyMarkdown,
+            bodyProfile: lineEndingProfile,
+            frontMatter: frontMatterStorage
+        )
+        frontMatterStorage?.isDirty = false
+        hasFrontMatterChanges = false
         hasStructuralChanges = false
         hasSourceEdits = false
         markHistoryDirtyAfterSave()

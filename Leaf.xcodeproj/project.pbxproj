@@ -29,6 +29,8 @@
 		A10000180000000000000001 /* FindReplaceBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000180000000000000001 /* FindReplaceBarView.swift */; };
 		A10000190000000000000001 /* EditorCanvasHost+FindReplace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000190000000000000001 /* EditorCanvasHost+FindReplace.swift */; };
 		A10000270000000000000001 /* EditorCanvasHost+WritingModes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000270000000000000001 /* EditorCanvasHost+WritingModes.swift */; };
+		A10000280000000000000001 /* FrontMatterPropertiesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000280000000000000001 /* FrontMatterPropertiesView.swift */; };
+		A10000290000000000000001 /* EditorCanvasHost+FrontMatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000290000000000000001 /* EditorCanvasHost+FrontMatter.swift */; };
 		A100001A0000000000000001 /* LeafTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001A0000000000000001 /* LeafTheme.swift */; };
 		A100001B0000000000000001 /* AppearanceSettingsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001B0000000000000001 /* AppearanceSettingsStore.swift */; };
 		A100001C0000000000000001 /* SmoothCaretController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001C0000000000000001 /* SmoothCaretController.swift */; };
@@ -43,6 +45,7 @@
 		A10000080000000000000001 /* LeafIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* LeafIntegrationTests.swift */; };
 		A10000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift */; };
 		A10000260000000000000001 /* WritingModesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000260000000000000001 /* WritingModesTests.swift */; };
+		A100002A0000000000000001 /* FrontMatterPanelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002A0000000000000001 /* FrontMatterPanelTests.swift */; };
 		A10000090000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000030000000000000001 /* LeafCore */; };
 /* End PBXBuildFile section */
 
@@ -79,6 +82,8 @@
 		A20000180000000000000001 /* FindReplaceBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindReplaceBarView.swift; sourceTree = "<group>"; };
 		A20000190000000000000001 /* EditorCanvasHost+FindReplace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EditorCanvasHost+FindReplace.swift"; sourceTree = "<group>"; };
 		A20000270000000000000001 /* EditorCanvasHost+WritingModes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EditorCanvasHost+WritingModes.swift"; sourceTree = "<group>"; };
+		A20000280000000000000001 /* FrontMatterPropertiesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrontMatterPropertiesView.swift; sourceTree = "<group>"; };
+		A20000290000000000000001 /* EditorCanvasHost+FrontMatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EditorCanvasHost+FrontMatter.swift"; sourceTree = "<group>"; };
 		A200001A0000000000000001 /* LeafTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafTheme.swift; sourceTree = "<group>"; };
 		A200001B0000000000000001 /* AppearanceSettingsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsStore.swift; sourceTree = "<group>"; };
 		A200001C0000000000000001 /* SmoothCaretController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmoothCaretController.swift; sourceTree = "<group>"; };
@@ -93,6 +98,7 @@
 		A20000080000000000000001 /* LeafIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafIntegrationTests.swift; sourceTree = "<group>"; };
 		A20000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceIgnoreAndWatcherTests.swift; sourceTree = "<group>"; };
 		A20000260000000000000001 /* WritingModesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WritingModesTests.swift; sourceTree = "<group>"; };
+		A200002A0000000000000001 /* FrontMatterPanelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrontMatterPanelTests.swift; sourceTree = "<group>"; };
 		A20000100000000000000001 /* Leaf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Leaf.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000110000000000000001 /* LeafTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LeafTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -150,6 +156,8 @@
 				A20000180000000000000001 /* FindReplaceBarView.swift */,
 				A20000190000000000000001 /* EditorCanvasHost+FindReplace.swift */,
 				A20000270000000000000001 /* EditorCanvasHost+WritingModes.swift */,
+				A20000280000000000000001 /* FrontMatterPropertiesView.swift */,
+				A20000290000000000000001 /* EditorCanvasHost+FrontMatter.swift */,
 				A200001A0000000000000001 /* LeafTheme.swift */,
 				A200001B0000000000000001 /* AppearanceSettingsStore.swift */,
 				A200001C0000000000000001 /* SmoothCaretController.swift */,
@@ -172,6 +180,7 @@
 				A20000080000000000000001 /* LeafIntegrationTests.swift */,
 				A20000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift */,
 				A20000260000000000000001 /* WritingModesTests.swift */,
+				A200002A0000000000000001 /* FrontMatterPanelTests.swift */,
 			);
 			path = LeafTests;
 			sourceTree = "<group>";
@@ -315,6 +324,8 @@
 				A10000180000000000000001 /* FindReplaceBarView.swift in Sources */,
 				A10000190000000000000001 /* EditorCanvasHost+FindReplace.swift in Sources */,
 				A10000270000000000000001 /* EditorCanvasHost+WritingModes.swift in Sources */,
+				A10000280000000000000001 /* FrontMatterPropertiesView.swift in Sources */,
+				A10000290000000000000001 /* EditorCanvasHost+FrontMatter.swift in Sources */,
 				A100001A0000000000000001 /* LeafTheme.swift in Sources */,
 				A100001B0000000000000001 /* AppearanceSettingsStore.swift in Sources */,
 				A100001C0000000000000001 /* SmoothCaretController.swift in Sources */,
@@ -334,6 +345,7 @@
 				A10000080000000000000001 /* LeafIntegrationTests.swift in Sources */,
 				A10000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift in Sources */,
 				A10000260000000000000001 /* WritingModesTests.swift in Sources */,
+				A100002A0000000000000001 /* FrontMatterPanelTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

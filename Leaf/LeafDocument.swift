@@ -39,7 +39,7 @@ final class LeafDocument: NSDocument {
     }
 
     var isCleanUntitledPlaceholder: Bool {
-        guard fileURL == nil, !isDocumentEdited, !session.hasDirtyBlocks, !session.isComposing else {
+        guard fileURL == nil, !isDocumentEdited, !session.hasDirtyBlocks, !session.hasFrontMatter, !session.isComposing else {
             return false
         }
         let blocks = session.blocks

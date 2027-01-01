@@ -237,7 +237,7 @@ extension EditorSession {
         }
 
         let parsed = parser.parse(currentSource)
-        var utf16Cursor = 0
+        var utf16Cursor = parsed.frontMatterPrefixUTF16Length
         var headingBlocks: [Block] = []
         var headingOffsets: [Int] = []
 

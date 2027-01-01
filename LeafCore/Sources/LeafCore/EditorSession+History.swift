@@ -11,6 +11,9 @@ internal struct EditorHistorySnapshot: Equatable, Sendable {
     var lineEnding: String
     var lineEndingProfile: LineEndingProfile
     var referenceLinkDefinitions: [ReferenceLinkDefinition]
+    var documentLeadingBOM: String
+    var frontMatterStorage: FrontMatterStorage?
+    var hasFrontMatterChanges: Bool
     var hasStructuralChanges: Bool
     var selection: DocumentSelection?
     var activeTableCellSelection: TableCellSelection?
@@ -83,7 +86,9 @@ extension EditorSession {
             || trailingTrivia != before.trailingTrivia
             || lineEnding != before.lineEnding
             || lineEndingProfile != before.lineEndingProfile
-            || referenceLinkDefinitions != before.referenceLinkDefinitions {
+            || referenceLinkDefinitions != before.referenceLinkDefinitions
+            || documentLeadingBOM != before.documentLeadingBOM
+            || frontMatterStorage != before.frontMatterStorage {
             undoStack.append(before)
             if undoStack.count > Self.maxUndoDepth {
                 undoStack.removeFirst(undoStack.count - Self.maxUndoDepth)
@@ -114,6 +119,9 @@ extension EditorSession {
             lineEnding: lineEnding,
             lineEndingProfile: lineEndingProfile,
             referenceLinkDefinitions: referenceLinkDefinitions,
+            documentLeadingBOM: documentLeadingBOM,
+            frontMatterStorage: frontMatterStorage,
+            hasFrontMatterChanges: hasFrontMatterChanges,
             hasStructuralChanges: hasStructuralChanges,
             selection: selection,
             activeTableCellSelection: activeTableCellSelection,
@@ -129,6 +137,9 @@ extension EditorSession {
         lineEnding = snapshot.lineEnding
         lineEndingProfile = snapshot.lineEndingProfile
         referenceLinkDefinitions = snapshot.referenceLinkDefinitions
+        documentLeadingBOM = snapshot.documentLeadingBOM
+        frontMatterStorage = snapshot.frontMatterStorage
+        hasFrontMatterChanges = snapshot.hasFrontMatterChanges
         hasStructuralChanges = snapshot.hasStructuralChanges
         selection = snapshot.selection
         activeTableCellSelection = snapshot.activeTableCellSelection

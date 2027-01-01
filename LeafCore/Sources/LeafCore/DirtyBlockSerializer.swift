@@ -10,6 +10,8 @@ internal struct DirtyBlockSerializer: Sendable {
         lineEnding: String,
         lineEndingProfile: LineEndingProfile = .lf,
         referenceLinkDefinitions: [ReferenceLinkDefinition] = [],
+        frontMatter: FrontMatterStorage? = nil,
+        leadingBOM: String = "",
         parser: (any MarkdownParsing)? = nil
     ) -> String {
         serializeWithFallback(
@@ -18,6 +20,8 @@ internal struct DirtyBlockSerializer: Sendable {
             lineEnding: lineEnding,
             lineEndingProfile: lineEndingProfile,
             referenceLinkDefinitions: referenceLinkDefinitions,
+            frontMatter: frontMatter,
+            leadingBOM: leadingBOM,
             parser: parser
         ).markdown
     }
@@ -36,6 +40,7 @@ internal struct DirtyBlockSerializer: Sendable {
 
     internal struct SerializationResult: Equatable, Sendable {
         let markdown: String
+        let bodyMarkdown: String
         let stage: SerializationStage
         let escapingMode: EscapingMode
     }
@@ -46,15 +51,34 @@ internal struct DirtyBlockSerializer: Sendable {
         lineEnding: String,
         lineEndingProfile: LineEndingProfile = .lf,
         referenceLinkDefinitions: [ReferenceLinkDefinition] = [],
+        frontMatter: FrontMatterStorage? = nil,
+        leadingBOM: String = "",
         parser: (any MarkdownParsing)? = nil
     ) -> SerializationResult {
+        func prefix(for body: String) -> String {
+            guard let frontMatter else {
+                return leadingBOM
+            }
+            return frontMatter.serializedPrefix(
+                leadingBOM: leadingBOM,
+                bodyIsEmpty: body.isEmpty,
+                fallbackLineEnding: lineEnding
+            )
+        }
+
         func finalize(
-            _ markdown: String,
+            _ bodyCandidate: String,
             stage: SerializationStage,
             escapingMode: EscapingMode
         ) -> SerializationResult {
-            let restored = LineEndingPreserver.restore(in: markdown, profile: lineEndingProfile)
-            return SerializationResult(markdown: restored, stage: stage, escapingMode: escapingMode)
+            let restoredBody = LineEndingPreserver.restore(in: bodyCandidate, profile: lineEndingProfile)
+            let fullMarkdown = prefix(for: restoredBody) + restoredBody
+            return SerializationResult(
+                markdown: fullMarkdown,
+                bodyMarkdown: restoredBody,
+                stage: stage,
+                escapingMode: escapingMode
+            )
         }
 
         func buildIncremental(
@@ -90,7 +114,8 @@ internal struct DirtyBlockSerializer: Sendable {
             escapingMode: EscapingMode
         ) -> SerializationResult? {
             guard tried.insert(candidate).inserted else { return nil }
-            guard roundTripsSemantically(candidate, expected: expectedBlocks, parser: parser) else {
+            let fullCandidate = prefix(for: candidate) + candidate
+            guard roundTripsSemantically(fullCandidate, expected: expectedBlocks, parser: parser) else {
                 return nil
             }
             return finalize(candidate, stage: stage, escapingMode: escapingMode)

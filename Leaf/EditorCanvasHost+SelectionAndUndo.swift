@@ -95,6 +95,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
 
         dismissLinkPopover()
         dismissImagePopover(restoreFocus: false)
+        _frontMatterView?.exitRawYAMLEditingWithoutCommit()
 
         let previousIDs = canvasItems.map(\.id)
         let didApply = isUndo ? session.undo() : session.redo()
@@ -166,6 +167,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         guard session.mode == .rendered else { return }
         dismissLinkPopover()
         dismissImagePopover(restoreFocus: false)
+        _frontMatterView?.exitRawYAMLEditingWithoutCommit()
 
         let previousIDs = canvasItems.map(\.id)
         let caret = mutation(session)
@@ -273,6 +275,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         }
         dismissLinkPopover()
         dismissImagePopover(restoreFocus: false)
+        _frontMatterView?.exitRawYAMLEditingWithoutCommit()
 
         let previousIDs = canvasItems.map(\.id)
         guard mutate(session) else {
