@@ -1,0 +1,7 @@
+{
+  "id": "plain-text-only-markdown",
+  "source": "Plain Text Editor (Text-Only)",
+  "copyAction": "plain-text-only",
+  "description": "Clipboard containing only public.utf8-plain-text (no public.html) with Markdown heading, formatted paragraph, task list, and fenced code block.",
+  "reviewNote": "input.html is intentionally absent to verify single-format plain-text Markdown paste."
+}

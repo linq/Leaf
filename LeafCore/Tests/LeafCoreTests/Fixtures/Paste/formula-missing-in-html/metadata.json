@@ -1,0 +1,7 @@
+{
+  "id": "formula-missing-in-html",
+  "source": "Web / AI Chat (Dual-Format Formula Divergence)",
+  "copyAction": "select",
+  "description": "HTML retains bold '公式' while omitting the inline formula '$E=mc^2$' that is present in plainText.",
+  "reviewNote": "'公式' remains bold, '$E=mc^2$' appears once as editable text, and survives save/reload."
+}

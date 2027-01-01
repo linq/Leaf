@@ -1,0 +1,7 @@
+{
+  "id": "formula-mathml-sub-sup",
+  "source": "Web MathML + KaTeX / MathJax",
+  "copyAction": "select",
+  "description": "MathML formulas without TeX annotation testing subscript (<msub>), combined sub+sup (<msubsup>), and grouped parenthesized exponent with fraction (<msup>/<mfrac>) alongside duplicate visible HTML layers.",
+  "reviewNote": "Each formula appears once with subscript and superscript relationships clearly preserved."
+}

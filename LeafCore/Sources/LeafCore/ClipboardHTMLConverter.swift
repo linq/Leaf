@@ -9,21 +9,23 @@ internal struct ClipboardHTMLConverter: Sendable {
         let plainText: String
     }
 
-    private enum HTMLToken {
+    internal enum HTMLToken {
         case startTag(name: String, attributes: [String: String], selfClosing: Bool)
         case endTag(name: String)
         case text(String)
     }
 
-    private enum HTMLNode {
+    internal enum HTMLNode {
         case text(String)
         case element(HTMLElement)
     }
 
-    private final class HTMLElement {
+    internal final class HTMLElement {
         let name: String
         let attributes: [String: String]
         var children: [HTMLNode] = []
+        var isDroppedSubtree: Bool = false
+        var hadDroppedControlChild: Bool = false
 
         init(name: String, attributes: [String: String]) {
             self.name = name
@@ -31,49 +33,58 @@ internal struct ClipboardHTMLConverter: Sendable {
         }
     }
 
-    private struct InlineContext: Equatable {
+    internal struct InlineContext: Equatable {
         var style: InlineStyle = []
         var linkDestination: String? = nil
     }
 
-    private static let voidTags: Set<String> = [
+    internal static let voidTags: Set<String> = [
         "area", "base", "br", "col", "embed", "hr", "img", "input",
         "link", "meta", "param", "source", "track", "wbr"
     ]
 
     /// True HTML raw-text elements whose body cannot contain nested same-name elements
     /// and may contain literal `<` operators (e.g. JS `a < b`).
-    private static let rawDropTags: Set<String> = [
+    internal static let rawDropTags: Set<String> = [
         "script", "style", "title", "textarea"
     ]
 
     /// Elements whose entire DOM subtree is dropped by the stack-based tree builder
     /// (preserving exact nesting depth for nested `<svg>`, `<template>`, etc.).
-    private static let droppedSubtreeTags: Set<String> = rawDropTags.union([
+    internal static let droppedSubtreeTags: Set<String> = rawDropTags.union([
         "head", "noscript", "template", "svg", "iframe", "object", "embed",
         "canvas", "audio", "video", "select", "option", "button"
     ])
 
-    private static let blockContainerTags: Set<String> = [
+    internal static let blockContainerTags: Set<String> = [
         "html", "body", "main", "article", "section", "div", "header", "footer",
         "figure", "figcaption", "nav", "aside", "details", "summary", "dl", "dt", "dd", "form"
     ]
 
-    private static let blockElementTags: Set<String> = blockContainerTags.union([
+    internal static let blockElementTags: Set<String> = blockContainerTags.union([
         "p", "h1", "h2", "h3", "h4", "h5", "h6",
         "blockquote", "ul", "ol", "li", "hr", "pre", "table"
     ])
 
+    internal func parseDOM(_ html: String) -> [HTMLNode] {
+        buildTree(tokenize(html))
+    }
+
     func convert(_ html: String) -> ConversionResult {
-        let tokens = tokenize(html)
-        let rootNodes = buildTree(tokens)
+        convert(rootNodes: parseDOM(html))
+    }
+
+    internal func convert(rootNodes: [HTMLNode]) -> ConversionResult {
         let semantic = containsSemanticFormatting(in: rootNodes)
 
         var builder = BlockBuilder()
         builder.processBlockNodes(rootNodes, inlineContext: InlineContext(), quoteDepth: 0)
         builder.flushPendingInline(quoteDepth: 0)
 
-        let plain = extractPlainText(from: rootNodes)
+        var plain = extractPlainText(from: rootNodes)
+        if builder.blocks.isEmpty && plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            plain = ""
+        }
         return ConversionResult(
             blocks: builder.blocks,
             hasSemanticFormatting: semantic,
@@ -83,7 +94,7 @@ internal struct ClipboardHTMLConverter: Sendable {
 
     // MARK: - Tokenizer
 
-    private func tokenize(_ html: String) -> [HTMLToken] {
+    internal func tokenize(_ html: String) -> [HTMLToken] {
         var tokens: [HTMLToken] = []
         let chars = Array(html)
         let count = chars.count
@@ -278,7 +289,7 @@ internal struct ClipboardHTMLConverter: Sendable {
 
     // MARK: - Resilient DOM Tree Builder
 
-    private func buildTree(_ tokens: [HTMLToken]) -> [HTMLNode] {
+    internal func buildTree(_ tokens: [HTMLToken]) -> [HTMLNode] {
         let root = HTMLElement(name: "#root", attributes: [:])
         var stack: [HTMLElement] = [root]
 
@@ -310,7 +321,7 @@ internal struct ClipboardHTMLConverter: Sendable {
         for token in tokens {
             switch token {
             case .text(let str):
-                if !stack.contains(where: { Self.droppedSubtreeTags.contains($0.name) }) {
+                if !currentParent().isDroppedSubtree {
                     currentParent().children.append(.text(str))
                 }
 
@@ -334,8 +345,21 @@ internal struct ClipboardHTMLConverter: Sendable {
                 }
 
                 let element = HTMLElement(name: name, attributes: attributes)
-                let insideDropped = stack.contains(where: { Self.droppedSubtreeTags.contains($0.name) })
-                if !insideDropped && !Self.droppedSubtreeTags.contains(name) {
+                let insideDropped = currentParent().isDroppedSubtree
+                let insideMath = stack.contains(where: { Self.isMathContainerElement($0) })
+                let isHiddenControl = Self.isHiddenControlElement(
+                    name: name,
+                    attributes: attributes,
+                    insideMathSubtree: insideMath
+                )
+                let isDroppedHere = Self.droppedSubtreeTags.contains(name) || isHiddenControl
+                element.isDroppedSubtree = insideDropped || isDroppedHere
+                if !insideDropped && isDroppedHere {
+                    if name == "button" || name == "svg" || isHiddenControl {
+                        currentParent().hadDroppedControlChild = true
+                    }
+                }
+                if !insideDropped && !isDroppedHere {
                     currentParent().children.append(.element(element))
                 }
                 if !selfClosing {
@@ -354,7 +378,7 @@ internal struct ClipboardHTMLConverter: Sendable {
 
     // MARK: - Semantic Formatting Detection
 
-    private func containsSemanticFormatting(in nodes: [HTMLNode]) -> Bool {
+    internal func containsSemanticFormatting(in nodes: [HTMLNode]) -> Bool {
         for node in nodes {
             guard case .element(let el) = node else { continue }
             switch el.name {
@@ -367,6 +391,9 @@ internal struct ClipboardHTMLConverter: Sendable {
                     return true
                 }
             default:
+                if Self.isFormulaElement(el) {
+                    return true
+                }
                 if Self.applyInlineElement(el, to: InlineContext()) != InlineContext() {
                     return true
                 }
@@ -380,7 +407,7 @@ internal struct ClipboardHTMLConverter: Sendable {
 
     // MARK: - Block & Inline Conversion
 
-    private struct BlockBuilder {
+    internal struct BlockBuilder {
         var blocks: [StoredBlock] = []
         var pendingRuns: [InlineRun] = []
 
@@ -408,11 +435,24 @@ internal struct ClipboardHTMLConverter: Sendable {
             appendBlock(kind: kind, runs: trimmed)
         }
 
-        private mutating func processElementInBlockMode(
+        internal mutating func processElementInBlockMode(
             _ el: HTMLElement,
             inlineContext: InlineContext,
             quoteDepth: Int
         ) {
+            if let formula = ClipboardHTMLConverter.extractFormula(from: el) {
+                if formula.isDisplay {
+                    flushPendingInline(quoteDepth: quoteDepth)
+                    appendBlock(
+                        kind: quoteDepth > 0 ? .blockquote(depth: min(6, quoteDepth)) : .paragraph,
+                        runs: [InlineRun(text: formula.text, style: inlineContext.style, linkDestination: inlineContext.linkDestination)]
+                    )
+                } else {
+                    appendInlineText(formula.text, context: inlineContext, preserveWhitespace: false, to: &pendingRuns)
+                }
+                return
+            }
+
             switch el.name {
             case "h1", "h2", "h3", "h4", "h5", "h6":
                 flushPendingInline(quoteDepth: quoteDepth)
@@ -452,7 +492,7 @@ internal struct ClipboardHTMLConverter: Sendable {
 
             case "pre":
                 flushPendingInline(quoteDepth: quoteDepth)
-                let (language, code) = extractCodeBlock(from: el)
+                let (language, code) = ClipboardHTMLConverter.extractCodeBlockFromPre(el)
                 appendBlock(kind: .codeBlock(language: language), runs: [InlineRun(text: code)])
 
             case "table":
@@ -481,6 +521,13 @@ internal struct ClipboardHTMLConverter: Sendable {
                         emitImageIfSafe(imageEl)
                         return
                     }
+                    if let codeContainer = extractCodeContainer(from: el) {
+                        appendBlock(
+                            kind: .codeBlock(language: codeContainer.language),
+                            runs: [InlineRun(text: codeContainer.code)]
+                        )
+                        return
+                    }
                     processBlockNodes(el.children, inlineContext: updatedContext, quoteDepth: quoteDepth)
                     flushPendingInline(quoteDepth: quoteDepth)
                 } else {
@@ -489,7 +536,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             }
         }
 
-        private mutating func emitParagraphLines(
+        internal mutating func emitParagraphLines(
             from nodes: [HTMLNode],
             inlineContext: InlineContext,
             quoteDepth: Int
@@ -514,12 +561,23 @@ internal struct ClipboardHTMLConverter: Sendable {
                     flushLine()
                     continue
                 }
+                if case .element(let el) = node,
+                   let formula = ClipboardHTMLConverter.extractFormula(from: el),
+                   formula.isDisplay {
+                    flushLine()
+                    let kind: BlockKind = quoteDepth > 0 ? .blockquote(depth: min(6, quoteDepth)) : .paragraph
+                    appendBlock(
+                        kind: kind,
+                        runs: [InlineRun(text: formula.text, style: inlineContext.style, linkDestination: inlineContext.linkDestination)]
+                    )
+                    continue
+                }
                 collectInlineRuns(from: [node], context: inlineContext, into: &lineRuns)
             }
             flushLine()
         }
 
-        private mutating func processList(
+        internal mutating func processList(
             _ listElement: HTMLElement,
             isOrdered: Bool,
             startNumber: Int,
@@ -591,7 +649,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             }
         }
 
-        private func extractLeadingTaskCheckbox(from nodes: inout [HTMLNode]) -> Bool? {
+        internal func extractLeadingTaskCheckbox(from nodes: inout [HTMLNode]) -> Bool? {
             var index = 0
             while index < nodes.count {
                 switch nodes[index] {
@@ -626,66 +684,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             return nil
         }
 
-        private func extractCodeBlock(from preElement: HTMLElement) -> (language: String, code: String) {
-            var language = detectCodeLanguage(from: preElement.attributes) ?? ""
-            if language.isEmpty {
-                for child in preElement.children {
-                    if case .element(let el) = child, el.name == "code",
-                       let detected = detectCodeLanguage(from: el.attributes) {
-                        language = detected
-                        break
-                    }
-                }
-            }
-
-            var raw = ""
-            collectRawCodeText(from: preElement.children, into: &raw)
-            raw = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            if raw.hasPrefix("\n") {
-                raw.removeFirst()
-            }
-            if raw.hasSuffix("\n") {
-                raw.removeLast()
-            }
-            return (language, raw)
-        }
-
-        private func detectCodeLanguage(from attributes: [String: String]) -> String? {
-            if let dataLang = attributes["data-lang"] ?? attributes["data-language"] {
-                let trimmed = dataLang.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
-            }
-            if let classAttr = attributes["class"] {
-                for token in classAttr.split(whereSeparator: { $0.isWhitespace }) {
-                    let lower = token.lowercased()
-                    if lower.hasPrefix("language-") {
-                        let lang = String(token.dropFirst("language-".count))
-                        if !lang.isEmpty { return lang }
-                    } else if lower.hasPrefix("lang-") {
-                        let lang = String(token.dropFirst("lang-".count))
-                        if !lang.isEmpty { return lang }
-                    }
-                }
-            }
-            return nil
-        }
-
-        private func collectRawCodeText(from nodes: [HTMLNode], into output: inout String) {
-            for node in nodes {
-                switch node {
-                case .text(let str):
-                    output += str.replacingOccurrences(of: "\u{00A0}", with: " ")
-                case .element(let el):
-                    if el.name == "br" {
-                        output += "\n"
-                    } else {
-                        collectRawCodeText(from: el.children, into: &output)
-                    }
-                }
-            }
-        }
-
-        private func extractTableData(from tableElement: HTMLElement) -> TableData? {
+        internal func extractTableData(from tableElement: HTMLElement) -> TableData? {
             var rowElements: [HTMLElement] = []
             collectTableRows(from: tableElement.children, into: &rowElements)
 
@@ -729,7 +728,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             return TableData(alignments: alignments, headers: headers, rows: bodyRows)
         }
 
-        private func collectTableRows(from nodes: [HTMLNode], into rows: inout [HTMLElement]) {
+        internal func collectTableRows(from nodes: [HTMLNode], into rows: inout [HTMLElement]) {
             for node in nodes {
                 guard case .element(let el) = node else { continue }
                 switch el.name {
@@ -743,7 +742,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             }
         }
 
-        private func detectCellAlignment(from attributes: [String: String]) -> TableColumnAlignment? {
+        internal func detectCellAlignment(from attributes: [String: String]) -> TableColumnAlignment? {
             if let align = attributes["align"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
                 switch align {
                 case "center": return .center
@@ -765,7 +764,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             return nil
         }
 
-        private mutating func emitImageIfSafe(_ imageEl: HTMLElement) {
+        internal mutating func emitImageIfSafe(_ imageEl: HTMLElement) {
             guard let rawSrc = imageEl.attributes["src"],
                   let safeSrc = ClipboardHTMLConverter.sanitizeURL(rawSrc) else {
                 return
@@ -778,7 +777,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             )
         }
 
-        private func soleImageElement(in nodes: [HTMLNode]) -> HTMLElement? {
+        internal func soleImageElement(in nodes: [HTMLNode]) -> HTMLElement? {
             var found: HTMLElement?
             for node in nodes {
                 switch node {
@@ -798,7 +797,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             return found
         }
 
-        private func containsBlockDescendant(_ nodes: [HTMLNode]) -> Bool {
+        internal func containsBlockDescendant(_ nodes: [HTMLNode]) -> Bool {
             for node in nodes {
                 guard case .element(let el) = node else { continue }
                 if ClipboardHTMLConverter.blockElementTags.contains(el.name) {
@@ -811,7 +810,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             return false
         }
 
-        private func collectInlineRuns(
+        internal func collectInlineRuns(
             from nodes: [HTMLNode],
             context: InlineContext,
             into runs: inout [InlineRun]
@@ -827,6 +826,10 @@ internal struct ClipboardHTMLConverter: Sendable {
                     )
 
                 case .element(let el):
+                    if let formula = ClipboardHTMLConverter.extractFormula(from: el) {
+                        appendInlineText(formula.text, context: context, preserveWhitespace: false, to: &runs)
+                        continue
+                    }
                     if el.name == "br" {
                         appendSingleSpace(context: context, to: &runs)
                         continue
@@ -848,7 +851,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             }
         }
 
-        private func appendInlineText(
+        internal func appendInlineText(
             _ raw: String,
             context: InlineContext,
             preserveWhitespace: Bool,
@@ -893,13 +896,13 @@ internal struct ClipboardHTMLConverter: Sendable {
             )
         }
 
-        private func appendSingleSpace(context: InlineContext, to runs: inout [InlineRun]) {
+        internal func appendSingleSpace(context: InlineContext, to runs: inout [InlineRun]) {
             if runs.last?.text.last != " " && !runs.isEmpty {
                 runs.appendMerged(InlineRun(text: " ", style: context.style, linkDestination: context.linkDestination))
             }
         }
 
-        private func trimInlineRuns(_ input: [InlineRun]) -> [InlineRun] {
+        internal func trimInlineRuns(_ input: [InlineRun]) -> [InlineRun] {
             var runs = input
             while !runs.isEmpty {
                 let trimmedStart = runs[0].text.drop(while: { $0 == " " })
@@ -926,7 +929,7 @@ internal struct ClipboardHTMLConverter: Sendable {
             return runs
         }
 
-        private mutating func appendBlock(kind: BlockKind, runs: [InlineRun]) {
+        internal mutating func appendBlock(kind: BlockKind, runs: [InlineRun]) {
             blocks.append(
                 StoredBlock(
                     block: Block(
@@ -942,7 +945,7 @@ internal struct ClipboardHTMLConverter: Sendable {
         }
     }
 
-    private static func applyInlineElement(_ el: HTMLElement, to base: InlineContext) -> InlineContext {
+    internal static func applyInlineElement(_ el: HTMLElement, to base: InlineContext) -> InlineContext {
         var ctx = base
         switch el.name {
         case "strong":
@@ -976,7 +979,7 @@ internal struct ClipboardHTMLConverter: Sendable {
 
     // MARK: - Plain Text Extraction (for HTML-only paste into Code Blocks)
 
-    private func extractPlainText(from nodes: [HTMLNode]) -> String {
+    internal func extractPlainText(from nodes: [HTMLNode]) -> String {
         var output = ""
         func walk(_ nodes: [HTMLNode]) {
             for node in nodes {
@@ -1039,9 +1042,14 @@ internal struct ClipboardHTMLConverter: Sendable {
             guard let colon = declaration.firstIndex(of: ":") else { continue }
             let key = declaration[..<colon].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if key == target {
-                return declaration[declaration.index(after: colon)...]
+                var value = declaration[declaration.index(after: colon)...]
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
+                if value.hasSuffix("!important") {
+                    value = String(value.dropLast("!important".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return value
             }
         }
         return nil
@@ -1085,7 +1093,7 @@ internal struct ClipboardHTMLConverter: Sendable {
 
     // MARK: - Entity Decoding & Character Helpers
 
-    private func decodeEntities(_ text: String) -> String {
+    internal func decodeEntities(_ text: String) -> String {
         guard text.contains("&") else { return text }
         let chars = Array(text)
         let count = chars.count
@@ -1115,7 +1123,7 @@ internal struct ClipboardHTMLConverter: Sendable {
         return result
     }
 
-    private func decodeSingleEntity(_ entity: String) -> String? {
+    internal func decodeSingleEntity(_ entity: String) -> String? {
         if entity.hasPrefix("#") {
             let body = entity.dropFirst()
             let scalarValue: UInt32?
@@ -1151,7 +1159,7 @@ internal struct ClipboardHTMLConverter: Sendable {
         case "trade": return "™"
         case "times": return "×"
         case "divide": return "÷"
-        default: return nil
+        default: return Self.decodeMathEntity(entity)
         }
     }
 

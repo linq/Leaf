@@ -1,0 +1,7 @@
+{
+  "id": "web-page-sanitized",
+  "source": "Web Page (Browser Selection)",
+  "copyAction": "select",
+  "description": "Normal web article HTML mixed with script, style, svg, button, inline CSS, and unsafe javascript: link.",
+  "reviewNote": "Whitelist sanitization drops script/style/svg/button/inline CSS and strips unsafe href while preserving headings, lists, blockquote, and fenced code."
+}

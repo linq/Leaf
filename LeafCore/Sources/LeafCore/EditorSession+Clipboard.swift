@@ -277,7 +277,7 @@ extension EditorSession {
         if let cellSelection = activeTableCellSelection {
             let parsedBlocks = resolveSmartPasteBlocks(plainText: plainText, html: html)
             let runs = flattenBlocksToInlineRuns(parsedBlocks)
-            guard !runs.isEmpty || !cellSelection.isCollapsed else { return false }
+            guard !runs.isEmpty else { return false }
             return spliceRunsIntoTableCellUnrecorded(
                 blockID: cellSelection.blockID,
                 coordinate: cellSelection.coordinate,
@@ -291,15 +291,8 @@ extension EditorSession {
            let range = normalizedRange(for: current),
            range.startIndex == range.endIndex,
            storedBlocks[range.startIndex].block.kind.isTextEditableHeavyBlock {
-            let rawText: String
-            if let plainText, !plainText.isEmpty {
-                rawText = plainText
-            } else if let html, !html.isEmpty {
-                rawText = ClipboardHTMLConverter().convert(html).plainText
-            } else {
-                rawText = ""
-            }
-            guard !rawText.isEmpty || range.startOffset != range.endOffset else { return false }
+            let rawText = SmartPasteResolver().resolveLiteralBlockText(plainText: plainText, html: html)
+            guard !rawText.isEmpty else { return false }
             _ = replaceText(in: current, with: rawText)
             return true
         }
@@ -307,36 +300,17 @@ extension EditorSession {
         // 3. Flow Blocks, Heavy Blocks, or cross-block selection: parse into Blocks and splice.
         let pastedBlocks = resolveSmartPasteBlocks(plainText: plainText, html: html)
         guard !pastedBlocks.isEmpty else {
-            if let current = selection, !current.isCollapsed {
-                _ = replaceText(in: current, with: "")
-                return true
-            }
             return false
         }
         return spliceParsedBlocksUnrecorded(pastedBlocks)
     }
 
     private func resolveSmartPasteBlocks(plainText: String?, html: String?) -> [StoredBlock] {
-        let hasPlain = plainText.map { !$0.isEmpty } ?? false
-        let hasHTML = html.map { !$0.isEmpty } ?? false
-
-        if let html, hasHTML {
-            let converted = ClipboardHTMLConverter().convert(html)
-            if converted.hasSemanticFormatting && !converted.blocks.isEmpty {
-                return converted.blocks
-            }
-            // Non-semantic HTML (e.g. syntax-colored spans from VS Code or plain wrapper divs):
-            // prefer Markdown parsing of plainText when available.
-            if let plainText, hasPlain {
-                return parseMarkdownForPaste(plainText)
-            }
-            return converted.blocks
-        }
-
-        if let plainText, hasPlain {
-            return parseMarkdownForPaste(plainText)
-        }
-        return []
+        SmartPasteResolver().resolveBlocks(
+            plainText: plainText,
+            html: html,
+            parseMarkdown: parseMarkdownForPaste
+        )
     }
 
     internal func parseMarkdownForPaste(_ raw: String) -> [StoredBlock] {
@@ -580,13 +554,13 @@ extension EditorSession {
     private func spliceParsedBlocksUnrecorded(_ pastedBlocks: [StoredBlock]) -> Bool {
         guard !pastedBlocks.isEmpty else { return false }
 
-        var replacedWholeBlock = false
+        var consumedStartBlockID: BlockID?
         if let current = selection, !current.isCollapsed {
             if let range = normalizedRange(for: current),
-               range.startIndex == range.endIndex,
                range.startOffset == 0,
-               range.endOffset >= maxSelectionOffset(for: storedBlocks[range.startIndex].block) {
-                replacedWholeBlock = true
+               range.endIndex > range.startIndex
+                   || range.endOffset >= maxSelectionOffset(for: storedBlocks[range.startIndex].block) {
+                consumedStartBlockID = storedBlocks[range.startIndex].block.id
             }
             _ = replaceText(in: current, with: "")
         }
@@ -600,6 +574,7 @@ extension EditorSession {
         activeTableCellSelection = nil
 
         let targetBlock = storedBlocks[targetIndex].block
+        let replacedWholeBlock = consumedStartBlockID == targetBlock.id
 
         // Case 0: Caret sits on an atomic Heavy Block -> insert pasted blocks immediately below it.
         if targetBlock.kind.isAtomicHeavyBlock {

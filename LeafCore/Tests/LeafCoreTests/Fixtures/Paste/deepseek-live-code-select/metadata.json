@@ -1,0 +1,8 @@
+{
+  "id": "deepseek-live-code-select",
+  "source": "DeepSeek Web",
+  "copyAction": "select",
+  "description": "DeepSeek mixed answer with intro, H2, 44-line Python code container (banner language label + pre), explanation, and 4-column comparison table copied via mouse selection (dual-format HTML + plain text).",
+  "pairWith": "deepseek-live-code-button",
+  "reviewNote": "Human-reviewed against sanitized offline DeepSeek capture. Must match deepseek-live-code-button semantically with python code language, 44-line Python code, no orphan python paragraph, and full comparison table."
+}

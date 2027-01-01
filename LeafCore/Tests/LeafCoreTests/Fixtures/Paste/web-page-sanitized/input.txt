@@ -1,0 +1,6 @@
+Web Guide
+Visit docs and click safely.
+First step
+Second step
+Stay minimal.
+let x = 1 + 2

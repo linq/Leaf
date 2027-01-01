@@ -1,0 +1,38 @@
+{
+  "blocks": [
+    {
+      "kind": "heading",
+      "level": 2,
+      "runs": [{ "text": "Checklist" }]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "Read " },
+        { "text": "Leaf Docs", "link": "https://leaf.app/docs" },
+        { "text": " before " },
+        { "text": "shipping", "styles": ["bold"] },
+        { "text": "." }
+      ]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "task",
+      "checked": true,
+      "depth": 0,
+      "runs": [{ "text": "Verify tests" }]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "task",
+      "checked": false,
+      "depth": 0,
+      "runs": [{ "text": "Tag release" }]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "swift",
+      "code": "let version = \"1.0\""
+    }
+  ]
+}
