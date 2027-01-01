@@ -280,6 +280,11 @@ public enum BlockKind: Equatable, Sendable {
         }
     }
 
+    /// Heavy Blocks that edit raw literal text directly (code blocks and HTML blocks).
+    internal var isTextEditableHeavyBlock: Bool {
+        isHeavyBlock && !isAtomicHeavyBlock
+    }
+
     public var supportsInlineFormatting: Bool {
         !isHeavyBlock && self != .rawMarkdown && self != .htmlComment
     }

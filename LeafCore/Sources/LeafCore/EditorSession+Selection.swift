@@ -524,6 +524,7 @@ extension EditorSession {
                 storedBlocks[0].separatorBefore = leadingSeparator ?? ""
             } else {
                 normalizeSeparatorAfterDeletion(at: range.startIndex)
+                renumberJoinedOrderedList(at: range.startIndex)
             }
             hasStructuralChanges = true
             syncFlowSegmentIDs()
@@ -537,6 +538,7 @@ extension EditorSession {
 
         if endFullyConsumed {
             storedBlocks.removeSubrange((range.startIndex + 1)...range.endIndex)
+            renumberJoinedOrderedList(at: range.startIndex + 1)
             return trimStartBlockTailAndReplace(at: range.startIndex, fromOffset: range.startOffset, with: replacement)
         }
 
@@ -616,6 +618,7 @@ extension EditorSession {
             storedBlocks[0].separatorBefore = leadingSeparator ?? ""
         } else {
             normalizeSeparatorAfterDeletion(at: startIndex)
+            renumberJoinedOrderedList(at: startIndex)
         }
         syncFlowSegmentIDs()
 

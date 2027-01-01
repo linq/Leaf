@@ -344,4 +344,42 @@ struct DirtyBlockPreservationTests {
         let serialized = session.serializeMarkdown()
         #expect(serialized == "Hello, world! (a + b) = 2 * 3 - 1; C# and foo_bar_baz & 100%.\n")
     }
+
+    @Test("blockquote and list items starting with literal block markers and adjacent shared bold runs round-trip cleanly")
+    func blockquoteAndListItemLiteralBlockMarkersAndAdjacentBoldRunsRoundTrip() {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: "> quote\n\n- bullet\n")
+
+        // Prepend literal "1. " inside blockquote and mix bold+code with adjacent bold text.
+        let quoteID = session.blocks[0].id
+        _ = session.replaceText(
+            in: DocumentSelection(
+                anchor: DocumentPosition(blockID: quoteID, utf16Offset: 0),
+                focus: DocumentPosition(blockID: quoteID, utf16Offset: 5)
+            ),
+            with: "1. **`inline`**"
+        )
+        let quoteEnd = (session.blocks[0].plainText as NSString).length
+        _ = session.replaceText(
+            in: .collapsed(at: DocumentPosition(blockID: quoteID, utf16Offset: quoteEnd)),
+            with: "**中文**"
+        )
+
+        // Prepend literal "# " inside a list item.
+        let listID = session.blocks[1].id
+        _ = session.replaceText(
+            in: .collapsed(at: DocumentPosition(blockID: listID, utf16Offset: 0)),
+            with: "# "
+        )
+
+        let serialized = session.serializeMarkdown()
+        let reloaded = EditorSession(assetStore: InMemoryAssetStore())
+        reloaded.load(markdown: serialized)
+
+        #expect(reloaded.blocks.count == 2)
+        #expect(reloaded.blocks[0].kind == .blockquote(depth: 1))
+        #expect(reloaded.blocks[0].runs == session.blocks[0].runs)
+        #expect(reloaded.blocks[1].kind == .listItem(kind: .unordered, depth: 0))
+        #expect(reloaded.blocks[1].runs == session.blocks[1].runs)
+    }
 }

@@ -203,8 +203,8 @@ public final class EditorSession {
             case .incremental:
                 if index > 0, storedBlocks[index].separatorBefore == nil {
                     storedBlocks[index].separatorBefore = serializer.canonicalSeparator(
-                        between: storedBlocks[index - 1].block.kind,
-                        and: storedBlocks[index].block.kind,
+                        between: storedBlocks[index - 1],
+                        and: storedBlocks[index],
                         lineEnding: lineEnding
                     )
                 }
@@ -223,8 +223,8 @@ public final class EditorSession {
                     || dirtyIndices.contains(index)
                     || dirtyIndices.contains(index - 1) {
                     storedBlocks[index].separatorBefore = serializer.canonicalSeparator(
-                        between: storedBlocks[index - 1].block.kind,
-                        and: storedBlocks[index].block.kind,
+                        between: storedBlocks[index - 1],
+                        and: storedBlocks[index],
                         lineEnding: lineEnding
                     )
                 }
@@ -242,8 +242,8 @@ public final class EditorSession {
                     storedBlocks[index].separatorBefore = ""
                 } else {
                     storedBlocks[index].separatorBefore = serializer.canonicalSeparator(
-                        between: storedBlocks[index - 1].block.kind,
-                        and: storedBlocks[index].block.kind,
+                        between: storedBlocks[index - 1],
+                        and: storedBlocks[index],
                         lineEnding: lineEnding
                     )
                 }
@@ -391,6 +391,7 @@ public final class EditorSession {
                 storedBlocks.removeSubrange((range.startIndex + 1)...range.endIndex)
                 normalizeSeparatorAfterDeletion(at: range.startIndex + 1)
                 renumberFollowingOrderedSiblings(after: range.startIndex)
+                renumberJoinedOrderedList(at: range.startIndex + 1)
                 hasStructuralChanges = true
                 syncFlowSegmentIDs()
             }
@@ -764,6 +765,7 @@ public final class EditorSession {
             if previousIndex == 0 {
                 storedBlocks[0].separatorBefore = removedLeadingSeparator ?? ""
             }
+            renumberJoinedOrderedList(at: previousIndex)
             hasStructuralChanges = true
             syncFlowSegmentIDs()
             let caret = DocumentPosition(blockID: position.blockID, utf16Offset: 0)
@@ -817,6 +819,7 @@ public final class EditorSession {
         }
 
         storedBlocks.remove(at: index)
+        renumberJoinedOrderedList(at: index)
         hasStructuralChanges = true
         syncFlowSegmentIDs()
         let caret = DocumentPosition(blockID: storedBlocks[previousIndex].block.id, utf16Offset: previousLen)
@@ -835,6 +838,7 @@ public final class EditorSession {
             let normalized = code.replacingOccurrences(of: "\r\n", with: "\n")
             guard storedBlocks[index].block.plainText != normalized else { return }
             storedBlocks[index].markDirty(runs: [InlineRun(text: normalized)])
+            clampSelectionOffsets(for: blockID, maxOffset: (normalized as NSString).length)
         }
     }
 
@@ -847,6 +851,23 @@ public final class EditorSession {
             let normalized = html.replacingOccurrences(of: "\r\n", with: "\n")
             guard storedBlocks[index].block.plainText != normalized else { return }
             storedBlocks[index].markDirty(runs: [InlineRun(text: normalized)])
+            clampSelectionOffsets(for: blockID, maxOffset: (normalized as NSString).length)
+        }
+    }
+
+    private func clampSelectionOffsets(for blockID: BlockID, maxOffset: Int) {
+        guard var current = selection else { return }
+        var changed = false
+        if current.anchor.blockID == blockID && current.anchor.utf16Offset > maxOffset {
+            current.anchor.utf16Offset = maxOffset
+            changed = true
+        }
+        if current.focus.blockID == blockID && current.focus.utf16Offset > maxOffset {
+            current.focus.utf16Offset = maxOffset
+            changed = true
+        }
+        if changed {
+            selection = current
         }
     }
 
@@ -927,6 +948,8 @@ public final class EditorSession {
 
         if index == 0 {
             storedBlocks[0].separatorBefore = removedLeadingSeparator ?? ""
+        } else {
+            renumberJoinedOrderedList(at: index)
         }
 
         syncFlowSegmentIDs()
@@ -1276,7 +1299,7 @@ public final class EditorSession {
         }
     }
 
-    private func nextOrderedNumber(forDepth targetDepth: Int, beforeIndex index: Int) -> Int {
+    private func precedingOrderedNumber(forDepth targetDepth: Int, beforeIndex index: Int) -> Int? {
         var cursor = index - 1
         while cursor >= 0 {
             guard case .listItem(let kind, let depth) = storedBlocks[cursor].block.kind else {
@@ -1287,20 +1310,66 @@ public final class EditorSession {
             }
             if depth == targetDepth {
                 if case .ordered(let number) = kind {
-                    return number + 1
+                    return number
                 }
                 break
             }
             cursor -= 1
         }
-        return 1
+        return nil
+    }
+
+    private func nextOrderedNumber(forDepth targetDepth: Int, beforeIndex index: Int) -> Int {
+        precedingOrderedNumber(forDepth: targetDepth, beforeIndex: index).map { $0 + 1 } ?? 1
+    }
+
+    /// Renumbers ordered list items starting at `joinIndex` whenever a deletion or structural merge
+    /// joins them directly onto a preceding ordered list at the same nesting depth.
+    internal func renumberJoinedOrderedList(at joinIndex: Int) {
+        guard joinIndex > 0 && joinIndex < storedBlocks.count else { return }
+        var minSeenDepth = Int.max
+        var cursor = joinIndex
+
+        while cursor < storedBlocks.count {
+            guard case .listItem(let kind, let depth) = storedBlocks[cursor].block.kind else {
+                break
+            }
+            if depth < minSeenDepth {
+                minSeenDepth = depth
+                if case .ordered = kind,
+                   let prevNumber = precedingOrderedNumber(forDepth: depth, beforeIndex: cursor) {
+                    renumberOrderedSiblings(
+                        atDepth: depth,
+                        startingAt: cursor,
+                        firstNumber: prevNumber + 1
+                    )
+                }
+                if depth == 0 {
+                    break
+                }
+            }
+            cursor += 1
+        }
     }
 
     /// Renumbers contiguous ordered siblings at `targetDepth` starting after `pivotIndex`,
     /// based on the preceding ordered sibling at `targetDepth` before `pivotIndex`.
     private func renumberOrderedRun(atDepth targetDepth: Int, startingAfter pivotIndex: Int) {
-        var expectedNumber = nextOrderedNumber(forDepth: targetDepth, beforeIndex: pivotIndex)
-        var cursor = pivotIndex + 1
+        let firstNumber = nextOrderedNumber(forDepth: targetDepth, beforeIndex: pivotIndex)
+        renumberOrderedSiblings(
+            atDepth: targetDepth,
+            startingAt: pivotIndex + 1,
+            firstNumber: firstNumber
+        )
+    }
+
+    private func renumberOrderedSiblings(
+        atDepth targetDepth: Int,
+        startingAt startIndex: Int,
+        firstNumber: Int
+    ) {
+        var expectedNumber = firstNumber
+        var cursor = startIndex
         while cursor < storedBlocks.count {
             guard case .listItem(let nextKind, let nextDepth) = storedBlocks[cursor].block.kind else {
                 break

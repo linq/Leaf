@@ -580,4 +580,32 @@ struct ClipboardInteropTests {
         #expect(md == "Safe start\n\nSafe end")
         #expect(!md.contains("leaked"))
     }
+
+    @Test("pasting or merging styled text into literal htmlComment or htmlBlock strips inline formatting")
+    func literalBlocksNeverCarryInlineStylesAfterPasteOrMerge() {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: "<!-- note -->\n\n**bold** [link](https://leaf.app)\n\n<div>raw</div>\n")
+        #expect(session.blocks.count == 3)
+        #expect(session.blocks[0].kind == .htmlComment)
+        #expect(session.blocks[2].kind == .htmlBlock)
+
+        // 1. Smart-pasting styled Markdown into an htmlBlock keeps plain unstyled runs.
+        let htmlBlockID = session.blocks[2].id
+        session.setSelection(.collapsed(at: DocumentPosition(blockID: htmlBlockID, utf16Offset: 5)))
+        #expect(session.paste(ClipboardContent(plainText: "**styled**")) == true)
+        #expect(session.blocks[2].kind == .htmlBlock)
+        #expect(session.blocks[2].runs.allSatisfy { $0.style.isEmpty && $0.linkDestination == nil })
+
+        // 2. Smart-pasting styled Markdown into an htmlComment keeps plain unstyled runs.
+        let commentID = session.blocks[0].id
+        session.setSelection(.collapsed(at: DocumentPosition(blockID: commentID, utf16Offset: 5)))
+        #expect(session.paste(ClipboardContent(plainText: "**bold**")) == true)
+        #expect(session.blocks[0].runs.allSatisfy { $0.style.isEmpty && $0.linkDestination == nil })
+
+        // 3. Backspacing a styled paragraph into a preceding htmlComment keeps plain unstyled runs.
+        let paraID = session.blocks[1].id
+        _ = session.deleteBackward(at: DocumentPosition(blockID: paraID, utf16Offset: 0))
+        #expect(session.blocks[0].kind == .htmlComment)
+        #expect(session.blocks[0].runs.allSatisfy { $0.style.isEmpty && $0.linkDestination == nil })
+    }
 }

@@ -205,14 +205,14 @@ internal struct DirtyBlockSerializer: Sendable {
                     && (stored.block.isDirty || blocks[index - 1].block.isDirty)
                 if adjacentToDirty {
                     output += canonicalSeparator(
-                        between: blocks[index - 1].block.kind,
-                        and: stored.block.kind,
+                        between: blocks[index - 1],
+                        and: stored,
                         lineEnding: lineEnding
                     )
                 } else {
                     output += stored.separatorBefore ?? canonicalSeparator(
-                        between: blocks[index - 1].block.kind,
-                        and: stored.block.kind,
+                        between: blocks[index - 1],
+                        and: stored,
                         lineEnding: lineEnding
                     )
                 }
@@ -329,8 +329,8 @@ internal struct DirtyBlockSerializer: Sendable {
         for (index, stored) in blocks.enumerated() {
             if index > 0 {
                 output += canonicalSeparator(
-                    between: blocks[index - 1].block.kind,
-                    and: stored.block.kind,
+                    between: blocks[index - 1],
+                    and: stored,
                     lineEnding: lineEnding
                 )
             }
@@ -342,6 +342,23 @@ internal struct DirtyBlockSerializer: Sendable {
             )
         }
         return output
+    }
+
+    func canonicalSeparator(
+        between previous: StoredBlock,
+        and current: StoredBlock,
+        lineEnding: String
+    ) -> String {
+        if case .listItem(_, let prevDepth) = previous.block.kind,
+           case .listItem(.unordered, let currDepth) = current.block.kind,
+           currDepth > prevDepth,
+           current.block.plainText.isEmpty,
+           current.listFormatting.unorderedMarker == .hyphen {
+            // A bare indented `-` immediately after a list item paragraph is parsed by CommonMark
+            // as a Setext H2 underline; separate with a blank line so it stays a nested list item.
+            return lineEnding + lineEnding
+        }
+        return canonicalSeparator(between: previous.block.kind, and: current.block.kind, lineEnding: lineEnding)
     }
 
     func canonicalSeparator(
@@ -372,27 +389,37 @@ internal struct DirtyBlockSerializer: Sendable {
         switch block.kind {
         case .paragraph:
             let serialized = serializeRuns(block.runs, escapingMode: escapingMode)
-            let startsWithProtectedRun = block.runs.first(where: { !$0.text.isEmpty }).map {
-                $0.style.contains(.code) || $0.style.contains(.htmlComment)
-            } ?? false
-            guard escapingMode != .none, !startsWithProtectedRun else {
+            guard escapingMode != .none, !startsWithProtectedInlineRun(block.runs) else {
                 return serialized
             }
             return escapeParagraphStart(serialized)
         case .heading(let level):
             let clamped = max(1, min(6, level))
             let prefix = String(repeating: "#", count: clamped)
-            let content = serializeRuns(block.runs, escapingMode: escapingMode)
+            var content = serializeRuns(block.runs, escapingMode: escapingMode)
+            if escapingMode != .none {
+                content = escapeTrailingHeadingHashes(content)
+            }
             return content.isEmpty ? prefix : "\(prefix) \(content)"
         case .blockquote(let depth):
             let clamped = max(1, depth)
             let prefix = Array(repeating: ">", count: clamped).joined(separator: " ")
-            let content = serializeRuns(block.runs, escapingMode: escapingMode)
+            var content = serializeRuns(block.runs, escapingMode: escapingMode)
+            if escapingMode != .none && !startsWithProtectedInlineRun(block.runs) {
+                content = escapeParagraphStart(content)
+            }
             return content.isEmpty ? prefix : "\(prefix) \(content)"
         case .listItem(let kind, let depth):
             let indentSpaces = requiredIndentSpaces(forListItemAt: index, depth: max(0, depth), in: blocks)
             let indent = String(repeating: " ", count: indentSpaces)
-            let content = serializeRuns(block.runs, escapingMode: escapingMode)
+            var content = serializeRuns(block.runs, escapingMode: escapingMode)
+            if escapingMode != .none && !startsWithProtectedInlineRun(block.runs) {
+                content = escapeParagraphStart(content)
+                if case .unordered = kind,
+                   content.hasPrefix("[ ] ") || content.hasPrefix("[x] ") || content.hasPrefix("[X] ") {
+                    content = "\\" + content
+                }
+            }
             let markerPrefix: String
             switch kind {
             case .unordered:
@@ -618,67 +645,158 @@ internal struct DirtyBlockSerializer: Sendable {
     }
 
     func serializeRuns(_ runs: [InlineRun], escapingMode: EscapingMode = .none) -> String {
+        let nonEmpty = runs.filter { !$0.text.isEmpty }
         var result = ""
         var index = 0
-        while index < runs.count {
-            let run = runs[index]
-            if let destination = run.linkDestination {
-                var groupContent = ""
-                var cursor = index
-                while cursor < runs.count, runs[cursor].linkDestination == destination {
-                    groupContent += serializeStyledRun(
-                        runs[cursor],
-                        escapingMode: escapingMode,
-                        insideLinkLabel: true
-                    )
+        while index < nonEmpty.count {
+            if let destination = nonEmpty[index].linkDestination {
+                var cursor = index + 1
+                while cursor < nonEmpty.count, nonEmpty[cursor].linkDestination == destination {
                     cursor += 1
                 }
+                let groupContent = serializeStyledGroup(
+                    nonEmpty[index..<cursor],
+                    escapingMode: escapingMode,
+                    insideLinkLabel: true
+                )
                 if !groupContent.isEmpty {
                     let formattedDest = destination.contains(where: \.isWhitespace) ? "<\(destination)>" : destination
                     result += "[\(groupContent)](\(formattedDest))"
                 }
                 index = cursor
             } else {
-                result += serializeStyledRun(
-                    run,
+                var cursor = index + 1
+                while cursor < nonEmpty.count, nonEmpty[cursor].linkDestination == nil {
+                    cursor += 1
+                }
+                result += serializeStyledGroup(
+                    nonEmpty[index..<cursor],
                     escapingMode: escapingMode,
                     insideLinkLabel: false
                 )
-                index += 1
+                index = cursor
             }
         }
         return result
     }
 
-    private func serializeStyledRun(
+    private func serializeStyledGroup(
+        _ slice: ArraySlice<InlineRun>,
+        escapingMode: EscapingMode,
+        insideLinkLabel: Bool
+    ) -> String {
+        let wrapperOrder: [(style: InlineStyle, marker: String)] = [
+            (.strikethrough, "~~"),
+            (.italic, "*"),
+            (.bold, "**")
+        ]
+
+        var result = ""
+        var idx = slice.startIndex
+        while idx < slice.endIndex {
+            let currentStyle = slice[idx].style
+
+            // Pick the wrapper style present on `slice[idx]` that covers the longest contiguous prefix
+            // (breaking ties by canonical outer-to-inner order: strikethrough -> italic -> bold).
+            var bestWrapper: (style: InlineStyle, marker: String)? = nil
+            var bestEnd = idx
+            var bestCount = 0
+
+            for candidate in wrapperOrder where currentStyle.contains(candidate.style) {
+                var end = slice.index(after: idx)
+                var count = 1
+                while end < slice.endIndex && slice[end].style.contains(candidate.style) {
+                    end = slice.index(after: end)
+                    count += 1
+                }
+                if count > bestCount {
+                    bestCount = count
+                    bestEnd = end
+                    bestWrapper = candidate
+                }
+            }
+
+            if let wrapper = bestWrapper {
+                let stripped = slice[idx..<bestEnd].map { run in
+                    InlineRun(
+                        text: run.text,
+                        style: run.style.subtracting(wrapper.style),
+                        linkDestination: run.linkDestination
+                    )
+                }
+                let inner = serializeStyledGroup(
+                    stripped[...],
+                    escapingMode: escapingMode,
+                    insideLinkLabel: insideLinkLabel
+                )
+                result += "\(wrapper.marker)\(inner)\(wrapper.marker)"
+                idx = bestEnd
+            } else {
+                result += serializeLeafRun(
+                    slice[idx],
+                    escapingMode: escapingMode,
+                    insideLinkLabel: insideLinkLabel
+                )
+                idx = slice.index(after: idx)
+            }
+        }
+        return result
+    }
+
+    private func serializeLeafRun(
         _ run: InlineRun,
         escapingMode: EscapingMode,
         insideLinkLabel: Bool
     ) -> String {
         guard !run.text.isEmpty else { return "" }
-        var piece = run.text
         if run.style.contains(.code) {
-            piece = serializeInlineCode(piece)
-        } else if !run.style.contains(.htmlComment) {
-            switch escapingMode {
-            case .none:
+            return serializeInlineCode(run.text)
+        }
+        if run.style.contains(.htmlComment) {
+            return run.text
+        }
+        switch escapingMode {
+        case .none:
+            return run.text
+        case .targeted:
+            return escapeInlineTextTargeted(run.text, insideLinkLabel: insideLinkLabel)
+        case .conservative:
+            return escapeInlineTextConservative(run.text)
+        }
+    }
+
+    private func startsWithProtectedInlineRun(_ runs: [InlineRun]) -> Bool {
+        runs.first(where: { !$0.text.isEmpty }).map {
+            $0.style.contains(.code) || $0.style.contains(.htmlComment)
+        } ?? false
+    }
+
+    private func escapeTrailingHeadingHashes(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            if text[prev] == " " || text[prev] == "\t" {
+                end = prev
+            } else {
                 break
-            case .targeted:
-                piece = escapeInlineTextTargeted(piece, insideLinkLabel: insideLinkLabel)
-            case .conservative:
-                piece = escapeInlineTextConservative(piece)
             }
         }
-        if run.style.contains(.bold) {
-            piece = "**\(piece)**"
+        var hashStart = end
+        while hashStart > text.startIndex {
+            let prev = text.index(before: hashStart)
+            if text[prev] == "#" {
+                hashStart = prev
+            } else {
+                break
+            }
         }
-        if run.style.contains(.italic) {
-            piece = "*\(piece)*"
-        }
-        if run.style.contains(.strikethrough) {
-            piece = "~~\(piece)~~"
-        }
-        return piece
+        guard hashStart < end else { return text }
+        let isClosingSequence = hashStart == text.startIndex
+            || text[text.index(before: hashStart)] == " "
+            || text[text.index(before: hashStart)] == "\t"
+        guard isClosingSequence else { return text }
+        return String(text[..<hashStart]) + "\\" + String(text[hashStart...])
     }
 
     private func escapeParagraphStart(_ text: String) -> String {

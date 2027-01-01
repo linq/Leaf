@@ -452,4 +452,89 @@ struct BlockInputRulesAndListsTests {
         #expect(session.blocks[1].kind == .blockquote(depth: 1))
         #expect(session.serializeMarkdown() == "> > First\n>\n> Second\n")
     }
+
+    @Test("deleting a heavy block or merging a paragraph between two ordered lists renumbers joined siblings cleanly")
+    func deletingSeparatorBetweenOrderedListsRenumbersJoinedSiblings() {
+        // 1. Deleting a thematic break between two ordered lists via deleteHeavyBlock.
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: "1. First\n2. Second\n\n---\n\n1. Third\n2. Fourth\n")
+        let hrID = session.blocks[2].id
+        _ = session.deleteHeavyBlock(at: hrID)
+        #expect(session.blocks.map(\.kind) == [
+            .listItem(kind: .ordered(number: 1), depth: 0),
+            .listItem(kind: .ordered(number: 2), depth: 0),
+            .listItem(kind: .ordered(number: 3), depth: 0),
+            .listItem(kind: .ordered(number: 4), depth: 0)
+        ])
+
+        // 2. Backspacing a middle paragraph into a preceding ordered item joins and renumbers the following ordered list.
+        session.load(markdown: "1. One\n\nBridge\n\n1. Two\n2. Three\n")
+        let bridgeID = session.blocks[1].id
+        _ = session.deleteBackward(at: DocumentPosition(blockID: bridgeID, utf16Offset: 0))
+        #expect(session.blocks.map(\.kind) == [
+            .listItem(kind: .ordered(number: 1), depth: 0),
+            .listItem(kind: .ordered(number: 2), depth: 0),
+            .listItem(kind: .ordered(number: 3), depth: 0)
+        ])
+
+        // 3. Cross-block deletion spanning a heavy block between two ordered lists renumbers cleanly.
+        session.load(markdown: "1. Alpha\n   1. Child\n\n---\n\n1. Beta\n")
+        let childID = session.blocks[1].id
+        let hrBlockID = session.blocks[2].id
+        _ = session.replaceText(
+            in: DocumentSelection(
+                anchor: DocumentPosition(blockID: childID, utf16Offset: 5),
+                focus: DocumentPosition(blockID: hrBlockID, utf16Offset: 1)
+            ),
+            with: ""
+        )
+        #expect(session.blocks.map(\.kind) == [
+            .listItem(kind: .ordered(number: 1), depth: 0),
+            .listItem(kind: .ordered(number: 1), depth: 1),
+            .listItem(kind: .ordered(number: 2), depth: 0)
+        ])
+
+        // 4. Smart-pasting ordered list items after an existing ordered list item renumbers the joined run.
+        session.load(markdown: "4. Four\n5. Five\n")
+        let fiveID = session.blocks[1].id
+        session.setSelection(.collapsed(at: DocumentPosition(blockID: fiveID, utf16Offset: 4)))
+        #expect(session.paste(ClipboardContent(plainText: "1. Six\n2. Seven")) == true)
+        #expect(session.blocks.map(\.kind) == [
+            .listItem(kind: .ordered(number: 4), depth: 0),
+            .listItem(kind: .ordered(number: 5), depth: 0),
+            .listItem(kind: .ordered(number: 6), depth: 0),
+            .listItem(kind: .ordered(number: 7), depth: 0)
+        ])
+    }
+
+    @Test("empty nested hyphen list item under a non-empty parent round-trips without becoming a Setext heading")
+    func emptyNestedHyphenListItemDoesNotBecomeSetextHeading() {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: "- Parent\n- Child\n- Sibling\n")
+        let midID = session.blocks[1].id
+        _ = session.replaceText(
+            in: DocumentSelection(
+                anchor: DocumentPosition(blockID: midID, utf16Offset: 0),
+                focus: DocumentPosition(blockID: midID, utf16Offset: 5)
+            ),
+            with: ""
+        )
+        #expect(session.indentBlock(at: midID) == true)
+        #expect(session.blocks.map(\.kind) == [
+            .listItem(kind: .unordered, depth: 0),
+            .listItem(kind: .unordered, depth: 1),
+            .listItem(kind: .unordered, depth: 0)
+        ])
+
+        let serialized = session.serializeMarkdown()
+        let reloaded = EditorSession(assetStore: InMemoryAssetStore())
+        reloaded.load(markdown: serialized)
+        #expect(reloaded.blocks.count == 3)
+        #expect(reloaded.blocks.map(\.kind) == [
+            .listItem(kind: .unordered, depth: 0),
+            .listItem(kind: .unordered, depth: 1),
+            .listItem(kind: .unordered, depth: 0)
+        ])
+        #expect(reloaded.blocks.map(\.plainText) == ["Parent", "", "Sibling"])
+    }
 }

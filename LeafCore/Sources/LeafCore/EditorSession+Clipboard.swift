@@ -286,11 +286,11 @@ extension EditorSession {
             )
         }
 
-        // 2. Inside a single Code Block: always insert raw code text without creating Blocks.
+        // 2. Inside a single Code Block or HTML Block: always insert raw text without creating Blocks.
         if let current = selection,
            let range = normalizedRange(for: current),
            range.startIndex == range.endIndex,
-           case .codeBlock = storedBlocks[range.startIndex].block.kind {
+           storedBlocks[range.startIndex].block.kind.isTextEditableHeavyBlock {
             let rawText: String
             if let plainText, !plainText.isEmpty {
                 rawText = plainText
@@ -418,11 +418,11 @@ extension EditorSession {
             )
         }
 
-        // 2. Inside a single Code Block: insert raw text directly.
+        // 2. Inside a single Code Block or HTML Block: insert raw text directly.
         if let current = selection,
            let range = normalizedRange(for: current),
            range.startIndex == range.endIndex,
-           case .codeBlock = storedBlocks[range.startIndex].block.kind {
+           storedBlocks[range.startIndex].block.kind.isTextEditableHeavyBlock {
             _ = replaceText(in: current, with: normalized)
             return true
         }
@@ -451,6 +451,7 @@ extension EditorSession {
             storedBlocks.insert(contentsOf: newBlocks, at: targetIndex + 1)
             let last = newBlocks[newBlocks.count - 1].block
             finalizeStructuralPaste(
+                insertionStartIndex: targetIndex + 1,
                 followingIndex: targetIndex + 1 + newBlocks.count,
                 caret: DocumentPosition(blockID: last.id, utf16Offset: last.runs.utf16Length)
             )
@@ -516,6 +517,7 @@ extension EditorSession {
         let lastBlock = inserted[inserted.count - 1].block
         let lastLineLen = (lines[lines.count - 1] as NSString).length
         finalizeStructuralPaste(
+            insertionStartIndex: targetIndex + 1,
             followingIndex: targetIndex + 1 + inserted.count,
             caret: DocumentPosition(blockID: lastBlock.id, utf16Offset: lastLineLen)
         )
@@ -603,6 +605,7 @@ extension EditorSession {
         if targetBlock.kind.isAtomicHeavyBlock {
             storedBlocks.insert(contentsOf: pastedBlocks, at: targetIndex + 1)
             finalizeStructuralPaste(
+                insertionStartIndex: targetIndex + 1,
                 followingIndex: targetIndex + 1 + pastedBlocks.count,
                 caret: trailingCaretPosition(for: pastedBlocks[pastedBlocks.count - 1].block)
             )
@@ -646,6 +649,7 @@ extension EditorSession {
             }
             storedBlocks.replaceSubrange(targetIndex...targetIndex, with: replacement)
             finalizeStructuralPaste(
+                insertionStartIndex: targetIndex,
                 followingIndex: targetIndex + replacement.count,
                 caret: trailingCaretPosition(for: replacement[replacement.count - 1].block)
             )
@@ -678,6 +682,7 @@ extension EditorSession {
                 blocksToInsert[lastIdx].block.runs = merged.isEmpty ? [InlineRun(text: "")] : merged
                 storedBlocks.replaceSubrange(targetIndex...targetIndex, with: blocksToInsert)
                 finalizeStructuralPaste(
+                    insertionStartIndex: targetIndex,
                     followingIndex: targetIndex + blocksToInsert.count,
                     caret: DocumentPosition(blockID: blocksToInsert[lastIdx].block.id, utf16Offset: pastedLen)
                 )
@@ -686,6 +691,7 @@ extension EditorSession {
 
             storedBlocks.insert(contentsOf: blocksToInsert, at: targetIndex)
             finalizeStructuralPaste(
+                insertionStartIndex: targetIndex,
                 followingIndex: targetIndex + blocksToInsert.count,
                 caret: trailingCaretPosition(for: blocksToInsert[blocksToInsert.count - 1].block)
             )
@@ -743,12 +749,22 @@ extension EditorSession {
         }
 
         storedBlocks.insert(contentsOf: blocksToInsert, at: insertionIndex)
-        finalizeStructuralPaste(followingIndex: insertionIndex + blocksToInsert.count, caret: finalCaret)
+        finalizeStructuralPaste(
+            insertionStartIndex: insertionIndex,
+            followingIndex: insertionIndex + blocksToInsert.count,
+            caret: finalCaret
+        )
         return true
     }
 
-    private func finalizeStructuralPaste(followingIndex: Int, caret: DocumentPosition) {
+    private func finalizeStructuralPaste(
+        insertionStartIndex: Int,
+        followingIndex: Int,
+        caret: DocumentPosition
+    ) {
         resetSeparatorIfNeeded(at: followingIndex)
+        renumberJoinedOrderedList(at: insertionStartIndex)
+        renumberJoinedOrderedList(at: followingIndex)
         hasStructuralChanges = true
         syncFlowSegmentIDs()
         self.selection = .collapsed(at: caret)

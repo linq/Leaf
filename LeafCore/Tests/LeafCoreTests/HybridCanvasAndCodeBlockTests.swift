@@ -414,4 +414,35 @@ struct HybridCanvasAndCodeBlockTests {
         #expect(session.serializeMarkdown().contains("```mermaid\nflowchart TD\n    A --> B\n```"))
         #expect(session.serializeMarkdown().hasSuffix("\n\nTail *kept*\n"))
     }
+
+    @Test("shortening a code block or HTML block via updateCodeBlock/updateHTMLBlock clamps selection offsets into bounds")
+    func updateCodeAndHTMLBlockClampsSelectionOffsets() {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        session.load(markdown: "```swift\nlet longVariableName = \"hello world\"\n```\n\n<div>long html content here</div>\n")
+
+        let codeBlock = session.blocks[0]
+        let codeLen = (codeBlock.plainText as NSString).length
+        session.setSelection(
+            DocumentSelection(
+                anchor: DocumentPosition(blockID: codeBlock.id, utf16Offset: codeLen),
+                focus: DocumentPosition(blockID: codeBlock.id, utf16Offset: codeLen)
+            )
+        )
+        session.updateCodeBlock(at: codeBlock.id, code: "x")
+        #expect(session.selection?.anchor == DocumentPosition(blockID: codeBlock.id, utf16Offset: 1))
+        #expect(session.selection?.focus == DocumentPosition(blockID: codeBlock.id, utf16Offset: 1))
+
+        let htmlBlock = session.blocks[1]
+        let htmlLen = (htmlBlock.plainText as NSString).length
+        session.setSelection(
+            DocumentSelection(
+                anchor: DocumentPosition(blockID: htmlBlock.id, utf16Offset: htmlLen),
+                focus: DocumentPosition(blockID: htmlBlock.id, utf16Offset: htmlLen)
+            )
+        )
+        session.updateHTMLBlock(at: htmlBlock.id, html: "<p>a</p>")
+        let newHTMLLen = ("<p>a</p>" as NSString).length
+        #expect(session.selection?.anchor == DocumentPosition(blockID: htmlBlock.id, utf16Offset: newHTMLLen))
+        #expect(session.selection?.focus == DocumentPosition(blockID: htmlBlock.id, utf16Offset: newHTMLLen))
+    }
 }

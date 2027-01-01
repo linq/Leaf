@@ -39,7 +39,7 @@ internal struct StoredBlock: Equatable, Sendable {
     var listFormatting: ListFormatting = ListFormatting()
 
     mutating func markDirty(runs: [InlineRun]) {
-        block.runs = runs.isEmpty ? [InlineRun(text: "")] : runs
+        block.runs = Self.normalizedRuns(runs, for: block.kind)
         block.isDirty = true
         rawMarkdown = nil
     }
@@ -47,10 +47,22 @@ internal struct StoredBlock: Equatable, Sendable {
     mutating func markDirty(kind: BlockKind, runs: [InlineRun]? = nil) {
         block.kind = kind
         if let runs {
-            block.runs = runs.isEmpty ? [InlineRun(text: "")] : runs
+            block.runs = Self.normalizedRuns(runs, for: kind)
+        } else if !kind.supportsInlineFormatting {
+            block.runs = Self.normalizedRuns(block.runs, for: kind)
         }
         block.isDirty = true
         rawMarkdown = nil
+    }
+
+    private static func normalizedRuns(_ runs: [InlineRun], for kind: BlockKind) -> [InlineRun] {
+        if kind.isAtomicHeavyBlock {
+            return [InlineRun(text: "")]
+        }
+        if !kind.supportsInlineFormatting {
+            return [InlineRun(text: runs.map(\.text).joined())]
+        }
+        return runs.isEmpty ? [InlineRun(text: "")] : runs
     }
 }
 
