@@ -317,4 +317,283 @@ struct FormulaPasteTests {
         #expect(!xssRecoveryResult.serializedMarkdown.contains("javascript:"))
         #expect(!xssRecoveryResult.serializedMarkdown.contains("alert("))
     }
+
+    // MARK: - Review Regressions: MediaWiki Hidden MathML, Present Display Formula, Single-Letter Recovery, Rich Guard & LaTeX Delimiters
+
+    @Test("MediaWiki and MathJax math subtrees hidden via display:none retain TeX annotations while non-math display:none controls stay dropped")
+    func mediaWikiAndMathJaxHiddenMathMLRetainsTeXAnnotations() {
+        let mediaWikiHTML = """
+        <p><strong>质能方程</strong> <span style="display: none">hidden-secret</span><span class="mwe-math-element"><span class="mwe-math-mathml-inline mwe-math-mathml-a11y" style="display: none;"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">E = mc^2</annotation></semantics></math></span><img src="https://wikimedia.org/api/rest_v1/media/math/render/svg/abc" class="mwe-math-fallback-image-inline" aria-hidden="true" alt="E = mc^2"></span>。</p>
+        <div class="mwe-math-element"><span class="mwe-math-mathml-display" style="display: none;"><math display="block"><semantics><mrow><mo>∫</mo><msup><mi>x</mi><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">\\int_0^1 x^2 \\, dx = \\frac{1}{3}</annotation></semantics></math></span><img src="https://wikimedia.org/api/rest_v1/media/math/render/svg/def" class="mwe-math-fallback-image-display" aria-hidden="true" alt="integral"></div>
+        <p>勾股定理：<mjx-container class="MathJax"><mjx-math aria-hidden="true">a2+b2=c2</mjx-math><mjx-assistive-mml style="display: none;"><math><semantics><mrow><msup><mi>a</mi><mn>2</mn></msup><mo>+</mo><msup><mi>b</mi><mn>2</mn></msup><mo>=</mo><msup><mi>c</mi><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">a^2 + b^2 = c^2</annotation></semantics></math></mjx-assistive-mml></mjx-container>。</p>
+        """
+
+        let result = ClipboardFixtureReplay.replay(ClipboardContent(plainText: nil, html: mediaWikiHTML))
+        let expected: [SemanticBlock] = [
+            .paragraph(runs: [
+                SemanticInlineRun(text: "质能方程", styles: ["bold"]),
+                SemanticInlineRun(text: " $E = mc^2$。")
+            ]),
+            .paragraph("$$\\int_0^1 x^2 \\, dx = \\frac{1}{3}$$"),
+            .paragraph("勾股定理：$a^2 + b^2 = c^2$。")
+        ]
+        ClipboardFixtureReplay.assertMatches(expected: expected, actual: result.blocks, context: "mediawiki-and-mathjax-hidden-mathml [paste]")
+        ClipboardFixtureReplay.assertMatches(expected: expected, actual: result.reloadedBlocks, context: "mediawiki-and-mathjax-hidden-mathml [reload]")
+        #expect(!result.serializedMarkdown.contains("hidden-secret"))
+    }
+
+    @Test("present display formula block in HTML does not break recovery of a later missing inline formula")
+    func presentDisplayFormulaDoesNotBreakLaterMissingInlineFormula() {
+        let html = """
+        <p><strong>定义</strong>如下：</p>
+        <span class="katex-display"><span class="katex"><span class="katex-mathml"><math display="block"><semantics><mrow><mi>a</mi><mo>+</mo><mi>b</mi><mo>=</mo><mi>c</mi></mrow><annotation encoding="application/x-tex">a + b = c</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">a+b=c</span></span></span>
+        <p><strong>结论</strong>见 <a href="https://leaf.app/theorem">定理</a>：</p>
+        """
+        let plainText = """
+        **定义**如下：
+
+        $$a + b = c$$
+
+        **结论**见 定理：$E=mc^2$
+        """
+
+        let result = ClipboardFixtureReplay.replay(ClipboardContent(plainText: plainText, html: html))
+        let expected: [SemanticBlock] = [
+            .paragraph(runs: [
+                SemanticInlineRun(text: "定义", styles: ["bold"]),
+                SemanticInlineRun(text: "如下：")
+            ]),
+            .paragraph("$$a + b = c$$"),
+            .paragraph(runs: [
+                SemanticInlineRun(text: "结论", styles: ["bold"]),
+                SemanticInlineRun(text: "见 "),
+                SemanticInlineRun(text: "定理", link: "https://leaf.app/theorem"),
+                SemanticInlineRun(text: "：$E=mc^2$")
+            ])
+        ]
+        ClipboardFixtureReplay.assertMatches(expected: expected, actual: result.blocks, context: "present-display-formula-then-missing-inline [paste]")
+        ClipboardFixtureReplay.assertMatches(expected: expected, actual: result.reloadedBlocks, context: "present-display-formula-then-missing-inline [reload]")
+    }
+
+    @Test("single-letter formulas like $n$ and $x$ are recovered even when those letters appear in prose words like count or next")
+    func singleLetterFormulasRecoveredDespiteMatchingProseSubstrings() {
+        // 1. `<p><strong>count</strong></p>` + `**count** $n$` recovers `$n$` while preserving bold "count"
+        let countResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(
+                plainText: "**count** $n$",
+                html: "<p><strong>count</strong></p>"
+            )
+        )
+        let expectedCount: [SemanticBlock] = [
+            .paragraph(runs: [
+                SemanticInlineRun(text: "count", styles: ["bold"]),
+                SemanticInlineRun(text: " $n$")
+            ])
+        ]
+        ClipboardFixtureReplay.assertMatches(expected: expectedCount, actual: countResult.blocks, context: "single-letter-n-with-count [paste]")
+        ClipboardFixtureReplay.assertMatches(expected: expectedCount, actual: countResult.reloadedBlocks, context: "single-letter-n-with-count [reload]")
+
+        // 2. `<p><strong>next</strong> step</p>` + `**next** step $x$` recovers `$x$`
+        let nextResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(
+                plainText: "**next** step $x$",
+                html: "<p><strong>next</strong> step</p>"
+            )
+        )
+        let expectedNext: [SemanticBlock] = [
+            .paragraph(runs: [
+                SemanticInlineRun(text: "next", styles: ["bold"]),
+                SemanticInlineRun(text: " step $x$")
+            ])
+        ]
+        ClipboardFixtureReplay.assertMatches(expected: expectedNext, actual: nextResult.blocks, context: "single-letter-x-with-next [paste]")
+
+        // 3. Standalone missing `$$n$$` before `<p>next step</p>` is inserted instead of falsely matching 'n' inside "next"
+        let displayNResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(
+                plainText: "**count**\n\n$$n$$\n\nnext step",
+                html: "<p><strong>count</strong></p><p>next step</p>"
+            )
+        )
+        let expectedDisplayN: [SemanticBlock] = [
+            .paragraph(runs: [SemanticInlineRun(text: "count", styles: ["bold"])]),
+            .paragraph("$$n$$"),
+            .paragraph("next step")
+        ]
+        ClipboardFixtureReplay.assertMatches(expected: expectedDisplayN, actual: displayNResult.blocks, context: "standalone-display-n-before-next-step [paste]")
+
+        // 4. Negative control: when HTML already has `$n$` (or rendered standalone `n`), it is NOT duplicated
+        let alreadyPresentResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(
+                plainText: "**count** $n$",
+                html: "<p><strong>count</strong> $n$</p>"
+            )
+        )
+        ClipboardFixtureReplay.assertMatches(expected: expectedCount, actual: alreadyPresentResult.blocks, context: "single-letter-n-already-present-not-duplicated")
+
+        let mathMLPresentResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(
+                plainText: "**count** $n$",
+                html: "<p><strong>count</strong> <math><mi>n</mi></math></p>"
+            )
+        )
+        ClipboardFixtureReplay.assertMatches(
+            expected: [
+                .paragraph(runs: [
+                    SemanticInlineRun(text: "count", styles: ["bold"]),
+                    SemanticInlineRun(text: " n")
+                ])
+            ],
+            actual: mathMLPresentResult.blocks,
+            context: "single-letter-n-mathml-already-present-not-duplicated"
+        )
+    }
+
+    @Test("whole-document fallback does not overwrite intact rich HTML tables, links, code blocks, headings, lists, or blockquotes")
+    func wholeDocumentFallbackProtectsIntactRichHTMLStructures() {
+        // 1. Multi-block HTML with intact link + table vs plainText that flattens table and injects display formula
+        let tableAndLinkHTML = """
+        <p><strong>概要</strong> 见 <a href="https://leaf.app/spec">文档</a></p>
+        <table>
+          <thead><tr><th>项</th><th>值</th></tr></thead>
+          <tbody><tr><td>Alpha</td><td>1</td></tr></tbody>
+        </table>
+        """
+        let flattenedTablePlain = """
+        **概要**
+
+        $$E = mc^2$$
+
+        见 文档
+        项 值
+        Alpha 1
+        """
+        let tableResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(plainText: flattenedTablePlain, html: tableAndLinkHTML)
+        )
+        let expectedTableBlocks: [SemanticBlock] = [
+            .paragraph(runs: [
+                SemanticInlineRun(text: "概要", styles: ["bold"]),
+                SemanticInlineRun(text: " 见 "),
+                SemanticInlineRun(text: "文档", link: "https://leaf.app/spec")
+            ]),
+            .table(SemanticTableData(
+                alignments: [.left, .left],
+                headers: [[SemanticInlineRun(text: "项")], [SemanticInlineRun(text: "值")]],
+                rows: [[[SemanticInlineRun(text: "Alpha")], [SemanticInlineRun(text: "1")]]]
+            ))
+        ]
+        ClipboardFixtureReplay.assertMatches(
+            expected: expectedTableBlocks,
+            actual: tableResult.blocks,
+            context: "rich-html-table-and-link-protected-from-whole-doc-fallback"
+        )
+
+        // 2. Multi-paragraph HTML with an intact link whose destination is absent from plainText
+        let linkOnlyHTML = """
+        <p><strong>前文</strong> 见 <a href="https://leaf.app/docs">手册</a></p>
+        """
+        let splitPlainWithoutLink = """
+        **前文**
+
+        $$E = mc^2$$
+
+        见 手册
+        """
+        let linkResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(plainText: splitPlainWithoutLink, html: linkOnlyHTML)
+        )
+        let expectedLinkBlocks: [SemanticBlock] = [
+            .paragraph(runs: [
+                SemanticInlineRun(text: "前文", styles: ["bold"]),
+                SemanticInlineRun(text: " 见 "),
+                SemanticInlineRun(text: "手册", link: "https://leaf.app/docs")
+            ])
+        ]
+        ClipboardFixtureReplay.assertMatches(
+            expected: expectedLinkBlocks,
+            actual: linkResult.blocks,
+            context: "rich-html-link-protected-from-whole-doc-fallback"
+        )
+    }
+
+    @Test("plain-text formula recovery recognizes paired \\(...\\) and \\[...\\] while respecting code, escape, empty, and unclosed guards")
+    func latexParenAndBracketDelimitersRecoveredWithGuards() {
+        // 1. Inline `\(...\)` recovery preserving bold HTML formatting
+        let inlineLatexResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(
+                plainText: "**质能方程**：\\(E = mc^2\\) 成立。",
+                html: "<p><strong>质能方程</strong>： 成立。</p>"
+            )
+        )
+        let expectedInline: [SemanticBlock] = [
+            .paragraph(runs: [
+                SemanticInlineRun(text: "质能方程", styles: ["bold"]),
+                SemanticInlineRun(text: "：\\(E = mc^2\\) 成立。")
+            ])
+        ]
+        ClipboardFixtureReplay.assertMatches(expected: expectedInline, actual: inlineLatexResult.blocks, context: "latex-inline-paren-recovery [paste]")
+        ClipboardFixtureReplay.assertMatches(expected: expectedInline, actual: inlineLatexResult.reloadedBlocks, context: "latex-inline-paren-recovery [reload]")
+
+        // 2. Display `\[...\]` recovery between rich HTML paragraphs
+        let displayLatexResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(
+                plainText: "**积分**如下：\n\n\\[\\int_0^1 x^2 \\, dx = \\frac{1}{3}\\]\n\n见 推导。",
+                html: "<p><strong>积分</strong>如下：</p><p>见 <a href=\"https://leaf.app/calc\">推导</a>。</p>"
+            )
+        )
+        let expectedDisplay: [SemanticBlock] = [
+            .paragraph(runs: [
+                SemanticInlineRun(text: "积分", styles: ["bold"]),
+                SemanticInlineRun(text: "如下：")
+            ]),
+            .paragraph("\\[\\int_0^1 x^2 \\, dx = \\frac{1}{3}\\]"),
+            .paragraph(runs: [
+                SemanticInlineRun(text: "见 "),
+                SemanticInlineRun(text: "推导", link: "https://leaf.app/calc"),
+                SemanticInlineRun(text: "。")
+            ])
+        ]
+        ClipboardFixtureReplay.assertMatches(expected: expectedDisplay, actual: displayLatexResult.blocks, context: "latex-display-bracket-recovery [paste]")
+        ClipboardFixtureReplay.assertMatches(expected: expectedDisplay, actual: displayLatexResult.reloadedBlocks, context: "latex-display-bracket-recovery [reload]")
+
+        // 3. Guards: inline code, fenced code, escaped `\\(`/`\\[`, empty `\(\)`/`\[ \]`, and unclosed `\(`/`\[` must NOT trigger recovery
+        let guardedCases: [(name: String, plain: String, html: String, expected: [SemanticBlock])] = [
+            (
+                "inline-code-latex-guard",
+                "**示例** `\\(x + y\\)`",
+                "<p><strong>示例</strong></p>",
+                [.paragraph(runs: [SemanticInlineRun(text: "示例", styles: ["bold"])])]
+            ),
+            (
+                "fenced-code-latex-guard",
+                "**代码**\n\n```tex\n\\[a + b\\]\n```",
+                "<p><strong>代码</strong></p>",
+                [.paragraph(runs: [SemanticInlineRun(text: "代码", styles: ["bold"])])]
+            ),
+            (
+                "escaped-latex-guard",
+                "**转义** \\\\(x + y\\\\) 与 \\\\[a + b\\\\]",
+                "<p><strong>转义</strong> 与</p>",
+                [.paragraph(runs: [SemanticInlineRun(text: "转义", styles: ["bold"]), SemanticInlineRun(text: " 与")])]
+            ),
+            (
+                "empty-and-unclosed-latex-guard",
+                "**边界** \\(\\) \\[   \\] \\(unclosed \\[also unclosed",
+                "<p><strong>边界</strong></p>",
+                [.paragraph(runs: [SemanticInlineRun(text: "边界", styles: ["bold"])])]
+            )
+        ]
+
+        for guardCase in guardedCases {
+            let res = ClipboardFixtureReplay.replay(
+                ClipboardContent(plainText: guardCase.plain, html: guardCase.html)
+            )
+            ClipboardFixtureReplay.assertMatches(
+                expected: guardCase.expected,
+                actual: res.blocks,
+                context: guardCase.name
+            )
+        }
+    }
 }

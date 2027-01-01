@@ -110,6 +110,84 @@ struct CodeEditorPasteTests {
         )
     }
 
+    @Test("standalone <pre> with inner toolbar strips chrome and extracts language, and non-specific language markers become empty")
+    func standalonePreWithInnerToolbarAndNonSpecificLanguages() {
+        // 1. ChatGPT-style standalone <pre> with inner toolbar (dual-format where plainText includes toolbar text)
+        let chatGPTPreHTML = """
+        <pre><div><div><span>python</span><button>Copy</button></div><div><code>def greet(name):
+            return f"hi {name}"</code></div></div></pre>
+        """
+        let chatGPTPlainWithToolbar = "python\nCopy\ndef greet(name):\n    return f\"hi {name}\"\n"
+        let chatGPTResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(plainText: chatGPTPlainWithToolbar, html: chatGPTPreHTML)
+        )
+        let expectedPython: [SemanticBlock] = [
+            .codeBlock(language: "python", code: "def greet(name):\n    return f\"hi {name}\"")
+        ]
+        ClipboardFixtureReplay.assertMatches(
+            expected: expectedPython,
+            actual: chatGPTResult.blocks,
+            context: "standalone-pre-chatgpt-toolbar [after paste]"
+        )
+        ClipboardFixtureReplay.assertMatches(
+            expected: expectedPython,
+            actual: chatGPTResult.reloadedBlocks,
+            context: "standalone-pre-chatgpt-toolbar [after reload]"
+        )
+
+        // 2. Direct child toolbar div + <code> sibling inside standalone <pre> (HTML-only)
+        let directToolbarPreHTML = """
+        <pre><div><span>rust</span><button>Copy code</button></div><code>fn main() {
+            println!("ok");
+        }</code></pre>
+        """
+        let directToolbarResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(plainText: nil, html: directToolbarPreHTML)
+        )
+        ClipboardFixtureReplay.assertMatches(
+            expected: [.codeBlock(language: "rust", code: "fn main() {\n    println!(\"ok\");\n}")],
+            actual: directToolbarResult.blocks,
+            context: "standalone-pre-direct-toolbar [after paste]"
+        )
+
+        // 3. Non-specific languages (`plaintext`, `none`, `text`, `plain`, `nohighlight`) filter to empty language
+        //    on both standalone <pre> and code-editor line wrappers.
+        let plaintextPreHTML = "<pre><code class=\"language-plaintext\">line 1\n    line 2</code></pre>"
+        let plaintextPreResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(plainText: "line 1\n\tline 2\n", html: plaintextPreHTML)
+        )
+        ClipboardFixtureReplay.assertMatches(
+            expected: [.codeBlock(language: "", code: "line 1\n\tline 2")],
+            actual: plaintextPreResult.blocks,
+            context: "standalone-pre-plaintext-filtered-preserves-tabs"
+        )
+
+        let nonePreHTML = "<div data-lang=\"none\"><pre><code>raw output</code></pre></div>"
+        let nonePreResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(plainText: "raw output", html: nonePreHTML)
+        )
+        ClipboardFixtureReplay.assertMatches(
+            expected: [.codeBlock(language: "", code: "raw output")],
+            actual: nonePreResult.blocks,
+            context: "standalone-pre-none-filtered"
+        )
+
+        let editorNoHighlightHTML = """
+        <div data-mode-id="nohighlight" style="font-family: Menlo, monospace; white-space: pre;">
+          <div><span>alpha = 1</span></div>
+          <div><span>beta = 2</span></div>
+        </div>
+        """
+        let editorNoHighlightResult = ClipboardFixtureReplay.replay(
+            ClipboardContent(plainText: "alpha = 1\nbeta = 2\n", html: editorNoHighlightHTML)
+        )
+        ClipboardFixtureReplay.assertMatches(
+            expected: [.codeBlock(language: "", code: "alpha = 1\nbeta = 2")],
+            actual: editorNoHighlightResult.blocks,
+            context: "code-editor-wrapper-nohighlight-filtered"
+        )
+    }
+
     @Test("counterexamples: color-only, monospace-only, explicit Markdown, heading+list Markdown, inconsistent scope, and single-line editor copy do not become code blocks")
     func counterexamplesAndMarkdownVsCodeGuards() throws {
         // 1. Existing Release Notes Menlo/color control sample continues routing to Markdown.

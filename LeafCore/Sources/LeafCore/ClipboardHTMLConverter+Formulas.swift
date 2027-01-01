@@ -106,8 +106,17 @@ extension ClipboardHTMLConverter {
         if classes.contains("mwe-math-element") {
             let isDisplay = el.name == "div"
                 || classes.contains("mwe-math-element-block")
+                || hasDescendantWithClass(in: el.children, matching: ["mwe-math-mathml-display"])
                 || hasDisplayMathDescendant(el)
             return FormulaContainerInfo(isDisplay: isDisplay)
+        }
+
+        if classes.contains("mwe-math-mathml-display") {
+            return FormulaContainerInfo(isDisplay: true)
+        }
+
+        if classes.contains("mwe-math-mathml-inline") {
+            return FormulaContainerInfo(isDisplay: hasDisplayMathDescendant(el))
         }
 
         // Explicit TeX data attribute on a non-prose container element.
@@ -364,7 +373,7 @@ extension ClipboardHTMLConverter {
                     return nil
                 }
                 let base = formatScriptBase(rawBase, element: parts[0])
-                let sup = formatScriptOperand(rawSup, element: parts[1])
+                let sup = formatMathOperand(rawSup, element: parts[1])
                 guard !base.isEmpty, !sup.isEmpty else { return nil }
                 return "\(base)^\(sup)"
 
@@ -376,7 +385,7 @@ extension ClipboardHTMLConverter {
                     return nil
                 }
                 let base = formatScriptBase(rawBase, element: parts[0])
-                let sub = formatScriptOperand(rawSub, element: parts[1])
+                let sub = formatMathOperand(rawSub, element: parts[1])
                 guard !base.isEmpty, !sub.isEmpty else { return nil }
                 return "\(base)_\(sub)"
 
@@ -389,8 +398,8 @@ extension ClipboardHTMLConverter {
                     return nil
                 }
                 let base = formatScriptBase(rawBase, element: parts[0])
-                let sub = formatScriptOperand(rawSub, element: parts[1])
-                let sup = formatScriptOperand(rawSup, element: parts[2])
+                let sub = formatMathOperand(rawSub, element: parts[1])
+                let sup = formatMathOperand(rawSup, element: parts[2])
                 guard !base.isEmpty, !sub.isEmpty, !sup.isEmpty else { return nil }
                 return "\(base)_\(sub)^\(sup)"
 
@@ -410,8 +419,8 @@ extension ClipboardHTMLConverter {
                 if numSimple && denSimple {
                     return "\(rawNum)/\(rawDen)"
                 }
-                let num = formatFractionOperand(rawNum, element: parts[0])
-                let den = formatFractionOperand(rawDen, element: parts[1])
+                let num = formatMathOperand(rawNum, element: parts[0])
+                let den = formatMathOperand(rawDen, element: parts[1])
                 return "\(num) / \(den)"
 
             case "msqrt":
@@ -442,7 +451,7 @@ extension ClipboardHTMLConverter {
                     return nil
                 }
                 if bigLimitOperators.contains(base) {
-                    return "\(base)_\(formatScriptOperand(under, element: parts[1]))"
+                    return "\(base)_\(formatMathOperand(under, element: parts[1]))"
                 }
                 return base
 
@@ -454,7 +463,7 @@ extension ClipboardHTMLConverter {
                     return nil
                 }
                 if bigLimitOperators.contains(base) {
-                    return "\(base)^\(formatScriptOperand(over, element: parts[1]))"
+                    return "\(base)^\(formatMathOperand(over, element: parts[1]))"
                 }
                 return base
 
@@ -467,8 +476,8 @@ extension ClipboardHTMLConverter {
                     return nil
                 }
                 if bigLimitOperators.contains(base) {
-                    let sub = formatScriptOperand(under, element: parts[1])
-                    let sup = formatScriptOperand(over, element: parts[2])
+                    let sub = formatMathOperand(under, element: parts[1])
+                    let sup = formatMathOperand(over, element: parts[2])
                     return "\(base)_\(sub)^\(sup)"
                 }
                 return base
@@ -627,16 +636,7 @@ extension ClipboardHTMLConverter {
         return trimmed
     }
 
-    private static func formatScriptOperand(_ rendered: String, element: HTMLElement) -> String {
-        let trimmed = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        if isSimpleMathAtom(trimmed, element: element) || isWrappedInBalancedParens(trimmed) {
-            return trimmed
-        }
-        return "(\(trimmed))"
-    }
-
-    private static func formatFractionOperand(_ rendered: String, element: HTMLElement) -> String {
+    private static func formatMathOperand(_ rendered: String, element: HTMLElement) -> String {
         let trimmed = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         if isSimpleMathAtom(trimmed, element: element) || isWrappedInBalancedParens(trimmed) {

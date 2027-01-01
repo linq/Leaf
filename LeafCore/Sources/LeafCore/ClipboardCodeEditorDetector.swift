@@ -79,10 +79,14 @@ internal struct ClipboardCodeEditorDetector: Sendable {
 
     /// Detects whether `html` (and optional `plainText`) represents a single standalone code snippet.
     func detectStandaloneCode(plainText: String?, html: String) -> DetectedSnippet? {
-        let converter = ClipboardHTMLConverter()
-        let tokens = converter.tokenize(html)
-        let rootNodes = converter.buildTree(tokens)
+        let rootNodes = ClipboardHTMLConverter().parseDOM(html)
+        return detectStandaloneCode(plainText: plainText, rootNodes: rootNodes)
+    }
 
+    internal func detectStandaloneCode(
+        plainText: String?,
+        rootNodes: [ClipboardHTMLConverter.HTMLNode]
+    ) -> DetectedSnippet? {
         // Path 1: Explicit standalone `<pre>` preformatted code block.
         if let preMatch = findStandalonePreElement(in: rootNodes) {
             return resolveStandalonePre(preMatch, plainText: plainText)
@@ -109,7 +113,7 @@ internal struct ClipboardCodeEditorDetector: Sendable {
                 return nil
             }
             if inheritedLanguage == nil {
-                inheritedLanguage = detectDeclaredLanguage(from: el.attributes)
+                inheritedLanguage = ClipboardHTMLConverter.detectExplicitCodeLanguage(from: el.attributes)
             }
             if el.name == "pre" {
                 return PreMatch(element: el, inheritedLanguage: inheritedLanguage)
@@ -123,18 +127,11 @@ internal struct ClipboardCodeEditorDetector: Sendable {
     }
 
     private func resolveStandalonePre(_ match: PreMatch, plainText: String?) -> DetectedSnippet? {
-        let pre = match.element
-        var language = detectDeclaredLanguage(from: pre.attributes)
-            ?? directCodeChildLanguage(in: pre)
-            ?? match.inheritedLanguage
-            ?? ""
-
-        // Do not emit invalid info-string characters.
-        if !isSafeCodeLanguage(language) {
-            language = ""
-        }
-
-        let htmlCode = extractPreCodeText(from: pre)
+        let extracted = ClipboardHTMLConverter.extractCodeBlockFromPre(match.element)
+        let language = !extracted.language.isEmpty
+            ? extracted.language
+            : (match.inheritedLanguage ?? "")
+        let htmlCode = extracted.code
         let normalizedPlain = plainText.map(normalizeCodeLineEndingsStrippingSingleTrailingNewline)
 
         if let normalizedPlain, !normalizedPlain.isEmpty {
@@ -145,49 +142,13 @@ internal struct ClipboardCodeEditorDetector: Sendable {
             if htmlCode.isEmpty {
                 return nil
             }
-            // E.g. Leaf internal copy has Markdown fences around plainText while HTML is `<pre><code>...`.
+            // E.g. Leaf internal copy has Markdown fences around plainText, or plainText includes
+            // inner toolbar chrome that `<pre>` extraction stripped.
             return DetectedSnippet(language: language, code: htmlCode)
         }
 
         guard !htmlCode.isEmpty else { return nil }
         return DetectedSnippet(language: language, code: htmlCode)
-    }
-
-    private func directCodeChildLanguage(in pre: HTMLElement) -> String? {
-        for child in pre.children {
-            if case .element(let el) = child, el.name == "code",
-               let lang = detectDeclaredLanguage(from: el.attributes) {
-                return lang
-            }
-        }
-        return nil
-    }
-
-    private func extractPreCodeText(from pre: HTMLElement) -> String {
-        // Support `<pre>` containing line `<div>`s as well as standard text/`<br>`/`<span>`/`<code>`.
-        let meaningful = meaningfulNodes(in: pre.children)
-        let hasLineDivChildren = meaningful.contains { node in
-            if case .element(let el) = node {
-                return el.name == "div" || el.name == "p"
-            }
-            return false
-        }
-
-        var raw: String
-        if hasLineDivChildren {
-            raw = extractLinesFromContainerChildren(pre.children)
-        } else {
-            var buffer = ""
-            collectRawInlineText(from: pre.children, into: &buffer)
-            raw = normalizeLineEndings(buffer)
-            if raw.hasPrefix("\n") {
-                raw.removeFirst()
-            }
-            if raw.hasSuffix("\n") {
-                raw.removeLast()
-            }
-        }
-        return raw
     }
 
     // MARK: - Path 2: Code-Editor Line Wrapper (`font-family: monospace` + `white-space: pre`)
@@ -210,7 +171,7 @@ internal struct ClipboardCodeEditorDetector: Sendable {
                 }
             }
             if declaredLanguage == nil {
-                declaredLanguage = ClipboardCodeEditorDetector.detectDeclaredLanguage(from: element.attributes)
+                declaredLanguage = ClipboardHTMLConverter.detectExplicitCodeLanguage(from: element.attributes)
             }
         }
     }
@@ -222,7 +183,6 @@ internal struct ClipboardCodeEditorDetector: Sendable {
         // while accumulating inherited monospace / white-space / language attributes.
         var styleContext = StyleContext()
         var currentNodes = rootNodes
-        var containerElement: HTMLElement?
 
         while true {
             let meaningful = meaningfulNodes(in: currentNodes)
@@ -231,7 +191,6 @@ internal struct ClipboardCodeEditorDetector: Sendable {
             if meaningful.count == 1, case .element(let el) = meaningful[0] {
                 styleContext.merge(from: el)
                 if el.name == "html" || el.name == "body" {
-                    containerElement = el
                     currentNodes = el.children
                     continue
                 }
@@ -243,11 +202,9 @@ internal struct ClipboardCodeEditorDetector: Sendable {
                        case .element(let singleChild) = childMeaningful[0],
                        (singleChild.name == "div" || singleChild.name == "code"),
                        !containsOnlyInlineContent(singleChild) {
-                        containerElement = el
                         currentNodes = el.children
                         continue
                     }
-                    containerElement = el
                     currentNodes = el.children
                     break
                 }
@@ -289,12 +246,7 @@ internal struct ClipboardCodeEditorDetector: Sendable {
             chosenCode = htmlCode
         }
 
-        let declaredLanguage: String
-        if let declared = effectiveStyle.declaredLanguage, isSafeCodeLanguage(declared) {
-            declaredLanguage = declared
-        } else {
-            declaredLanguage = ""
-        }
+        let declaredLanguage = effectiveStyle.declaredLanguage ?? ""
 
         // When no reliable non-Markdown language was explicitly declared, protect clear Markdown
         // heading+list documents from turning into code blocks. Single `#` comments in code do NOT
@@ -303,7 +255,6 @@ internal struct ClipboardCodeEditorDetector: Sendable {
             return nil
         }
 
-        _ = containerElement
         return DetectedSnippet(language: declaredLanguage, code: chosenCode)
     }
 
@@ -366,6 +317,10 @@ internal struct ClipboardCodeEditorDetector: Sendable {
     }
 
     // MARK: - Line Extraction (HTML-Only Fidelity)
+
+    internal static func extractLinesFromContainerChildren(_ nodes: [ClipboardHTMLConverter.HTMLNode]) -> String {
+        ClipboardCodeEditorDetector().extractLinesFromContainerChildren(nodes)
+    }
 
     private func extractLinesFromContainerChildren(_ nodes: [HTMLNode]) -> String {
         let hasLineBlocks = nodes.contains { node in
@@ -753,54 +708,13 @@ internal struct ClipboardCodeEditorDetector: Sendable {
         guard let fontFamily = ClipboardHTMLConverter.cssProperty("font-family", in: styleAttr) else {
             return false
         }
-        let cleaned = stripImportant(from: fontFamily)
-        return monospaceFontTokens.contains { cleaned.contains($0) }
+        return monospaceFontTokens.contains { fontFamily.contains($0) }
     }
 
     private static func hasPreformattedWhitespace(in styleAttr: String) -> Bool {
         guard let whiteSpace = ClipboardHTMLConverter.cssProperty("white-space", in: styleAttr) else {
             return false
         }
-        let cleaned = stripImportant(from: whiteSpace)
-        return preformattedWhitespaceValues.contains(cleaned)
-    }
-
-    private static func stripImportant(from cssValue: String) -> String {
-        cssValue
-            .replacingOccurrences(of: "!important", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func detectDeclaredLanguage(from attributes: [String: String]) -> String? {
-        for key in ["data-lang", "data-language", "data-mode-id"] {
-            if let value = attributes[key] {
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return trimmed
-                }
-            }
-        }
-        if let classAttr = attributes["class"] {
-            for token in classAttr.split(whereSeparator: { $0.isWhitespace }) {
-                let lower = token.lowercased()
-                if lower.hasPrefix("language-") {
-                    let lang = String(token.dropFirst("language-".count))
-                    if !lang.isEmpty { return lang }
-                } else if lower.hasPrefix("lang-") {
-                    let lang = String(token.dropFirst("lang-".count))
-                    if !lang.isEmpty { return lang }
-                }
-            }
-        }
-        return nil
-    }
-
-    private func detectDeclaredLanguage(from attributes: [String: String]) -> String? {
-        Self.detectDeclaredLanguage(from: attributes)
-    }
-
-    private func isSafeCodeLanguage(_ language: String) -> Bool {
-        guard !language.isEmpty else { return true }
-        return !language.contains("`") && !language.contains("\n") && !language.contains("\r")
+        return preformattedWhitespaceValues.contains(whiteSpace)
     }
 }
