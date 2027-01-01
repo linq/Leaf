@@ -1,0 +1,8 @@
+{
+  "id": "deepseek-live-lists-button",
+  "source": "DeepSeek Web",
+  "copyAction": "button",
+  "description": "DeepSeek multi-level headings, nested unordered lists, inline bold/links, and 4-column table copied via the web Copy button (plain text Markdown only, no HTML).",
+  "pairWith": "deepseek-live-lists-select",
+  "reviewNote": "Human-reviewed against sanitized offline DeepSeek capture. Missing input.html reflects real button-copy behavior."
+}

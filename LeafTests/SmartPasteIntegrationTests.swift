@@ -1,0 +1,380 @@
+import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+import XCTest
+@testable import Leaf
+import LeafCore
+
+@MainActor
+final class SmartPasteIntegrationTests: XCTestCase {
+    private var tempDirectory: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SmartPasteIntegrationTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        WorkspaceCoordinator.shared.reset()
+        if let tempDirectory {
+            try? FileManager.default.removeItem(at: tempDirectory)
+        }
+        try super.tearDownWithError()
+    }
+
+    // MARK: - Reusable Smart Paste Test Harness Helpers
+
+    struct MountedCanvas {
+        let document: LeafDocument
+        let windowController: LeafWindowController
+        let window: NSWindow
+        let host: EditorCanvasHost
+        let pasteboard: NSPasteboard
+
+        @MainActor
+        func tearDown() {
+            document.close()
+            pasteboard.releaseGlobally()
+        }
+    }
+
+    func mountDocument(
+        markdown: String,
+        filename: String = "smart-paste.md"
+    ) throws -> MountedCanvas {
+        let fileURL = tempDirectory.appendingPathComponent(filename)
+        try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let document = try LeafDocument(contentsOf: fileURL, ofType: "net.daringfireball.markdown")
+        document.makeWindowControllers()
+
+        guard let wc = document.windowControllers.first as? LeafWindowController,
+              let window = wc.window else {
+            document.close()
+            throw NSError(
+                domain: "SmartPasteIntegrationTests",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Expected LeafWindowController with window"]
+            )
+        }
+
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        window.setContentSize(NSSize(width: 820, height: 760))
+        host.frame = NSRect(x: 0, y: 0, width: 820, height: 760)
+        host.layoutSubtreeIfNeeded()
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        host.clipboardPasteboard = pasteboard
+
+        return MountedCanvas(
+            document: document,
+            windowController: wc,
+            window: window,
+            host: host,
+            pasteboard: pasteboard
+        )
+    }
+
+    func populatePasteboard(
+        _ pasteboard: NSPasteboard,
+        plainText: String? = nil,
+        html: String? = nil,
+        pngData: Data? = nil
+    ) {
+        pasteboard.clearContents()
+        var types: [NSPasteboard.PasteboardType] = []
+        if pngData != nil { types.append(.png) }
+        if plainText != nil { types.append(.string) }
+        if html != nil { types.append(.html) }
+        pasteboard.declareTypes(types, owner: nil)
+        if let pngData {
+            pasteboard.setData(pngData, forType: .png)
+        }
+        if let plainText {
+            pasteboard.setString(plainText, forType: .string)
+        }
+        if let html {
+            pasteboard.setString(html, forType: .html)
+        }
+    }
+
+    func makeCommandShiftVEvent(in window: NSWindow) throws -> NSEvent {
+        try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .shift],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "V",
+                charactersIgnoringModifiers: "v",
+                isARepeat: false,
+                keyCode: 9
+            )
+        )
+    }
+
+    func makeTestPNGData(width: Int, height: Int, color: (CGFloat, CGFloat, CGFloat)) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw NSError(domain: "SmartPasteIntegrationTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to create CGContext"])
+        }
+        ctx.setFillColor(red: color.0, green: color.1, blue: color.2, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let cgImage = ctx.makeImage() else {
+            throw NSError(domain: "SmartPasteIntegrationTests", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to make CGImage"])
+        }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            throw NSError(domain: "SmartPasteIntegrationTests", code: 4, userInfo: [NSLocalizedDescriptionKey: "Failed to create CGImageDestination"])
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw NSError(domain: "SmartPasteIntegrationTests", code: 5, userInfo: [NSLocalizedDescriptionKey: "Failed to finalize PNG"])
+        }
+        return data as Data
+    }
+
+    // MARK: - Ticket 01: Baseline Dual-Format Paste, Focus, Undo, Image Routing & IME Gating
+
+    func testDualFormatSmartPasteAndCommandShiftVWithNativeFocusAndUndo() throws {
+        let original = "#   Intro   ###\n\nBody\n"
+        let mounted = try mountDocument(markdown: original, filename: "dual-format.md")
+        defer { mounted.tearDown() }
+
+        let host = mounted.host
+        let window = mounted.window
+        let document = mounted.document
+        let pb = mounted.pasteboard
+
+        // Focus FlowTextView at the end of "Body"
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+        flowView.setSelectedRange(NSRange(location: (flowView.string as NSString).length, length: 0))
+
+        // 1. Dual-format semantic HTML + plainText via Cmd+V (multi-level list + table)
+        populatePasteboard(
+            pb,
+            plainText: "议程清单\n核心事项\n子项\n角色\t职责\n主持人\t控时",
+            html: """
+            <meta charset="utf-8">
+            <h2>议程清单</h2>
+            <ul>
+              <li><p><strong>核心事项</strong></p>
+                <ul><li><p>子项</p></li></ul>
+              </li>
+            </ul>
+            <table>
+              <thead><tr><th>角色</th><th>职责</th></tr></thead>
+              <tbody><tr><td>主持人</td><td>控时</td></tr></tbody>
+            </table>
+            <p>尾注：<a href="https://leaf.app">文档</a></p>
+            """
+        )
+
+        flowView.paste(nil)
+
+        XCTAssertEqual(host.tableBlockViews.count, 1)
+        XCTAssertTrue(document.session.blocks.contains { $0.kind == .heading(level: 2) && $0.plainText == "议程清单" })
+        XCTAssertTrue(document.session.blocks.contains {
+            $0.kind == .listItem(kind: .unordered, depth: 0) && $0.runs == [InlineRun(text: "核心事项", style: .bold)]
+        })
+        XCTAssertTrue(document.session.blocks.contains {
+            $0.kind == .listItem(kind: .unordered, depth: 1) && $0.plainText == "子项"
+        })
+        XCTAssertEqual(document.session.blocks.last?.runs, [
+            InlineRun(text: "尾注："),
+            InlineRun(text: "文档", linkDestination: "https://leaf.app")
+        ])
+        XCTAssertTrue(window.firstResponder === host.flowTextViews.last, "Native focus must land on the trailing FlowTextView after smart paste")
+        XCTAssertTrue(document.isDocumentEdited)
+
+        // Single Undo restores exact original Markdown (including untouched raw heading), clean state, and native focus
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertEqual(host.tableBlockViews.count, 0)
+        XCTAssertFalse(document.isDocumentEdited)
+        XCTAssertTrue(window.firstResponder is FlowTextView)
+
+        // 2. Release Notes Menlo/color HTML control via Cmd+V routes to Markdown heading + bold list
+        let flowAfterUndo = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowAfterUndo))
+        flowAfterUndo.setSelectedRange(NSRange(location: (flowAfterUndo.string as NSString).length, length: 0))
+
+        populatePasteboard(
+            pb,
+            plainText: "# Release Notes\n\n- **Fast**",
+            html: """
+            <div style="color:#d4d4d4;background:#1e1e1e;font-family:Menlo">
+              <div><span style="color:#569cd6"># Release Notes</span></div>
+              <div><span style="color:#d4d4d4">- </span><span style="color:#ce9178">**Fast**</span></div>
+            </div>
+            """
+        )
+        flowAfterUndo.paste(nil)
+
+        XCTAssertTrue(document.session.blocks.contains { $0.kind == .heading(level: 1) && $0.plainText == "Release Notes" })
+        XCTAssertTrue(document.session.blocks.contains {
+            $0.kind == .listItem(kind: .unordered, depth: 0) && $0.runs == [InlineRun(text: "Fast", style: .bold)]
+        })
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+
+        // 3. Explicit Cmd+Shift+V bypasses Markdown and HTML parsing, inserts literal plain text, keeps focus, and undoes in one step
+        let flowForPlain = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowForPlain))
+        flowForPlain.setSelectedRange(NSRange(location: (flowForPlain.string as NSString).length, length: 0))
+
+        populatePasteboard(
+            pb,
+            plainText: " **literal**\n# Not A Heading",
+            html: "<h1>Ignored HTML Heading</h1><p><strong>Ignored Bold</strong></p>"
+        )
+        let cmdShiftV = try makeCommandShiftVEvent(in: window)
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdShiftV))
+
+        XCTAssertEqual(document.session.blocks.count, 3)
+        XCTAssertEqual(document.session.blocks[1].kind, .paragraph)
+        XCTAssertEqual(document.session.blocks[1].runs, [InlineRun(text: "Body **literal**")])
+        XCTAssertEqual(document.session.blocks[2].kind, .paragraph)
+        XCTAssertEqual(document.session.blocks[2].runs, [InlineRun(text: "# Not A Heading")])
+        XCTAssertTrue(window.firstResponder is FlowTextView)
+        XCTAssertTrue(document.isDocumentEdited)
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+    }
+
+    func testImagePreviewAlongsideHTMLTextPreservesRichRoutingWhilePureImagePastesImageBlock() throws {
+        let original = "Start\n"
+        let mounted = try mountDocument(markdown: original, filename: "image-routing.md")
+        defer { mounted.tearDown() }
+
+        let host = mounted.host
+        let window = mounted.window
+        let document = mounted.document
+        let pb = mounted.pasteboard
+
+        let previewPNG = try makeTestPNGData(width: 48, height: 48, color: (0.15, 0.45, 0.75))
+
+        // 1. Image preview alongside HTML + plainText maintains rich HTML routing (no Image Heavy Block)
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+        flowView.setSelectedRange(NSRange(location: (flowView.string as NSString).length, length: 0))
+
+        populatePasteboard(
+            pb,
+            plainText: "Summary\n\nlet v = 1",
+            html: "<meta charset=\"utf-8\"><h2>Summary</h2><pre><code class=\"language-swift\">let v = 1</code></pre>",
+            pngData: previewPNG
+        )
+        flowView.paste(nil)
+
+        XCTAssertEqual(host.imageBlockViews.count, 0, "Preview PNG bundled with HTML/text must not hijack rich paste")
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+        XCTAssertEqual(host.codeBlockViews[0].language, "swift")
+        XCTAssertEqual(host.codeBlockViews[0].codeTextView.string, "let v = 1")
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(host.codeBlockViews.count, 0)
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+
+        // 2. Pure PNG image paste (no HTML, no plainText) continues routing to Image Heavy Block
+        let flowForImage = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowForImage))
+        flowForImage.setSelectedRange(NSRange(location: (flowForImage.string as NSString).length, length: 0))
+
+        populatePasteboard(pb, plainText: nil, html: nil, pngData: previewPNG)
+        flowForImage.paste(nil)
+
+        XCTAssertEqual(host.imageBlockViews.count, 1, "Pure PNG clipboard data must continue pasting as an Image Heavy Block")
+        XCTAssertTrue(document.isDocumentEdited)
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(host.imageBlockViews.count, 0)
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+    }
+
+    func testIMECompositionBlocksSmartPasteAndPlainTextPasteWithoutMutatingDocumentOrSelection() throws {
+        let original = "# Title\n\nAlpha Beta\n"
+        let mounted = try mountDocument(markdown: original, filename: "ime-paste-guard.md")
+        defer { mounted.tearDown() }
+
+        let host = mounted.host
+        let window = mounted.window
+        let document = mounted.document
+        let wc = mounted.windowController
+        let pb = mounted.pasteboard
+
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+        let alphaRange = (flowView.string as NSString).range(of: "Alpha")
+        flowView.setSelectedRange(NSRange(location: alphaRange.location + alphaRange.length, length: 0))
+
+        populatePasteboard(
+            pb,
+            plainText: "SHOULD NOT PASTE",
+            html: "<p><strong>SHOULD NOT PASTE</strong></p>"
+        )
+
+        // Start IME composition
+        flowView.setMarkedText(
+            "ni",
+            selectedRange: NSRange(location: 2, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(flowView.hasMarkedText())
+        XCTAssertTrue(document.session.isComposing)
+
+        let selectionDuringIME = document.session.selection
+        let markdownDuringIME = document.session.serializeMarkdown()
+
+        // Menu validation disables both Paste and Paste as Plain Text while composing
+        let pasteItem = NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let pastePlainItem = NSMenuItem(title: "Paste as Plain Text", action: #selector(NSTextView.pasteAsPlainText(_:)), keyEquivalent: "V")
+        XCTAssertFalse(wc.validateMenuItem(pasteItem))
+        XCTAssertFalse(wc.validateMenuItem(pastePlainItem))
+
+        // Attempt Cmd+V and Cmd+Shift+V during IME composition -> document and selection remain completely untouched
+        flowView.paste(nil)
+        host.paste(nil)
+        flowView.pasteAsPlainText(nil)
+        let cmdShiftV = try makeCommandShiftVEvent(in: window)
+        _ = host.performKeyEquivalent(with: cmdShiftV)
+
+        XCTAssertEqual(document.session.serializeMarkdown(), markdownDuringIME)
+        XCTAssertEqual(document.session.selection, selectionDuringIME)
+        XCTAssertTrue(flowView.hasMarkedText())
+        XCTAssertFalse(document.isDocumentEdited)
+        XCTAssertFalse(document.session.canUndo)
+
+        // End IME composition cleanly and verify paste works normally afterward
+        flowView.setMarkedText(
+            "",
+            selectedRange: NSRange(location: 0, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertFalse(flowView.hasMarkedText())
+        XCTAssertFalse(document.session.isComposing)
+
+        XCTAssertTrue(wc.validateMenuItem(pasteItem))
+        flowView.paste(nil)
+        XCTAssertTrue(document.session.serializeMarkdown().contains("**SHOULD NOT PASTE**"))
+        XCTAssertTrue(document.isDocumentEdited)
+    }
+}

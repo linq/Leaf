@@ -50,6 +50,7 @@
 		A10000260000000000000001 /* WritingModesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000260000000000000001 /* WritingModesTests.swift */; };
 		A100002A0000000000000001 /* FrontMatterPanelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002A0000000000000001 /* FrontMatterPanelTests.swift */; };
 		A100002D0000000000000001 /* UnusedAssetCleanupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002D0000000000000001 /* UnusedAssetCleanupTests.swift */; };
+		A10000340000000000000001 /* SmartPasteIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000340000000000000001 /* SmartPasteIntegrationTests.swift */; };
 		A10000090000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000030000000000000001 /* LeafCore */; };
 		A10000300000000000000001 /* PreviewProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000300000000000000001 /* PreviewProvider.swift */; };
 		A10000310000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000040000000000000001 /* LeafCore */; };
@@ -131,6 +132,7 @@
 		A20000260000000000000001 /* WritingModesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WritingModesTests.swift; sourceTree = "<group>"; };
 		A200002A0000000000000001 /* FrontMatterPanelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrontMatterPanelTests.swift; sourceTree = "<group>"; };
 		A200002D0000000000000001 /* UnusedAssetCleanupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnusedAssetCleanupTests.swift; sourceTree = "<group>"; };
+		A20000340000000000000001 /* SmartPasteIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmartPasteIntegrationTests.swift; sourceTree = "<group>"; };
 		A20000300000000000000001 /* PreviewProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewProvider.swift; sourceTree = "<group>"; };
 		A20000310000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000320000000000000001 /* LeafQuickLook.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LeafQuickLook.entitlements; sourceTree = "<group>"; };
@@ -230,6 +232,7 @@
 				A20000260000000000000001 /* WritingModesTests.swift */,
 				A200002A0000000000000001 /* FrontMatterPanelTests.swift */,
 				A200002D0000000000000001 /* UnusedAssetCleanupTests.swift */,
+				A20000340000000000000001 /* SmartPasteIntegrationTests.swift */,
 			);
 			path = LeafTests;
 			sourceTree = "<group>";
@@ -443,6 +446,7 @@
 				A10000260000000000000001 /* WritingModesTests.swift in Sources */,
 				A100002A0000000000000001 /* FrontMatterPanelTests.swift in Sources */,
 				A100002D0000000000000001 /* UnusedAssetCleanupTests.swift in Sources */,
+				A10000340000000000000001 /* SmartPasteIntegrationTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

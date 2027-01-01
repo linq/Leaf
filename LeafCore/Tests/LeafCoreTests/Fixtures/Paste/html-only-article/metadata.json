@@ -1,0 +1,7 @@
+{
+  "id": "html-only-article",
+  "source": "Web Browser (HTML-Only)",
+  "copyAction": "html-only",
+  "description": "Clipboard containing only public.html (no public.utf8-plain-text) with headings, inline styles, nested lists, and blockquote.",
+  "reviewNote": "input.txt is intentionally absent to verify single-format HTML-only paste."
+}

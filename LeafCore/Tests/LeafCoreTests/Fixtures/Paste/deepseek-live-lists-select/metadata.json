@@ -1,0 +1,8 @@
+{
+  "id": "deepseek-live-lists-select",
+  "source": "DeepSeek Web",
+  "copyAction": "select",
+  "description": "DeepSeek multi-level headings, nested unordered lists, inline bold/links, and 4-column table copied via mouse selection (dual-format HTML + plain text).",
+  "pairWith": "deepseek-live-lists-button",
+  "reviewNote": "Human-reviewed against sanitized offline DeepSeek capture. Must match deepseek-live-lists-button semantically across headings, list nesting, inline styles, links, table, and save/reload."
+}

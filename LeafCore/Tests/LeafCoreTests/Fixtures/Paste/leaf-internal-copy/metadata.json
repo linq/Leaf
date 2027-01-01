@@ -1,0 +1,7 @@
+{
+  "id": "leaf-internal-copy",
+  "source": "Leaf",
+  "copyAction": "copy",
+  "description": "Dual-format clipboard exported by Leaf copySelection containing heading, formatted paragraph, task item, aligned table with inline code, and Swift code block.",
+  "reviewNote": "Human-reviewed Leaf internal copy baseline."
+}

@@ -1,0 +1,7 @@
+{
+  "id": "release-notes-menlo-control",
+  "source": "Code Editor (Menlo/Color HTML Control)",
+  "copyAction": "select",
+  "description": "Syntax-colored Menlo HTML wrapper without white-space:pre paired with Markdown plain text. Existing Markdown paste routing control sample.",
+  "reviewNote": "Must keep routing to Markdown parsing: H1 'Release Notes' and unordered list item with bold 'Fast'."
+}

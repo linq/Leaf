@@ -1,0 +1,7 @@
+{
+  "id": "web-table-aligned",
+  "source": "Web Page (Table)",
+  "copyAction": "select",
+  "description": "HTML table with left/center/right column alignments, bold/code/link inline runs in cells, and a ragged trailing row padded to full column count.",
+  "reviewNote": "Verifies table structure, alignments, inline runs inside cells, and ragged-row padding."
+}
