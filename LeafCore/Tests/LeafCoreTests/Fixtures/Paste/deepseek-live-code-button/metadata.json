@@ -1,0 +1,8 @@
+{
+  "id": "deepseek-live-code-button",
+  "source": "DeepSeek Web",
+  "copyAction": "button",
+  "description": "DeepSeek mixed answer with intro, H2, 44-line Python code block, explanation, and 4-column comparison table copied via the web Copy button (plain text Markdown only, no HTML).",
+  "pairWith": "deepseek-live-code-select",
+  "reviewNote": "Human-reviewed against sanitized offline DeepSeek capture. Missing input.html reflects real button-copy behavior."
+}

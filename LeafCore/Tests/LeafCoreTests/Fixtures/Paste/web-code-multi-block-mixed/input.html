@@ -1,0 +1,58 @@
+<meta charset="utf-8">
+<div class="ai-answer">
+  <h2>部署步骤</h2>
+  <p>先准备脚本，再建表，最后执行。</p>
+  <div class="md-code-block">
+    <div class="md-code-block-banner">
+      <span>Python</span>
+      <span role="button">复制</span>
+      <span role="button">运行</span>
+    </div>
+    <pre><code>def greet(name):
+    if not name:
+        return "hi"
+
+    return f"hello {name}"</code></pre>
+  </div>
+  <p>注意事项：</p>
+  <ul>
+    <li>保留缩进
+      <ul>
+        <li>保留空行</li>
+      </ul>
+    </li>
+  </ul>
+  <blockquote><p>请勿在生产库直接覆盖旧表。</p></blockquote>
+  <div class="code-wrapper">
+    <header>
+      <span>SQL</span>
+      <button type="button">Copy code</button>
+    </header>
+    <pre><code class="language-sql">SELECT id, name
+FROM users
+WHERE active = 1;</code></pre>
+  </div>
+  <table>
+    <thead><tr><th>阶段</th><th>命令</th></tr></thead>
+    <tbody><tr><td>准备</td><td><code>bash run.sh</code></td></tr></tbody>
+  </table>
+  <pre>
+    <div class="rounded-md">
+      <div class="flex items-center justify-between">
+        <span>bash</span>
+        <div role="button">Copy</div>
+      </div>
+      <div><code>#!/usr/bin/env bash
+set -euo pipefail
+
+echo "done"</code></div>
+    </div>
+  </pre>
+  <div class="code-card">
+    <div class="toolbar">
+      <span class="copy-btn">Copy</span>
+    </div>
+    <pre><code>plain_output_line_1
+  plain_output_line_2</code></pre>
+  </div>
+</div>
