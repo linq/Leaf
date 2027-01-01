@@ -1,0 +1,96 @@
+{
+  "blocks": [
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "下面是完整实现与三种方案对比。" }
+      ]
+    },
+    {
+      "kind": "heading",
+      "level": 2,
+      "runs": [
+        { "text": "实现代码" }
+      ]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "python",
+      "code": "import csv\nfrom collections import defaultdict\n\n\ndef csv_column_means(path, columns, encoding=\"utf-8\"):\n    \"\"\"\n    读取 CSV 文件，按指定列统计平均值。\n\n    参数:\n        path:    CSV 文件路径\n        columns: 需要统计平均值的列名列表，如 [\"score\", \"duration\"]\n        encoding: 文件编码，默认 utf-8\n\n    返回:\n        dict: {列名: 平均值}，无法解析为数值的单元格会被跳过；\n              若某列没有任何有效数值，值为 None\n    \"\"\"\n    sums = defaultdict(float)\n    counts = defaultdict(int)\n\n    with open(path, newline=\"\", encoding=encoding) as f:\n        reader = csv.DictReader(f)\n        missing = set(columns) - set(reader.fieldnames or [])\n        if missing:\n            raise KeyError(f\"CSV 中不存在这些列: {sorted(missing)}\")\n\n        for row in reader:\n            for col in columns:\n                raw = (row.get(col) or \"\").strip()\n                if not raw:\n                    continue\n                try:\n                    sums[col] += float(raw)\n                    counts[col] += 1\n                except ValueError:\n                    continue  # 非数值单元格跳过\n\n    return {col: (sums[col] / counts[col] if counts[col] else None) for col in columns}\n\n\nif __name__ == \"__main__\":\n    result = csv_column_means(\"data.csv\", [\"score\", \"duration\"])\n    for name, avg in result.items():\n        print(f\"{name}: {avg}\")"
+    },
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "要点说明：" },
+        { "text": "csv_column_means", "styles": ["code"] },
+        { "text": " 的 " },
+        { "text": "columns", "styles": ["code"] },
+        { "text": " 参数支持多列一次统计；" },
+        { "text": "csv.DictReader", "styles": ["code"] },
+        { "text": " 按表头取列，避免列序变化出错；空值与非法数值会被跳过而不是抛异常，保证脏数据不中断统计。" }
+      ]
+    },
+    {
+      "kind": "heading",
+      "level": 2,
+      "runs": [
+        { "text": "三种做法对比" }
+      ]
+    },
+    {
+      "kind": "table",
+      "alignments": ["left", "left", "left", "left"],
+      "headers": [
+        [{ "text": "维度" }],
+        [{ "text": "csv", "styles": ["code"] }, { "text": " 模块（标准库）" }],
+        [{ "text": "pandas", "styles": ["code"] }],
+        [{ "text": "polars", "styles": ["code"] }]
+      ],
+      "rows": [
+        [
+          [{ "text": "依赖与安装" }],
+          [{ "text": "无需安装，标准库自带" }],
+          [{ "text": "需 " }, { "text": "pip install pandas", "styles": ["code"] }, { "text": "，体积较大" }],
+          [{ "text": "需 " }, { "text": "pip install polars", "styles": ["code"] }, { "text": "，二进制体积较小" }]
+        ],
+        [
+          [{ "text": "典型写法" }],
+          [{ "text": "手动循环累加 " }, { "text": "sums", "styles": ["code"] }, { "text": "/" }, { "text": "counts", "styles": ["code"] }],
+          [{ "text": "df[cols].mean()", "styles": ["code"] }, { "text": " 一行完成" }],
+          [{ "text": "df.select(pl.col(cols).mean())", "styles": ["code"] }]
+        ],
+        [
+          [{ "text": "内存与性能" }],
+          [{ "text": "逐行流式处理，内存占用最低，但纯 Python 循环速度最慢" }],
+          [{ "text": "全量载入内存，中等数据量下性能良好" }],
+          [{ "text": "列式存储 + 多线程，通常比 pandas 更快、内存更省" }]
+        ],
+        [
+          [{ "text": "脏数据处理" }],
+          [{ "text": "需自己 try/except 跳过非法值" }],
+          [{ "text": "自动转 " }, { "text": "NaN", "styles": ["code"] }, { "text": "，" }, { "text": "mean()", "styles": ["code"] }, { "text": " 默认忽略" }],
+          [{ "text": "自动转 " }, { "text": "null", "styles": ["code"] }, { "text": "，" }, { "text": "mean()", "styles": ["code"] }, { "text": " 默认忽略" }]
+        ],
+        [
+          [{ "text": "适用场景" }],
+          [{ "text": "超大文件流式统计、零依赖脚本、简单固定列" }],
+          [{ "text": "交互式分析、生态成熟、需要丰富 IO 与绘图衔接" }],
+          [{ "text": "大数据量 ETL、追求吞吐与低内存" }]
+        ]
+      ]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "选择建议：" },
+        { "text": "只要一个轻量脚本且不想引入依赖，用 ", "styles": ["bold"] },
+        { "text": "csv", "styles": ["bold", "code"] },
+        { "text": " 模块；需要探索性分析和丰富生态，选 ", "styles": ["bold"] },
+        { "text": "pandas", "styles": ["bold", "code"] },
+        { "text": "；数据量上亿行或在意性能，选 ", "styles": ["bold"] },
+        { "text": "polars", "styles": ["bold", "code"] },
+        { "text": "。" }
+      ]
+    }
+  ]
+}

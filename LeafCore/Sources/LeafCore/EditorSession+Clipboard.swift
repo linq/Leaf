@@ -277,7 +277,7 @@ extension EditorSession {
         if let cellSelection = activeTableCellSelection {
             let parsedBlocks = resolveSmartPasteBlocks(plainText: plainText, html: html)
             let runs = flattenBlocksToInlineRuns(parsedBlocks)
-            guard !runs.isEmpty || !cellSelection.isCollapsed else { return false }
+            guard !runs.isEmpty else { return false }
             return spliceRunsIntoTableCellUnrecorded(
                 blockID: cellSelection.blockID,
                 coordinate: cellSelection.coordinate,
@@ -299,7 +299,7 @@ extension EditorSession {
             } else {
                 rawText = ""
             }
-            guard !rawText.isEmpty || range.startOffset != range.endOffset else { return false }
+            guard !rawText.isEmpty else { return false }
             _ = replaceText(in: current, with: rawText)
             return true
         }
@@ -307,10 +307,6 @@ extension EditorSession {
         // 3. Flow Blocks, Heavy Blocks, or cross-block selection: parse into Blocks and splice.
         let pastedBlocks = resolveSmartPasteBlocks(plainText: plainText, html: html)
         guard !pastedBlocks.isEmpty else {
-            if let current = selection, !current.isCollapsed {
-                _ = replaceText(in: current, with: "")
-                return true
-            }
             return false
         }
         return spliceParsedBlocksUnrecorded(pastedBlocks)
