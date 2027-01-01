@@ -385,6 +385,9 @@ internal struct ClipboardHTMLConverter: Sendable {
                     return true
                 }
             default:
+                if Self.isFormulaElement(el) {
+                    return true
+                }
                 if Self.applyInlineElement(el, to: InlineContext()) != InlineContext() {
                     return true
                 }
@@ -431,6 +434,19 @@ internal struct ClipboardHTMLConverter: Sendable {
             inlineContext: InlineContext,
             quoteDepth: Int
         ) {
+            if let formula = ClipboardHTMLConverter.extractFormula(from: el) {
+                if formula.isDisplay {
+                    flushPendingInline(quoteDepth: quoteDepth)
+                    appendBlock(
+                        kind: quoteDepth > 0 ? .blockquote(depth: min(6, quoteDepth)) : .paragraph,
+                        runs: [InlineRun(text: formula.text, style: inlineContext.style, linkDestination: inlineContext.linkDestination)]
+                    )
+                } else {
+                    appendInlineText(formula.text, context: inlineContext, preserveWhitespace: false, to: &pendingRuns)
+                }
+                return
+            }
+
             switch el.name {
             case "h1", "h2", "h3", "h4", "h5", "h6":
                 flushPendingInline(quoteDepth: quoteDepth)
@@ -537,6 +553,17 @@ internal struct ClipboardHTMLConverter: Sendable {
             for node in nodes {
                 if case .element(let el) = node, el.name == "br" {
                     flushLine()
+                    continue
+                }
+                if case .element(let el) = node,
+                   let formula = ClipboardHTMLConverter.extractFormula(from: el),
+                   formula.isDisplay {
+                    flushLine()
+                    let kind: BlockKind = quoteDepth > 0 ? .blockquote(depth: min(6, quoteDepth)) : .paragraph
+                    appendBlock(
+                        kind: kind,
+                        runs: [InlineRun(text: formula.text, style: inlineContext.style, linkDestination: inlineContext.linkDestination)]
+                    )
                     continue
                 }
                 collectInlineRuns(from: [node], context: inlineContext, into: &lineRuns)
@@ -852,6 +879,10 @@ internal struct ClipboardHTMLConverter: Sendable {
                     )
 
                 case .element(let el):
+                    if let formula = ClipboardHTMLConverter.extractFormula(from: el) {
+                        appendInlineText(formula.text, context: context, preserveWhitespace: false, to: &runs)
+                        continue
+                    }
                     if el.name == "br" {
                         appendSingleSpace(context: context, to: &runs)
                         continue
@@ -1181,7 +1212,7 @@ internal struct ClipboardHTMLConverter: Sendable {
         case "trade": return "™"
         case "times": return "×"
         case "divide": return "÷"
-        default: return nil
+        default: return Self.decodeMathEntity(entity)
         }
     }
 

@@ -1,0 +1,11 @@
+{
+  "blocks": [
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "公式", "styles": ["bold"] },
+        { "text": " $E=mc^2$" }
+      ]
+    }
+  ]
+}

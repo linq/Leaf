@@ -1,0 +1,7 @@
+{
+  "id": "formula-guards-prices-and-code",
+  "source": "Web Page (Prices, Escaped Dollars, Unclosed Delimiters, Code & Unsafe Tags)",
+  "copyAction": "select",
+  "description": "Counterexample fixture mixing prices ($5, $10 to $20), escaped dollars (\\$5 and \\$10), unclosed $x + 1, inline code (`$E=mc^2$`), code block shell vars ($HOME/$USER), safe links, and unsafe <script>/javascript: links.",
+  "reviewNote": "None of the guards trigger formula fallback; rich HTML formatting and safe links survive while scripts and javascript: URLs are stripped."
+}

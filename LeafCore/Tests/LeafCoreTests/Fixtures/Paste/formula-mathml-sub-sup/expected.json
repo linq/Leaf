@@ -1,0 +1,16 @@
+{
+  "blocks": [
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "数列第 x_i 项满足 a_(i + 1)^2 = x_i。" }
+      ]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [
+        { "text": "A = P(1 + r/k)^(k * t)" }
+      ]
+    }
+  ]
+}

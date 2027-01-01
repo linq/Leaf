@@ -653,4 +653,81 @@ final class SmartPasteIntegrationTests: XCTestCase {
         XCTAssertEqual(document.session.serializeMarkdown(), original)
         XCTAssertFalse(document.isDocumentEdited)
     }
+
+    // MARK: - Ticket 04: Formula Recovery (Cmd+V), Literal Plain Text (Cmd+Shift+V), and Code Block Guard
+
+    func testFormulaRecoveryCommandVCommandShiftVAndCodeBlockLiteralPaste() throws {
+        let original = "Intro\n\n```python\nx = 1\n```\n"
+        let mounted = try mountDocument(markdown: original, filename: "formula-smart-paste.md")
+        defer { mounted.tearDown() }
+
+        let host = mounted.host
+        let window = mounted.window
+        let document = mounted.document
+        let pb = mounted.pasteboard
+
+        let formulaHTML = "<p><strong>公式</strong></p>"
+        let formulaPlain = "**公式** $E=mc^2$"
+
+        // 1. Normal Cmd+V in prose recovers missing `$E=mc^2$` while keeping "公式" bold
+        let flowView = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowView))
+        flowView.setSelectedRange(NSRange(location: 0, length: (flowView.string as NSString).length))
+
+        populatePasteboard(pb, plainText: formulaPlain, html: formulaHTML)
+        flowView.paste(nil)
+
+        XCTAssertEqual(document.session.blocks[0].kind, .paragraph)
+        XCTAssertEqual(
+            document.session.blocks[0].runs,
+            [
+                InlineRun(text: "公式", style: .bold),
+                InlineRun(text: " $E=mc^2$")
+            ]
+        )
+        XCTAssertEqual(host.codeBlockViews.count, 1, "Formula must remain editable text, not a new Heavy Block")
+        XCTAssertTrue(document.isDocumentEdited)
+
+        // Single Undo restores original document cleanly
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+
+        // 2. Cmd+Shift+V bypasses HTML and Markdown parsing and inserts literal plain text
+        let flowForPlain = try XCTUnwrap(host.flowTextViews.first)
+        XCTAssertTrue(window.makeFirstResponder(flowForPlain))
+        flowForPlain.setSelectedRange(NSRange(location: 0, length: (flowForPlain.string as NSString).length))
+
+        populatePasteboard(pb, plainText: formulaPlain, html: formulaHTML)
+        let cmdShiftV = try makeCommandShiftVEvent(in: window)
+        XCTAssertTrue(host.performKeyEquivalent(with: cmdShiftV))
+
+        XCTAssertEqual(document.session.blocks[0].kind, .paragraph)
+        XCTAssertEqual(document.session.blocks[0].runs, [InlineRun(text: formulaPlain)])
+        XCTAssertTrue(document.isDocumentEdited)
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+
+        // 3. Pasting inside a Code Block inserts literal text without transforming formulas
+        let codeBlockView = try XCTUnwrap(host.codeBlockViews.first)
+        let codeTextView = codeBlockView.codeTextView
+        XCTAssertTrue(window.makeFirstResponder(codeTextView))
+        codeTextView.setSelectedRange(NSRange(location: (codeTextView.string as NSString).length, length: 0))
+
+        let katexHTML = """
+        <p><span class="katex"><span class="katex-mathml"><math><semantics><mrow><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">E = mc^2</annotation></semantics></math></span><span class="katex-html">E=mc2</span></span></p>
+        """
+        populatePasteboard(pb, plainText: "\nexpr = \"**公式** $E=mc^2$\"", html: katexHTML)
+        codeTextView.paste(nil)
+
+        XCTAssertEqual(host.codeBlockViews.count, 1)
+        XCTAssertEqual(host.codeBlockViews[0].codeTextView.string, "x = 1\nexpr = \"**公式** $E=mc^2$\"")
+        XCTAssertTrue(document.isDocumentEdited)
+
+        XCTAssertTrue(host.performUndo())
+        XCTAssertEqual(document.session.serializeMarkdown(), original)
+        XCTAssertFalse(document.isDocumentEdited)
+    }
 }
