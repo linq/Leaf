@@ -52,6 +52,143 @@ public struct OutlineNode: Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
+/// A live heading entry paired with its unique document-order Markdown anchor.
+public struct HeadingAnchor: Identifiable, Equatable, Hashable, Sendable {
+    public let id: BlockID
+    public var blockID: BlockID { id }
+    /// 0-based index of this heading in `DocumentOutline.items`.
+    public let outlineIndex: Int
+    /// Heading level (1...6).
+    public let level: Int
+    /// Rendered plain-text heading title (without Markdown syntax markers).
+    public let title: String
+    /// 0-based visual nesting depth derived from the heading hierarchy.
+    public let depth: Int
+    /// Unique normalized anchor slug without leading `#` (e.g. `"概述-1"`).
+    public let anchor: String
+
+    /// Link destination fragment including leading `#` (e.g. `"#概述-1"`).
+    public var fragment: String { "#\(anchor)" }
+
+    public init(
+        id: BlockID,
+        outlineIndex: Int,
+        level: Int,
+        title: String,
+        depth: Int = 0,
+        anchor: String
+    ) {
+        self.id = id
+        self.outlineIndex = outlineIndex
+        self.level = level
+        self.title = title
+        self.depth = depth
+        self.anchor = anchor
+    }
+
+    internal init(item: OutlineItem, outlineIndex: Int, anchor: String) {
+        self.init(
+            id: item.id,
+            outlineIndex: outlineIndex,
+            level: item.level,
+            title: item.title,
+            depth: item.depth,
+            anchor: anchor
+        )
+    }
+
+    /// Performs a single pass of percent-decoding over UTF-8 bytes so `%2520` becomes `%20`
+    /// (never double-decoded) and stray literal `%` characters remain intact.
+    public static func singlePercentDecode(_ input: String) -> String {
+        let bytes = Array(input.utf8)
+        var output: [UInt8] = []
+        output.reserveCapacity(bytes.count)
+
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25,
+               i + 2 < bytes.count,
+               hexValue(bytes[i + 1]) != nil,
+               hexValue(bytes[i + 2]) != nil {
+                let runStart = i
+                var decodedRun: [UInt8] = []
+                while i + 2 < bytes.count,
+                      bytes[i] == 0x25,
+                      let hi = hexValue(bytes[i + 1]),
+                      let lo = hexValue(bytes[i + 2]) {
+                    decodedRun.append((hi << 4) | lo)
+                    i += 3
+                }
+                if String(bytes: decodedRun, encoding: .utf8) != nil {
+                    output.append(contentsOf: decodedRun)
+                } else {
+                    output.append(contentsOf: bytes[runStart..<i])
+                }
+            } else {
+                output.append(bytes[i])
+                i += 1
+            }
+        }
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    private static func hexValue(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+}
+
+/// Resolved heading target returned when matching a decoded Markdown fragment against a live Outline.
+public struct HeadingNavigationTarget: Equatable, Hashable, Sendable {
+    public let blockID: BlockID
+    /// 0-based index of this heading in `DocumentOutline.items`.
+    public let outlineIndex: Int
+    /// Heading level (1...6).
+    public let level: Int
+    /// Rendered plain-text heading title (without Markdown syntax markers).
+    public let title: String
+    /// Generated unique anchor slug without leading `#`, or `nil` when matched on a punctuation-only title.
+    public let anchor: String?
+    /// Live UTF-16 character offset in `sourceText` when resolved in Source Mode.
+    public let sourceUTF16Offset: Int?
+
+    public init(
+        blockID: BlockID,
+        outlineIndex: Int,
+        level: Int,
+        title: String,
+        anchor: String?,
+        sourceUTF16Offset: Int? = nil
+    ) {
+        self.blockID = blockID
+        self.outlineIndex = outlineIndex
+        self.level = level
+        self.title = title
+        self.anchor = anchor
+        self.sourceUTF16Offset = sourceUTF16Offset
+    }
+
+    internal init(
+        item: OutlineItem,
+        outlineIndex: Int,
+        anchor: String?,
+        sourceUTF16Offset: Int?
+    ) {
+        self.init(
+            blockID: item.id,
+            outlineIndex: outlineIndex,
+            level: item.level,
+            title: item.title,
+            anchor: anchor,
+            sourceUTF16Offset: sourceUTF16Offset
+        )
+    }
+}
+
 /// Live heading hierarchy derived from a Document's H1–H6 heading Blocks.
 public struct DocumentOutline: Equatable, Sendable {
     /// Flat document-order list of headings with computed nesting depth and parent links.
@@ -152,6 +289,85 @@ public struct DocumentOutline: Equatable, Sendable {
         }
         return active
     }
+
+    /// Computes document-order heading anchors from visible titles, skipping headings whose
+    /// normalized anchor is empty and disambiguating collisions with `-1`, `-2`, ... suffixes.
+    public var headingAnchors: [HeadingAnchor] {
+        var result: [HeadingAnchor] = []
+        result.reserveCapacity(items.count)
+        var usedAnchors: Set<String> = []
+        usedAnchors.reserveCapacity(items.count)
+
+        for (outlineIndex, item) in items.enumerated() {
+            let base = Self.normalizedHeadingAnchorBase(for: item.title)
+            guard !base.isEmpty else { continue }
+
+            var unique = base
+            if usedAnchors.contains(unique) {
+                var suffix = 1
+                while usedAnchors.contains("\(base)-\(suffix)") {
+                    suffix += 1
+                }
+                unique = "\(base)-\(suffix)"
+            }
+            usedAnchors.insert(unique)
+
+            result.append(
+                HeadingAnchor(item: item, outlineIndex: outlineIndex, anchor: unique)
+            )
+        }
+        return result
+    }
+
+    internal static func normalizedHeadingAnchorBase(for title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let normalized = trimmed.precomposedStringWithCanonicalMapping.lowercased()
+
+        var scalars: [Unicode.Scalar] = []
+        scalars.reserveCapacity(normalized.unicodeScalars.count)
+
+        for scalar in normalized.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                scalars.append("-")
+                continue
+            }
+            if scalar == "-" || scalar == "_" {
+                scalars.append(scalar)
+                continue
+            }
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+                 .decimalNumber, .letterNumber, .otherNumber,
+                 .nonspacingMark, .spacingMark, .enclosingMark:
+                scalars.append(scalar)
+            default:
+                break
+            }
+        }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
+    internal func resolveHeading(
+        forFragment fragment: String
+    ) -> (item: OutlineItem, outlineIndex: Int, anchor: String?)? {
+        let canonicalFragment = fragment.precomposedStringWithCanonicalMapping
+        guard !canonicalFragment.isEmpty else { return nil }
+
+        let anchors = headingAnchors
+        if let exact = anchors.first(where: { $0.anchor == canonicalFragment }) {
+            return (items[exact.outlineIndex], exact.outlineIndex, exact.anchor)
+        }
+
+        let loweredFragment = canonicalFragment.lowercased()
+        for (index, item) in items.enumerated() where !item.title.isEmpty {
+            if item.title.precomposedStringWithCanonicalMapping.lowercased() == loweredFragment {
+                let matchedAnchor = anchors.first(where: { $0.outlineIndex == index })?.anchor
+                return (item, index, matchedAnchor)
+            }
+        }
+        return nil
+    }
 }
 
 extension EditorSession {
@@ -163,6 +379,39 @@ extension EditorSession {
             return resolvedSourceOutlineCache().outline
         }
         return DocumentOutline.build(from: storedBlocks.map(\.block))
+    }
+
+    /// Live document-order heading anchors derived from `outline`, skipping empty-anchor headings.
+    public var headingAnchors: [HeadingAnchor] {
+        outline.headingAnchors
+    }
+
+    /// Resolves a single-decoded heading fragment (without leading `#`) against the live `outline`.
+    /// First matches exact generated anchors, then falls back to case-insensitive full visible title
+    /// matching (first match in document order). Never performs fuzzy matching.
+    public func resolveHeading(forFragment fragment: String) -> HeadingNavigationTarget? {
+        let liveOutline = outline
+        guard let resolved = liveOutline.resolveHeading(forFragment: fragment) else {
+            return nil
+        }
+        let sourceOffset = mode == .source
+            ? sourceHeadingUTF16Offset(atOutlineIndex: resolved.outlineIndex)
+            : nil
+        return HeadingNavigationTarget(
+            item: resolved.item,
+            outlineIndex: resolved.outlineIndex,
+            anchor: resolved.anchor,
+            sourceUTF16Offset: sourceOffset
+        )
+    }
+
+    /// Resolves a raw Markdown heading fragment (with or without a single leading `#`, optionally
+    /// percent-encoded) by performing one pass of percent decoding and matching against the live `outline`.
+    public func resolveHeading(forRawFragment rawFragment: String) -> HeadingNavigationTarget? {
+        let stripped = rawFragment.hasPrefix("#") ? String(rawFragment.dropFirst()) : rawFragment
+        let decoded = HeadingAnchor.singlePercentDecode(stripped)
+        guard !decoded.isEmpty else { return nil }
+        return resolveHeading(forFragment: decoded)
     }
 
     /// Places a collapsed caret at the start of the target heading Block and returns the target position.

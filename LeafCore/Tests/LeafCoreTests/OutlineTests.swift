@@ -271,4 +271,207 @@ struct OutlineTests {
             ) == beforeIDs[2]
         )
     }
+
+    @Test("generates normalized document-order heading anchors with collision suffixes and skips empty slugs")
+    func headingAnchorGenerationNormalizationAndCollisions() {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        // Use NFD e + combining acute in "Cafe\u{0301}" and a combining mark in Devanagari "हिन्दी"
+        let markdown = """
+        # !!!
+
+        #   **Hello** `World_1` - Test!
+
+        ## Cafe\u{0301} & हिन्दी: 2027?
+
+        ## 概述
+
+        ## 概述
+
+        ## 概述-1
+
+        ## 概述
+
+        ### foo-1
+
+        ### foo
+
+        ### foo
+        """ + "\n"
+
+        session.load(markdown: markdown)
+        let outline = session.outline
+        #expect(outline.items.count == 10)
+
+        let anchors = session.headingAnchors
+        // `# !!!` generates an empty anchor and is skipped, while subsequent outlineIndex values remain accurate.
+        #expect(anchors.count == 9)
+        #expect(anchors.map(\.outlineIndex) == [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        #expect(anchors.map(\.id) == Array(outline.items.dropFirst().map(\.id)))
+        #expect(anchors.map(\.level) == [1, 2, 2, 2, 2, 2, 3, 3, 3])
+        #expect(anchors.map(\.title) == [
+            "Hello World_1 - Test!",
+            "Cafe\u{0301} & हिन्दी: 2027?",
+            "概述",
+            "概述",
+            "概述-1",
+            "概述",
+            "foo-1",
+            "foo",
+            "foo"
+        ])
+        #expect(anchors.map(\.anchor) == [
+            "hello-world_1---test",
+            "caf\u{00E9}--हिन्दी-2027",
+            "概述",
+            "概述-1",
+            "概述-1-1",
+            "概述-2",
+            "foo-1",
+            "foo",
+            "foo-2"
+        ])
+        #expect(anchors.map(\.fragment) == [
+            "#hello-world_1---test",
+            "#caf\u{00E9}--हिन्दी-2027",
+            "#概述",
+            "#概述-1",
+            "#概述-1-1",
+            "#概述-2",
+            "#foo-1",
+            "#foo",
+            "#foo-2"
+        ])
+        // NFC normalization ensures the Café anchor stores precomposed é (U+00E9), not decomposed e + U+0301.
+        #expect(Array(anchors[1].anchor.unicodeScalars).contains("\u{00E9}"))
+        #expect(!Array(anchors[1].anchor.unicodeScalars).contains("\u{0301}"))
+    }
+
+    @Test("resolves fragments by exact anchor then case-insensitive title across edits, Undo/Redo, and Source Mode without dirtying state")
+    func headingFragmentResolutionAcrossEditsUndoAndModes() {
+        let session = EditorSession(assetStore: InMemoryAssetStore())
+        let markdown = """
+        # !!!
+
+        # Chapter **One**
+
+        ## Section `1.1`
+
+        ## Café
+
+        ## 概述
+
+        ## 概述
+
+        ## 概述-1
+
+        ## Dupe Title
+
+        ## Dupe Title
+        """ + "\n"
+
+        session.load(markdown: markdown)
+        let items = session.outline.items
+        #expect(items.count == 9)
+
+        // 1. Exact anchor matches (including inline-formatted headings, collision suffixes, and NFD->NFC canonical equivalence).
+        let chapterMatch = session.resolveHeading(forFragment: "chapter-one")
+        #expect(chapterMatch?.blockID == items[1].id)
+        #expect(chapterMatch?.outlineIndex == 1)
+        #expect(chapterMatch?.anchor == "chapter-one")
+
+        let sectionMatch = session.resolveHeading(forFragment: "section-11")
+        #expect(sectionMatch?.blockID == items[2].id)
+
+        // NFD incoming fragment matches NFC heading anchor.
+        let cafeMatch = session.resolveHeading(forFragment: "cafe\u{0301}")
+        #expect(cafeMatch?.blockID == items[3].id)
+        #expect(cafeMatch?.anchor == "caf\u{00E9}")
+
+        #expect(session.resolveHeading(forFragment: "概述")?.blockID == items[4].id)
+        #expect(session.resolveHeading(forFragment: "概述-1")?.blockID == items[5].id)
+        #expect(session.resolveHeading(forFragment: "概述-1-1")?.blockID == items[6].id)
+
+        // 1b. Raw percent-encoded fragments perform a single decode pass (never double-decoding %2520).
+        #expect(session.resolveHeading(forRawFragment: "#%E6%A6%82%E8%BF%B0-1")?.blockID == items[5].id)
+        #expect(session.resolveHeading(forRawFragment: "%E6%A6%82%E8%BF%B0-1-1")?.blockID == items[6].id)
+        #expect(session.resolveHeading(forRawFragment: "#Section%201.1")?.blockID == items[2].id)
+        #expect(session.resolveHeading(forRawFragment: "#Section%25201.1") == nil)
+        #expect(session.resolveHeading(forRawFragment: "#") == nil)
+
+        // 2. Fallback to case-insensitive full visible title match; duplicates pick the first heading.
+        #expect(session.resolveHeading(forFragment: "CHAPTER ONE")?.blockID == items[1].id)
+        #expect(session.resolveHeading(forFragment: "section 1.1")?.blockID == items[2].id)
+        #expect(session.resolveHeading(forFragment: "dupe title")?.blockID == items[7].id)
+        #expect(session.resolveHeading(forFragment: "dupe-title-1")?.blockID == items[8].id)
+
+        // 3. No fuzzy matches; empty or partial fragments return nil.
+        #expect(session.resolveHeading(forFragment: "") == nil)
+        #expect(session.resolveHeading(forFragment: "   ") == nil)
+        #expect(session.resolveHeading(forFragment: "Chapter") == nil)
+        #expect(session.resolveHeading(forFragment: "概述-2") == nil)
+        #expect(session.resolveHeading(forFragment: "missing") == nil)
+
+        // Navigating to a resolved heading moves selection without dirtying blocks or pushing undo.
+        let resolvedPos = session.navigateToOutlineItem(blockID: items[5].id)
+        #expect(resolvedPos == DocumentPosition(blockID: items[5].id, utf16Offset: 0))
+        #expect(session.hasDirtyBlocks == false)
+        #expect(session.canUndo == false)
+
+        // 4. Live heading rename in Rendered Mode updates resolution; Undo and Redo stay consistent.
+        let chapterID = items[1].id
+        _ = session.replaceText(
+            in: DocumentSelection(
+                anchor: DocumentPosition(blockID: chapterID, utf16Offset: 0),
+                focus: DocumentPosition(blockID: chapterID, utf16Offset: 11)
+            ),
+            with: "Renamed Intro"
+        )
+        #expect(session.resolveHeading(forFragment: "chapter-one") == nil)
+        #expect(session.resolveHeading(forFragment: "renamed-intro")?.blockID == chapterID)
+
+        #expect(session.undo() == true)
+        #expect(session.resolveHeading(forFragment: "renamed-intro") == nil)
+        #expect(session.resolveHeading(forFragment: "chapter-one")?.blockID == chapterID)
+
+        #expect(session.redo() == true)
+        #expect(session.resolveHeading(forFragment: "renamed-intro")?.blockID == chapterID)
+
+        // 5. Source Mode live unsaved edits update anchor resolution and return accurate UTF-16 offsets
+        //    even after an empty-anchor heading (`# !!!`).
+        session.setMode(.source)
+        let updatedSource = """
+        # !!!
+
+        # Live Source Heading
+
+        Paragraph.
+
+        ## 概述
+
+        ## 概述
+        """ + "\n"
+        _ = session.updateSourceText(updatedSource)
+
+        #expect(session.resolveHeading(forFragment: "renamed-intro") == nil)
+        let liveMatch = session.resolveHeading(forFragment: "live-source-heading")
+        #expect(liveMatch != nil)
+        #expect(liveMatch?.outlineIndex == 1)
+        let expectedLiveOffset = (updatedSource as NSString).range(of: "# Live Source Heading").location
+        #expect(liveMatch?.sourceUTF16Offset == expectedLiveOffset)
+
+        let secondOverviewMatch = session.resolveHeading(forFragment: "概述-1")
+        #expect(secondOverviewMatch?.outlineIndex == 3)
+        let secondOverviewOffset = (updatedSource as NSString).range(
+            of: "## 概述",
+            options: .backwards
+        ).location
+        #expect(secondOverviewMatch?.sourceUTF16Offset == secondOverviewOffset)
+
+        // 6. Returning to Rendered Mode reflects the edited Source Mode headings cleanly.
+        session.setMode(.rendered)
+        let renderedLive = session.resolveHeading(forFragment: "live-source-heading")
+        #expect(renderedLive != nil)
+        #expect(renderedLive?.title == "Live Source Heading")
+        #expect(session.navigateToOutlineItem(blockID: renderedLive!.blockID) == DocumentPosition(blockID: renderedLive!.blockID, utf16Offset: 0))
+    }
 }

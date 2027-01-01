@@ -5911,9 +5911,9 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertEqual(untitledRelative.resolvedTarget, .requiresSavedDocument(rawDestination: "guide.md"))
         XCTAssertNil(untitledRelative.resolvedURL)
 
-        // Fragment-only destinations stay classified as current-document (never external) and stay disabled until #02.
+        // Fragment-only destinations target the current document; non-empty fragments are navigable, lone '#' is not.
         let headingOnly = makeModel(destination: "#%E6%A6%82%E8%BF%B0", documentURL: nil)
-        XCTAssertFalse(headingOnly.canOpen)
+        XCTAssertTrue(headingOnly.canOpen)
         XCTAssertEqual(headingOnly.resolvedTarget, .currentDocument(fragment: "概述"))
 
         let loneHash = makeModel(destination: "#", documentURL: sourceURL)
@@ -6325,5 +6325,531 @@ final class LeafIntegrationTests: XCTestCase {
         XCTAssertFalse(outsideWC.isSidebarVisible)
 
         XCTAssertTrue(externalURLs.isEmpty)
+    }
+
+    func testCurrentDocumentHeadingNavigationFromProseAndTablePopoversIncludingUntitledDocument() throws {
+        let manager = NSDocumentController.shared
+        let untitled = try XCTUnwrap(try manager.openUntitledDocumentAndDisplay(true) as? LeafDocument)
+        defer { if manager.documents.contains(untitled) { untitled.close() } }
+
+        var lines: [String] = []
+        lines.append("[Intro](#intro) [EncodedSecond](#%E6%A6%82%E8%BF%B0-1) [Third](#概述-1-1) [Formatted](#section-11) [LoneHash](#) [Missing](#non-existent)")
+        lines.append("")
+        lines.append("| 章节 | 链接 |")
+        lines.append("| --- | --- |")
+        lines.append("| 第三项 | [表跳概述](#概述-1-1) |")
+        lines.append("| 缺失 | [表缺失](#no-such-heading) |")
+        for i in 1...14 {
+            lines.append("")
+            lines.append("Leading filler paragraph \(i) pushing target headings well below the initial viewport.")
+        }
+        lines.append("")
+        lines.append("## Intro")
+        for i in 1...10 {
+            lines.append("")
+            lines.append("Intro filler paragraph \(i).")
+        }
+        lines.append("")
+        lines.append("## Section `1.1`")
+        for i in 1...10 {
+            lines.append("")
+            lines.append("Section filler paragraph \(i).")
+        }
+        lines.append("")
+        lines.append("## 概述")
+        for i in 1...8 {
+            lines.append("")
+            lines.append("First overview filler paragraph \(i).")
+        }
+        lines.append("")
+        lines.append("## 概述")
+        for i in 1...8 {
+            lines.append("")
+            lines.append("Second overview filler paragraph \(i).")
+        }
+        lines.append("")
+        lines.append("## 概述-1")
+        for i in 1...8 {
+            lines.append("")
+            lines.append("Third overview filler paragraph \(i).")
+        }
+
+        untitled.session.load(markdown: lines.joined(separator: "\n") + "\n", documentURL: nil)
+        let wc = try XCTUnwrap(untitled.windowControllers.first as? LeafWindowController)
+        let window = try XCTUnwrap(wc.window)
+        window.setFrame(NSRect(x: 0, y: 0, width: 880, height: 500), display: true)
+        let host = wc.canvasHost
+        host.reduceMotionOverride = true
+        wc.reduceMotionOverride = true
+        host.reloadFromSession(caretPosition: nil, animated: false)
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+
+        var externalURLs: [URL] = []
+        host.urlOpener = { url in
+            externalURLs.append(url)
+            return true
+        }
+
+        let outlineItems = untitled.session.outline.items
+        XCTAssertEqual(outlineItems.map(\.title), ["Intro", "Section 1.1", "概述", "概述", "概述-1"])
+
+        // 1. Lone '#' is disabled and does not jump or error.
+        let topFlow = try XCTUnwrap(host.flowTextViews.first)
+        let topNS = untitled.session.blocks[0].plainText as NSString
+        let loneRange = topNS.range(of: "LoneHash")
+        topFlow.setSelectedRange(NSRange(location: loneRange.location + 1, length: 0))
+        topFlow.editLink(nil)
+        let loneModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertEqual(loneModel.destination, "#")
+        XCTAssertFalse(loneModel.canOpen)
+        loneModel.openDestination()
+        XCTAssertNotNil(host.activeLinkPopover)
+        loneModel.cancel()
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertNil(host.lastLinkNavigationError)
+        XCTAssertEqual(host.scrollView.contentView.bounds.minY, 0, accuracy: 2)
+
+        // 2. Prose links jump to Intro, formatted Section 1.1, encoded 概述-1, and 概述-1-1.
+        let proseChecks: [(label: String, expectedItem: OutlineItem)] = [
+            ("Intro", outlineItems[0]),
+            ("Formatted", outlineItems[1]),
+            ("EncodedSecond", outlineItems[3]),
+            ("Third", outlineItems[4])
+        ]
+        for (label, expected) in proseChecks {
+            host.scrollView.contentView.scroll(to: .zero)
+            host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+            try openProseLink(named: label, in: untitled, host: host)
+            XCTAssertNil(host.lastLinkNavigationError)
+            XCTAssertEqual(
+                untitled.session.selection,
+                .collapsed(at: DocumentPosition(blockID: expected.id, utf16Offset: 0)),
+                "Expected prose link \(label) to place caret at heading \(expected.title)"
+            )
+            XCTAssertEqual(wc.sidebarModel.activeOutlineHeadingID, expected.id)
+            XCTAssertGreaterThan(host.scrollView.contentView.bounds.minY, 120)
+            XCTAssertTrue(window.firstResponder is FlowTextView)
+        }
+
+        // 3. Table cell link jumps to 概述-1-1, clears table selection, and focuses heading FlowTextView.
+        host.scrollView.contentView.scroll(to: .zero)
+        host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+        let tableView = try XCTUnwrap(host.tableBlockViews.first)
+        tableView.focusCell(at: TableCellCoordinate(row: 1, column: 1), utf16Offset: 1)
+        let jumpCell = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 1)))
+        jumpCell.editLink(nil)
+        let tableJumpModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertTrue(tableJumpModel.canOpen)
+        tableJumpModel.openDestination()
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertNil(host.lastLinkNavigationError)
+        XCTAssertNil(untitled.session.activeTableCellSelection)
+        XCTAssertEqual(
+            untitled.session.selection,
+            .collapsed(at: DocumentPosition(blockID: outlineItems[4].id, utf16Offset: 0))
+        )
+        XCTAssertGreaterThan(host.scrollView.contentView.bounds.minY, 200)
+        XCTAssertTrue(window.firstResponder is FlowTextView)
+
+        // 4. Missing heading from prose preserves scroll/selection and reports distinct headingNotFound error.
+        host.scrollView.contentView.scroll(to: .zero)
+        host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+        let missingRange = topNS.range(of: "Missing")
+        let preservedSelection = NSRange(location: missingRange.location + 1, length: 0)
+        let scrollBeforeMissing = host.scrollView.contentView.bounds.minY
+        topFlow.setSelectedRange(preservedSelection)
+        topFlow.editLink(nil)
+        let missingModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        XCTAssertTrue(missingModel.canOpen)
+        missingModel.openDestination()
+        XCTAssertNil(host.activeLinkPopover)
+        XCTAssertEqual(host.lastLinkNavigationError, .headingNotFound(fragment: "non-existent", documentURL: nil))
+        XCTAssertNotEqual(
+            host.lastLinkNavigationError?.title,
+            LinkNavigationError.documentNotFound(url: tempDirectory.appendingPathComponent("x.md")).title
+        )
+        XCTAssertEqual(host.scrollView.contentView.bounds.minY, scrollBeforeMissing, accuracy: 2)
+        XCTAssertEqual(topFlow.selectedRange(), preservedSelection)
+
+        // 5. Missing heading from table cell preserves table cell selection and scroll position.
+        tableView.focusCell(at: TableCellCoordinate(row: 2, column: 1), utf16Offset: 1)
+        let missingCell = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 2, column: 1)))
+        let scrollBeforeTableMissing = host.scrollView.contentView.bounds.minY
+        missingCell.editLink(nil)
+        let tableMissingModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        tableMissingModel.openDestination()
+        XCTAssertEqual(host.lastLinkNavigationError, .headingNotFound(fragment: "no-such-heading", documentURL: nil))
+        XCTAssertEqual(host.scrollView.contentView.bounds.minY, scrollBeforeTableMissing, accuracy: 2)
+        XCTAssertEqual(untitled.session.activeTableCellSelection?.coordinate, TableCellCoordinate(row: 2, column: 1))
+
+        XCTAssertTrue(externalURLs.isEmpty)
+        XCTAssertFalse(untitled.session.hasDirtyBlocks)
+        XCTAssertFalse(untitled.session.canUndo)
+        XCTAssertFalse(untitled.isDocumentEdited)
+    }
+
+    func testCrossDocumentHeadingNavigationToNewRenderedAndUnsavedSourceWindowsFromProseAndTable() async throws {
+        let manager = NSDocumentController.shared
+
+        var guideLines: [String] = ["# Guide Top"]
+        for i in 1...14 {
+            guideLines.append("")
+            guideLines.append("Guide leading filler \(i) pushing Intro below the initial viewport.")
+        }
+        guideLines.append("")
+        guideLines.append("## Intro")
+        for i in 1...10 {
+            guideLines.append("")
+            guideLines.append("Guide intro body \(i).")
+        }
+        guideLines.append("")
+        guideLines.append("## 概述")
+        for i in 1...8 {
+            guideLines.append("")
+            guideLines.append("Guide first overview \(i).")
+        }
+        guideLines.append("")
+        guideLines.append("## 概述")
+        for i in 1...8 {
+            guideLines.append("")
+            guideLines.append("Guide second overview \(i).")
+        }
+        guideLines.append("")
+        guideLines.append("## 概述-1")
+        guideLines.append("")
+        guideLines.append("Guide tail.")
+
+        var draftDiskLines: [String] = ["# Draft Top"]
+        for i in 1...16 {
+            draftDiskLines.append("")
+            draftDiskLines.append("Draft filler line \(i) pushing headings below the initial viewport.")
+        }
+        draftDiskLines.append("")
+        draftDiskLines.append("## Old Title")
+        for i in 1...14 {
+            draftDiskLines.append("")
+            draftDiskLines.append("Draft middle line \(i).")
+        }
+        draftDiskLines.append("")
+        draftDiskLines.append("## Bottom Section")
+        draftDiskLines.append("")
+        draftDiskLines.append("Draft tail.")
+
+        var indexLines: [String] = []
+        indexLines.append("[SelfHeading](./index.md#self-target) [GuideIntro](guide.md#intro) [GuideMissing](guide.md#missing-anchor) [SourceLive](draft.md#live-renamed-heading) [SourceOld](draft.md#old-title)")
+        indexLines.append("")
+        indexLines.append("| 类型 | 链接 |")
+        indexLines.append("| --- | --- |")
+        indexLines.append("| 渲染目标 | [表跳指南](guide.md#%E6%A6%82%E8%BF%B0-1) |")
+        indexLines.append("| 源码目标 | [表跳源码](draft.md#bottom-section) |")
+        for i in 1...14 {
+            indexLines.append("")
+            indexLines.append("Index filler paragraph \(i) pushing Self Target below viewport.")
+        }
+        indexLines.append("")
+        indexLines.append("## Self Target")
+        indexLines.append("")
+        indexLines.append("Index tail.")
+
+        let guideURL = tempDirectory.appendingPathComponent("guide.md")
+        let draftURL = tempDirectory.appendingPathComponent("draft.md")
+        let indexURL = tempDirectory.appendingPathComponent("index.md")
+        try (guideLines.joined(separator: "\n") + "\n").write(to: guideURL, atomically: true, encoding: .utf8)
+        try (draftDiskLines.joined(separator: "\n") + "\n").write(to: draftURL, atomically: true, encoding: .utf8)
+        try (indexLines.joined(separator: "\n") + "\n").write(to: indexURL, atomically: true, encoding: .utf8)
+
+        // Open draft.md first in its own standalone window, switch to Source Mode, and rename heading without saving.
+        let (openedDraft, _) = try await manager.openDocument(withContentsOf: draftURL, display: true)
+        let draftDoc = try XCTUnwrap(openedDraft as? LeafDocument)
+        let draftWC = try XCTUnwrap(draftDoc.windowControllers.first as? LeafWindowController)
+        let draftWindow = try XCTUnwrap(draftWC.window)
+        draftWindow.setFrame(NSRect(x: 40, y: 40, width: 820, height: 460), display: true)
+        draftWC.reduceMotionOverride = true
+        draftWC.canvasHost.reduceMotionOverride = true
+        draftWC.canvasHost.setEditorMode(.source, animated: false)
+        let unsavedDraftSource = draftDoc.session.sourceText.replacingOccurrences(
+            of: "## Old Title",
+            with: "## Live Renamed Heading"
+        )
+        draftDoc.session.updateSourceText(unsavedDraftSource)
+        draftWC.canvasHost.sourceEditorView.loadSourceText(unsavedDraftSource, preservingScrollAndSelection: false)
+        draftDoc.updateChangeCount(.changeDone)
+
+        // Open index.md in a separate window.
+        let (openedIndex, _) = try await manager.openDocument(withContentsOf: indexURL, display: true)
+        let indexDoc = try XCTUnwrap(openedIndex as? LeafDocument)
+        let indexWC = try XCTUnwrap(indexDoc.windowControllers.first as? LeafWindowController)
+        let indexWindow = try XCTUnwrap(indexWC.window)
+        if indexWindow.tabGroup === draftWindow.tabGroup {
+            indexWindow.moveTabToNewWindow(nil)
+        }
+        indexWindow.setFrame(NSRect(x: 120, y: 120, width: 820, height: 460), display: true)
+        indexWC.reduceMotionOverride = true
+        indexWC.canvasHost.reduceMotionOverride = true
+        indexWindow.layoutIfNeeded()
+        indexWC.canvasHost.layoutSubtreeIfNeeded()
+
+        var docsToClose: [LeafDocument] = [draftDoc, indexDoc]
+        defer {
+            for doc in docsToClose where manager.documents.contains(doc) {
+                doc.updateChangeCount(.changeCleared)
+                doc.close()
+            }
+        }
+
+        let host = indexWC.canvasHost
+        var externalURLs: [URL] = []
+        host.urlOpener = { url in
+            externalURLs.append(url)
+            return true
+        }
+
+        // 1. Self-document file link with fragment (`./index.md#self-target`) jumps in place without opening a new window.
+        let selfTargetHeading = try XCTUnwrap(indexDoc.session.outline.items.first(where: { $0.title == "Self Target" }))
+        try openProseLink(named: "SelfHeading", in: indexDoc, host: host)
+        XCTAssertEqual(
+            indexDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: selfTargetHeading.id, utf16Offset: 0))
+        )
+        XCTAssertGreaterThan(host.scrollView.contentView.bounds.minY, 120)
+        XCTAssertFalse(indexDoc.session.hasDirtyBlocks)
+        XCTAssertFalse(indexDoc.session.canUndo)
+
+        // Reset index scroll to top before opening cross-document links.
+        host.scrollView.contentView.scroll(to: .zero)
+        host.scrollView.reflectScrolledClipView(host.scrollView.contentView)
+
+        // 2. Cross-document prose link `guide.md#intro` opens new Rendered Mode document and scrolls to Intro.
+        try openProseLink(named: "GuideIntro", in: indexDoc, host: host)
+        let guideOpened = await waitForCondition {
+            guard let doc = self.findOpenLeafDocument(at: guideURL),
+                  let wc = doc.windowControllers.first as? LeafWindowController else {
+                return false
+            }
+            return wc.canvasHost.scrollView.contentView.bounds.minY > 100
+        }
+        XCTAssertTrue(guideOpened, "Expected guide.md#intro to open guide.md and scroll to Intro")
+        let guideDoc = try XCTUnwrap(findOpenLeafDocument(at: guideURL))
+        docsToClose.append(guideDoc)
+        let guideWC = try XCTUnwrap(guideDoc.windowControllers.first as? LeafWindowController)
+        guideWC.reduceMotionOverride = true
+        guideWC.canvasHost.reduceMotionOverride = true
+        let guideIntroItem = try XCTUnwrap(guideDoc.session.outline.items.first(where: { $0.title == "Intro" }))
+        XCTAssertEqual(guideDoc.session.mode, .rendered)
+        XCTAssertEqual(
+            guideDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: guideIntroItem.id, utf16Offset: 0))
+        )
+        XCTAssertEqual(guideWC.sidebarModel.activeOutlineHeadingID, guideIntroItem.id)
+        XCTAssertTrue(guideWC.window?.firstResponder is FlowTextView)
+        XCTAssertFalse(guideDoc.session.hasDirtyBlocks)
+        XCTAssertFalse(guideDoc.session.canUndo)
+
+        // 3. Table cell link `guide.md#%E6%A6%82%E8%BF%B0-1` reuses guide.md and lands on the second "概述".
+        let tableView = try XCTUnwrap(host.tableBlockViews.first)
+        tableView.focusCell(at: TableCellCoordinate(row: 1, column: 1), utf16Offset: 1)
+        let tableGuideCell = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 1, column: 1)))
+        tableGuideCell.editLink(nil)
+        let tableGuideModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        tableGuideModel.openDestination()
+        let guideSecondOverview = guideDoc.session.outline.items[3]
+        XCTAssertEqual(guideSecondOverview.title, "概述")
+        XCTAssertEqual(
+            guideDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: guideSecondOverview.id, utf16Offset: 0))
+        )
+        let guideScrollAfterSecondOverview = guideWC.canvasHost.scrollView.contentView.bounds.minY
+        XCTAssertGreaterThan(guideScrollAfterSecondOverview, 150)
+
+        // 4. `guide.md#missing-anchor` keeps guide.md open at its existing reading position and reports headingNotFound.
+        try openProseLink(named: "GuideMissing", in: indexDoc, host: host)
+        XCTAssertEqual(
+            guideWC.canvasHost.lastLinkNavigationError,
+            .headingNotFound(fragment: "missing-anchor", documentURL: guideURL.standardizedFileURL)
+        )
+        XCTAssertEqual(
+            guideDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: guideSecondOverview.id, utf16Offset: 0))
+        )
+        XCTAssertEqual(
+            guideWC.canvasHost.scrollView.contentView.bounds.minY,
+            guideScrollAfterSecondOverview,
+            accuracy: 2
+        )
+
+        // 5. `draft.md#live-renamed-heading` activates already-open unsaved Source Mode window at exact UTF-16 offset.
+        try openProseLink(named: "SourceLive", in: indexDoc, host: host)
+        let expectedLiveOffset = (unsavedDraftSource as NSString).range(of: "## Live Renamed Heading").location
+        XCTAssertEqual(draftDoc.session.mode, .source)
+        XCTAssertTrue(draftDoc.isDocumentEdited)
+        XCTAssertEqual(draftDoc.session.sourceText, unsavedDraftSource)
+        XCTAssertEqual(draftWC.canvasHost.sourceEditorView.currentSelectedRange, NSRange(location: expectedLiveOffset, length: 0))
+        XCTAssertTrue(draftWindow.firstResponder === draftWC.canvasHost.sourceEditorView.textView)
+        XCTAssertGreaterThan(draftWC.canvasHost.sourceEditorView.currentScrollOrigin.y, 100)
+        XCTAssertFalse(draftWindow.tabGroup === indexWindow.tabGroup)
+        XCTAssertEqual(
+            manager.documents.compactMap { $0 as? LeafDocument }.filter {
+                $0.fileURL.map(WorkspaceDirectoryScanner.canonicalURL) == WorkspaceDirectoryScanner.canonicalURL(draftURL)
+            }.count,
+            1
+        )
+
+        // 6. Table cell link `draft.md#bottom-section` lands on Bottom Section in Source Mode.
+        tableView.focusCell(at: TableCellCoordinate(row: 2, column: 1), utf16Offset: 1)
+        let tableSourceCell = try XCTUnwrap(tableView.cellView(at: TableCellCoordinate(row: 2, column: 1)))
+        tableSourceCell.editLink(nil)
+        let tableSourceModel = try XCTUnwrap(host.activeLinkPopoverModel)
+        tableSourceModel.openDestination()
+        let expectedBottomOffset = (unsavedDraftSource as NSString).range(of: "## Bottom Section").location
+        XCTAssertEqual(draftWC.canvasHost.sourceEditorView.currentSelectedRange, NSRange(location: expectedBottomOffset, length: 0))
+        XCTAssertTrue(draftWindow.firstResponder === draftWC.canvasHost.sourceEditorView.textView)
+        let draftScrollAtBottom = draftWC.canvasHost.sourceEditorView.currentScrollOrigin.y
+        XCTAssertGreaterThan(draftScrollAtBottom, 150)
+
+        // 7. Old renamed heading `draft.md#old-title` reports headingNotFound while keeping Source Mode, edits, and scroll intact.
+        try openProseLink(named: "SourceOld", in: indexDoc, host: host)
+        XCTAssertEqual(
+            draftWC.canvasHost.lastLinkNavigationError,
+            .headingNotFound(fragment: "old-title", documentURL: draftURL.standardizedFileURL)
+        )
+        XCTAssertEqual(draftDoc.session.mode, .source)
+        XCTAssertTrue(draftDoc.isDocumentEdited)
+        XCTAssertEqual(draftDoc.session.sourceText, unsavedDraftSource)
+        XCTAssertEqual(draftWC.canvasHost.sourceEditorView.currentSelectedRange, NSRange(location: expectedBottomOffset, length: 0))
+        XCTAssertEqual(draftWC.canvasHost.sourceEditorView.currentScrollOrigin.y, draftScrollAtBottom, accuracy: 2)
+
+        // Verify disk was never forcibly saved and index.md remained completely clean.
+        let diskDraft = try String(contentsOf: draftURL, encoding: .utf8)
+        XCTAssertTrue(diskDraft.contains("## Old Title"))
+        XCTAssertFalse(diskDraft.contains("## Live Renamed Heading"))
+        XCTAssertFalse(indexDoc.session.hasDirtyBlocks)
+        XCTAssertFalse(indexDoc.session.canUndo)
+        XCTAssertTrue(externalURLs.isEmpty)
+    }
+
+    func testStaleDelayedCrossDocumentNavigationCallbackDoesNotStealFocusFromLaterNavigation() async throws {
+        let manager = NSDocumentController.shared
+
+        var slowLines: [String] = ["# Slow Top"]
+        for i in 1...12 {
+            slowLines.append("")
+            slowLines.append("Slow filler \(i).")
+        }
+        slowLines.append("")
+        slowLines.append("## Slow First")
+        for i in 1...10 {
+            slowLines.append("")
+            slowLines.append("Slow middle \(i).")
+        }
+        slowLines.append("")
+        slowLines.append("## Slow Target")
+
+        var indexLines: [String] = ["[SlowFirst](slow.md#slow-first) [SlowSecond](slow.md#slow-target) [Local](#local-target)"]
+        for i in 1...14 {
+            indexLines.append("")
+            indexLines.append("Index filler \(i).")
+        }
+        indexLines.append("")
+        indexLines.append("## Local Target")
+
+        let slowURL = tempDirectory.appendingPathComponent("slow.md")
+        let indexURL = tempDirectory.appendingPathComponent("stale-index.md")
+        try (slowLines.joined(separator: "\n") + "\n").write(to: slowURL, atomically: true, encoding: .utf8)
+        try (indexLines.joined(separator: "\n") + "\n").write(to: indexURL, atomically: true, encoding: .utf8)
+
+        let (openedIndex, _) = try await manager.openDocument(withContentsOf: indexURL, display: true)
+        let indexDoc = try XCTUnwrap(openedIndex as? LeafDocument)
+        defer {
+            for doc in manager.documents where doc === indexDoc || doc.fileURL.map(WorkspaceDirectoryScanner.canonicalURL) == WorkspaceDirectoryScanner.canonicalURL(slowURL) {
+                doc.close()
+            }
+        }
+        let indexWC = try XCTUnwrap(indexDoc.windowControllers.first as? LeafWindowController)
+        let indexWindow = try XCTUnwrap(indexWC.window)
+        indexWindow.setFrame(NSRect(x: 80, y: 80, width: 820, height: 480), display: true)
+        indexWC.reduceMotionOverride = true
+        indexWC.canvasHost.reduceMotionOverride = true
+        indexWindow.layoutIfNeeded()
+        indexWC.canvasHost.layoutSubtreeIfNeeded()
+
+        var heldCompletions: [() -> Void] = []
+        indexWC.localMarkdownDocumentOpener = { url, completion in
+            manager.openDocument(withContentsOf: url, display: false) { opened, wasAlreadyOpen, error in
+                let finish: @MainActor () -> Void = {
+                    heldCompletions.append {
+                        completion(opened as? LeafDocument, wasAlreadyOpen, error)
+                    }
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated(finish)
+                } else {
+                    Task { @MainActor in finish() }
+                }
+            }
+        }
+
+        // 1. Trigger slow.md#slow-target first; its open completion is held back.
+        try openProseLink(named: "SlowSecond", in: indexDoc, host: indexWC.canvasHost)
+        let firstHeld = await waitForCondition { heldCompletions.count == 1 }
+        XCTAssertTrue(firstHeld, "Expected slow.md open callback to be captured")
+
+        // 2. Before slow.md completes, user navigates via Outline sidebar to Local Target in index.md.
+        let localHeading = try XCTUnwrap(indexDoc.session.outline.items.first(where: { $0.title == "Local Target" }))
+        indexWC.sidebarModel.selectOutlineItem(localHeading)
+        XCTAssertEqual(
+            indexDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: localHeading.id, utf16Offset: 0))
+        )
+        let scrollAfterOutline = indexWC.canvasHost.scrollView.contentView.bounds.minY
+        XCTAssertGreaterThan(scrollAfterOutline, 100)
+        let responderAfterOutline = indexWindow.firstResponder
+
+        // 3. Fire the stale delayed slow.md completion callback: must not steal focus or leak slow.md.
+        heldCompletions.removeFirst()()
+        XCTAssertTrue(indexWindow.firstResponder === responderAfterOutline)
+        XCTAssertEqual(
+            indexDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: localHeading.id, utf16Offset: 0))
+        )
+        XCTAssertEqual(indexWC.canvasHost.scrollView.contentView.bounds.minY, scrollAfterOutline, accuracy: 2)
+        XCTAssertNil(findOpenLeafDocument(at: slowURL))
+
+        // 4. Coalesced same-file requests (slow.md#slow-first then slow.md#slow-target):
+        //    stale callback for slow-first must NOT close the shared undisplayed document before slow-target displays it.
+        indexWC.canvasHost.scrollView.contentView.scroll(to: .zero)
+        indexWC.canvasHost.scrollView.reflectScrolledClipView(indexWC.canvasHost.scrollView.contentView)
+        var coalescedCompletions: [LeafWindowController.LocalMarkdownDocumentOpenCompletion] = []
+        var sharedOpenedDoc: LeafDocument?
+        indexWC.localMarkdownDocumentOpener = { url, completion in
+            coalescedCompletions.append(completion)
+            if sharedOpenedDoc == nil {
+                manager.openDocument(withContentsOf: url, display: false) { opened, _, _ in
+                    let finish: @MainActor () -> Void = {
+                        sharedOpenedDoc = opened as? LeafDocument
+                    }
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated(finish)
+                    } else {
+                        Task { @MainActor in finish() }
+                    }
+                }
+            }
+        }
+        try openProseLink(named: "SlowFirst", in: indexDoc, host: indexWC.canvasHost)
+        try openProseLink(named: "SlowSecond", in: indexDoc, host: indexWC.canvasHost)
+        let loadedShared = await waitForCondition { sharedOpenedDoc != nil && coalescedCompletions.count == 2 }
+        XCTAssertTrue(loadedShared)
+
+        // Fire stale callback #1 first, then current callback #2.
+        coalescedCompletions[0](sharedOpenedDoc, false, nil)
+        coalescedCompletions[1](sharedOpenedDoc, false, nil)
+
+        let slowDoc = try XCTUnwrap(findOpenLeafDocument(at: slowURL))
+        let slowTargetHeading = try XCTUnwrap(slowDoc.session.outline.items.first(where: { $0.title == "Slow Target" }))
+        XCTAssertEqual(
+            slowDoc.session.selection,
+            .collapsed(at: DocumentPosition(blockID: slowTargetHeading.id, utf16Offset: 0))
+        )
     }
 }

@@ -1956,11 +1956,18 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         lastOutlineScrollDuration = useAnimation ? Self.transitionDuration : 0
 
         if session.mode == .source {
-            let resolvedIndex = outlineIndex ?? cachedOutline.items.firstIndex(where: { $0.id == blockID })
+            let resolvedIndex = outlineIndex
+                ?? session.outline.items.firstIndex(where: { $0.id == blockID })
+                ?? cachedOutline.items.firstIndex(where: { $0.id == blockID })
             guard let resolvedIndex,
                   let utf16Offset = session.sourceHeadingUTF16Offset(atOutlineIndex: resolvedIndex) else {
                 return false
             }
+            if !sourceEditorView.textView.hasMarkedText() && sourceEditorView.textView.string != session.sourceText {
+                sourceEditorView.loadSourceText(session.sourceText, preservingScrollAndSelection: true)
+            }
+            window?.layoutIfNeeded()
+            layoutSubtreeIfNeeded()
             pinnedActiveOutlineHeadingID = blockID
             updateActiveOutlineHeading(blockID)
             sourceEditorView.scrollToUTF16Offset(
@@ -1975,6 +1982,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             return false
         }
 
+        window?.layoutIfNeeded()
+        layoutSubtreeIfNeeded()
         _ = ensureMountedView(forBlockID: blockID)
         layoutCanvasItems(animated: false, newlyInserted: [])
         let headingY = headingVerticalOffset(for: blockID) ?? 0
@@ -3186,22 +3195,52 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         activeDocumentURLProvider?() ?? session.documentURL
     }
 
+    /// Navigates to a decoded Markdown heading fragment inside this canvas's live `Outline`.
+    /// Preserves the current scroll position, selection, mode, and unsaved content when not found.
+    @discardableResult
+    func navigateToHeading(
+        fragment: String,
+        animated: Bool = true,
+        reportingDocumentURL: URL? = nil
+    ) -> Bool {
+        lastLinkNavigationError = nil
+        guard let target = session.resolveHeading(forFragment: fragment) else {
+            reportLinkNavigationError(
+                .headingNotFound(
+                    fragment: fragment,
+                    documentURL: reportingDocumentURL ?? currentLinkBaseDocumentURL
+                )
+            )
+            return false
+        }
+        return scrollToOutlineItem(
+            blockID: target.blockID,
+            outlineIndex: target.outlineIndex,
+            animated: animated
+        )
+    }
+
     private func openLinkTarget(_ target: LinkNavigationTarget) {
+        guard target.isNavigable else { return }
         lastLinkNavigationError = nil
         dismissLinkPopover()
 
         switch target {
+        case .localMarkdown(let localTarget):
+            onOpenLocalMarkdownLink?(localTarget)
         case .external(let url):
+            LinkNavigationCoordinator.shared.beginNavigation()
             _ = urlOpener(url)
-        case .currentDocument:
-            // Heading anchor jumping inside the current document is handled in ticket #02.
-            break
+        case .currentDocument(let fragment):
+            guard let fragment else { return }
+            LinkNavigationCoordinator.shared.beginNavigation()
+            _ = navigateToHeading(fragment: fragment, animated: true)
         case .requiresSavedDocument(let rawDestination):
+            LinkNavigationCoordinator.shared.beginNavigation()
             reportLinkNavigationError(.requiresSavedDocument(destination: rawDestination))
         case .invalidLocalMarkdown(let rawDestination):
+            LinkNavigationCoordinator.shared.beginNavigation()
             reportLinkNavigationError(.invalidPath(destination: rawDestination))
-        case .localMarkdown(let target):
-            onOpenLocalMarkdownLink?(target)
         }
     }
 

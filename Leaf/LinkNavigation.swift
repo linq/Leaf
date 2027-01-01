@@ -1,4 +1,5 @@
 import Foundation
+import LeafCore
 
 /// Resolved local Markdown navigation target carrying the file URL, optional single-decoded
 /// heading fragment (for heading anchor positioning), and the raw destination text for diagnostics.
@@ -39,9 +40,8 @@ enum LinkNavigationTarget: Equatable, Sendable {
 
     var isNavigable: Bool {
         switch self {
-        case .currentDocument:
-            // Current-document heading anchor navigation is implemented in ticket #02.
-            return false
+        case .currentDocument(let fragment):
+            return fragment != nil
         case .localMarkdown, .requiresSavedDocument, .invalidLocalMarkdown, .external:
             return true
         }
@@ -229,45 +229,33 @@ enum LinkNavigationTarget: Equatable, Sendable {
     /// Performs a single pass of percent-decoding over UTF-8 bytes so `%2520` becomes `%20`
     /// (never double-decoded) and stray literal `%` characters remain intact.
     static func singlePercentDecode(_ input: String) -> String {
-        let bytes = Array(input.utf8)
-        var output: [UInt8] = []
-        output.reserveCapacity(bytes.count)
+        HeadingAnchor.singlePercentDecode(input)
+    }
+}
 
-        var i = 0
-        while i < bytes.count {
-            if bytes[i] == 0x25,
-               i + 2 < bytes.count,
-               hexValue(bytes[i + 1]) != nil,
-               hexValue(bytes[i + 2]) != nil {
-                let runStart = i
-                var decodedRun: [UInt8] = []
-                while i + 2 < bytes.count,
-                      bytes[i] == 0x25,
-                      let hi = hexValue(bytes[i + 1]),
-                      let lo = hexValue(bytes[i + 2]) {
-                    decodedRun.append((hi << 4) | lo)
-                    i += 3
-                }
-                if String(bytes: decodedRun, encoding: .utf8) != nil {
-                    output.append(contentsOf: decodedRun)
-                } else {
-                    output.append(contentsOf: bytes[runStart..<i])
-                }
-            } else {
-                output.append(bytes[i])
-                i += 1
-            }
-        }
-        return String(decoding: output, as: UTF8.self)
+/// Identifies a single user-initiated navigation request across Leaf windows.
+struct LinkNavigationToken: Equatable, Hashable, Sendable {
+    let rawValue: UInt64
+}
+
+/// Tracks the latest user-initiated navigation across windows so delayed async
+/// document-open completions cannot steal focus or jump away from a newer target.
+@MainActor
+final class LinkNavigationCoordinator {
+    static let shared = LinkNavigationCoordinator()
+
+    private(set) var latestToken = LinkNavigationToken(rawValue: 0)
+    private(set) var activeTargetDocumentURL: URL?
+
+    @discardableResult
+    func beginNavigation(targetDocumentURL: URL? = nil) -> LinkNavigationToken {
+        latestToken = LinkNavigationToken(rawValue: latestToken.rawValue &+ 1)
+        activeTargetDocumentURL = targetDocumentURL
+        return latestToken
     }
 
-    private static func hexValue(_ byte: UInt8) -> UInt8? {
-        switch byte {
-        case 0x30...0x39: return byte - 0x30
-        case 0x41...0x46: return byte - 0x41 + 10
-        case 0x61...0x66: return byte - 0x61 + 10
-        default: return nil
-        }
+    func isCurrent(_ token: LinkNavigationToken) -> Bool {
+        token == latestToken
     }
 }
 
@@ -278,6 +266,7 @@ enum LinkNavigationError: LocalizedError, Equatable, Sendable {
     case documentNotFound(url: URL)
     case permissionDenied(url: URL)
     case unreadableDocument(url: URL, underlyingDescription: String)
+    case headingNotFound(fragment: String, documentURL: URL?)
 
     var title: String {
         switch self {
@@ -291,6 +280,8 @@ enum LinkNavigationError: LocalizedError, Equatable, Sendable {
             return "无权读取目标文档"
         case .unreadableDocument:
             return "无法打开目标文档"
+        case .headingNotFound:
+            return "找不到目标标题"
         }
     }
 
@@ -306,6 +297,11 @@ enum LinkNavigationError: LocalizedError, Equatable, Sendable {
             return "没有权限读取“\(url.lastPathComponent)”（\(url.path)）。"
         case .unreadableDocument(let url, let underlyingDescription):
             return "无法打开“\(url.lastPathComponent)”：\(underlyingDescription)"
+        case .headingNotFound(let fragment, let documentURL):
+            if let documentURL {
+                return "在“\(documentURL.lastPathComponent)”中找不到标题“#\(fragment)”。"
+            }
+            return "在当前文档中找不到标题“#\(fragment)”。"
         }
     }
 

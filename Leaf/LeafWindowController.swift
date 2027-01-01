@@ -64,6 +64,10 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
     /// Optional injectable document-switching handler; defaults to native NSDocumentController coordination.
     var onOpenDocumentURL: ((URL) -> Void)?
+    /// Optional injectable async document opener for local Markdown links; defaults to
+    /// `NSDocumentController.shared.openDocument(withContentsOf:display:false)`.
+    typealias LocalMarkdownDocumentOpenCompletion = @MainActor (LeafDocument?, Bool, Error?) -> Void
+    var localMarkdownDocumentOpener: (@MainActor (URL, @escaping LocalMarkdownDocumentOpenCompletion) -> Void)?
 
     private(set) var isSidebarVisible: Bool = false
     private(set) var lastSidebarTransitionUsedAnimation: Bool = false
@@ -576,6 +580,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             self?.openDocumentFromWorkspace(at: url)
         }
         sidebarModel.onSelectOutlineItem = { [weak self] item, index in
+            LinkNavigationCoordinator.shared.beginNavigation()
             self?.canvasHost.scrollToOutlineItem(
                 blockID: item.id,
                 outlineIndex: index,
@@ -656,6 +661,8 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         guard !validURLs.isEmpty else { return }
 
+        LinkNavigationCoordinator.shared.beginNavigation()
+
         if validURLs.count == 1, let single = validURLs.first {
             openDocumentFromWorkspace(at: single)
             return
@@ -712,6 +719,7 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     private func openDocumentFromWorkspace(at url: URL) {
         let canonical = WorkspaceDirectoryScanner.canonicalURL(url)
+        LinkNavigationCoordinator.shared.beginNavigation(targetDocumentURL: canonical)
         if sidebarModel.isActiveDocument(canonical) {
             if let focusView = canvasHost.initialFocusView {
                 window?.makeFirstResponder(focusView)
@@ -765,15 +773,18 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     private func openLocalMarkdownLink(_ target: LocalMarkdownLinkTarget) {
         let canonical = WorkspaceDirectoryScanner.canonicalURL(target.url)
+        let token = LinkNavigationCoordinator.shared.beginNavigation(targetDocumentURL: canonical)
 
         if let currentURL = resolvedActiveDocumentURL,
            WorkspaceDirectoryScanner.canonicalURL(currentURL) == canonical {
             window?.makeKeyAndOrderFront(nil)
+            navigateToHeadingIfPresent(in: self, target: target)
             return
         }
 
         if let existingDocument = existingOpenDocument(forCanonicalURL: canonical) {
             activateOpenDocument(existingDocument)
+            navigateToHeadingIfPresent(in: existingDocument, target: target)
             return
         }
 
@@ -794,52 +805,103 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         let shouldCloseCleanUntitledPlaceholder = currentDocument?.isCleanUntitledPlaceholder ?? false
         let currentWindow = window
 
-        NSDocumentController.shared.openDocument(
-            withContentsOf: canonical,
-            display: true
-        ) { [weak self] openedDocument, documentWasAlreadyOpen, error in
-            let finish: @MainActor () -> Void = { [weak self] in
-                guard let self else { return }
-                if let error {
-                    self.canvasHost.reportLinkNavigationError(
-                        Self.classifyDocumentOpenError(error, url: target.url)
-                    )
-                    return
+        let handleOpened: LocalMarkdownDocumentOpenCompletion = { [weak self] openedDocument, documentWasAlreadyOpen, error in
+            guard LinkNavigationCoordinator.shared.isCurrent(token) else {
+                // Earlier navigation completed after a newer navigation superseded it: never steal focus.
+                // Close a freshly opened undisplayed document only when the newer navigation is not
+                // waiting on the exact same canonical file (AppKit coalesces concurrent opens).
+                if !documentWasAlreadyOpen,
+                   let leafDoc = openedDocument,
+                   leafDoc.windowControllers.isEmpty,
+                   LinkNavigationCoordinator.shared.activeTargetDocumentURL != canonical {
+                    leafDoc.close()
                 }
-                guard let leafDoc = openedDocument as? LeafDocument,
-                      let openedController = leafDoc.windowControllers.first as? LeafWindowController else {
-                    return
-                }
-                if !documentWasAlreadyOpen {
-                    if let sourcePresentation,
-                       targetInsideSourceWorkspace,
-                       openedController.sidebarModel.workspaceStore.rootURL == nil {
-                        openedController.applyWorkspacePresentation(sourcePresentation)
-                    }
-                    if let openedWindow = openedController.window {
-                        if !shouldCloseCleanUntitledPlaceholder {
-                            self.tabWindowIfNeeded(openedWindow, into: currentWindow)
-                        } else {
-                            openedWindow.makeKeyAndOrderFront(nil)
-                        }
-                    }
-                    if shouldCloseCleanUntitledPlaceholder,
-                       let currentDocument,
-                       currentDocument !== leafDoc {
-                        currentDocument.closeIfStillPlaceholder()
-                    }
-                } else {
-                    self.activateOpenDocument(leafDoc)
-                }
+                return
             }
-            if Thread.isMainThread {
-                MainActor.assumeIsolated(finish)
+            if let error {
+                self?.canvasHost.reportLinkNavigationError(
+                    Self.classifyDocumentOpenError(error, url: target.url)
+                )
+                return
+            }
+            guard let leafDoc = openedDocument else { return }
+            if !documentWasAlreadyOpen {
+                if leafDoc.windowControllers.isEmpty {
+                    leafDoc.makeWindowControllers()
+                }
+                guard let openedController = leafDoc.windowControllers.first as? LeafWindowController else {
+                    return
+                }
+                if let sourcePresentation,
+                   targetInsideSourceWorkspace,
+                   openedController.sidebarModel.workspaceStore.rootURL == nil {
+                    openedController.applyWorkspacePresentation(sourcePresentation)
+                }
+                if let openedWindow = openedController.window {
+                    if let self, !shouldCloseCleanUntitledPlaceholder {
+                        self.tabWindowIfNeeded(openedWindow, into: currentWindow)
+                    } else {
+                        openedWindow.makeKeyAndOrderFront(nil)
+                    }
+                }
+                if shouldCloseCleanUntitledPlaceholder,
+                   let currentDocument,
+                   currentDocument !== leafDoc {
+                    currentDocument.closeIfStillPlaceholder()
+                }
+                Self.navigateToHeadingIfPresent(in: openedController, target: target)
             } else {
-                Task { @MainActor in
-                    finish()
+                Self.activateOpenDocument(leafDoc)
+                Self.navigateToHeadingIfPresent(in: leafDoc, target: target)
+            }
+        }
+
+        if let opener = localMarkdownDocumentOpener {
+            opener(canonical, handleOpened)
+        } else {
+            NSDocumentController.shared.openDocument(
+                withContentsOf: canonical,
+                display: false
+            ) { openedDocument, documentWasAlreadyOpen, error in
+                let finish: @MainActor () -> Void = {
+                    handleOpened(openedDocument as? LeafDocument, documentWasAlreadyOpen, error)
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated(finish)
+                } else {
+                    Task { @MainActor in
+                        finish()
+                    }
                 }
             }
         }
+    }
+
+    private func navigateToHeadingIfPresent(in controller: LeafWindowController, target: LocalMarkdownLinkTarget) {
+        Self.navigateToHeadingIfPresent(in: controller, target: target)
+    }
+
+    private func navigateToHeadingIfPresent(in targetDocument: LeafDocument, target: LocalMarkdownLinkTarget) {
+        Self.navigateToHeadingIfPresent(in: targetDocument, target: target)
+    }
+
+    private static func navigateToHeadingIfPresent(in targetDocument: LeafDocument, target: LocalMarkdownLinkTarget) {
+        guard let controller = targetDocument.windowControllers.first as? LeafWindowController else {
+            return
+        }
+        navigateToHeadingIfPresent(in: controller, target: target)
+    }
+
+    private static func navigateToHeadingIfPresent(
+        in controller: LeafWindowController,
+        target: LocalMarkdownLinkTarget
+    ) {
+        guard let fragment = target.fragment else { return }
+        _ = controller.canvasHost.navigateToHeading(
+            fragment: fragment,
+            animated: true,
+            reportingDocumentURL: controller.resolvedActiveDocumentURL ?? target.url
+        )
     }
 
     private func tabWindowIfNeeded(_ openedWindow: NSWindow, into anchorWindow: NSWindow?) {
@@ -889,6 +951,10 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private func activateOpenDocument(_ targetDocument: LeafDocument) {
+        Self.activateOpenDocument(targetDocument)
+    }
+
+    private static func activateOpenDocument(_ targetDocument: LeafDocument) {
         if targetDocument.windowControllers.isEmpty {
             targetDocument.makeWindowControllers()
         }
