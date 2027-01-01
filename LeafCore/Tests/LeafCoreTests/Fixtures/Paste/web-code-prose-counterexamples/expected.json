@@ -1,0 +1,49 @@
+{
+  "blocks": [
+    {
+      "kind": "paragraph",
+      "runs": [{ "text": "Python" }]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [{ "text": "复制" }]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [{ "text": "运行" }]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "",
+      "code": "print(\"Python 复制 运行\")"
+    },
+    {
+      "kind": "heading",
+      "level": 3,
+      "runs": [{ "text": "Python" }]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "",
+      "code": "x = 1"
+    },
+    {
+      "kind": "paragraph",
+      "runs": [{ "text": "复制" }]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "",
+      "code": "y = 2"
+    },
+    {
+      "kind": "paragraph",
+      "runs": [{ "text": "请先安装依赖再运行" }]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "",
+      "code": "z = 3"
+    }
+  ]
+}

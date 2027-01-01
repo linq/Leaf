@@ -1,0 +1,7 @@
+{
+  "id": "web-code-multi-block-mixed",
+  "source": "Synthetic AI Mixed Answer",
+  "copyAction": "select",
+  "description": "Mixed AI response containing headings, paragraphs, nested lists, blockquote, table, and four distinct code containers (Python, SQL, Bash with ChatGPT-style pre wrapper, and unlabeled control-only container).",
+  "reviewNote": "Human-reviewed verifying exact block ordering, per-block language resolution, indentation/blank-line preservation, and no duplicated representations."
+}

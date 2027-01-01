@@ -1,0 +1,68 @@
+{
+  "blocks": [
+    {
+      "kind": "heading",
+      "level": 2,
+      "runs": [{ "text": "部署步骤" }]
+    },
+    {
+      "kind": "paragraph",
+      "runs": [{ "text": "先准备脚本，再建表，最后执行。" }]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "python",
+      "code": "def greet(name):\n    if not name:\n        return \"hi\"\n\n    return f\"hello {name}\""
+    },
+    {
+      "kind": "paragraph",
+      "runs": [{ "text": "注意事项：" }]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "unordered",
+      "depth": 0,
+      "runs": [{ "text": "保留缩进" }]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "unordered",
+      "depth": 1,
+      "runs": [{ "text": "保留空行" }]
+    },
+    {
+      "kind": "blockquote",
+      "depth": 1,
+      "runs": [{ "text": "请勿在生产库直接覆盖旧表。" }]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "sql",
+      "code": "SELECT id, name\nFROM users\nWHERE active = 1;"
+    },
+    {
+      "kind": "table",
+      "alignments": ["left", "left"],
+      "headers": [
+        [{ "text": "阶段" }],
+        [{ "text": "命令" }]
+      ],
+      "rows": [
+        [
+          [{ "text": "准备" }],
+          [{ "text": "bash run.sh", "styles": ["code"] }]
+        ]
+      ]
+    },
+    {
+      "kind": "codeBlock",
+      "language": "bash",
+      "code": "#!/usr/bin/env bash\nset -euo pipefail\n\necho \"done\""
+    },
+    {
+      "kind": "codeBlock",
+      "language": "",
+      "code": "plain_output_line_1\n  plain_output_line_2"
+    }
+  ]
+}
