@@ -30,6 +30,8 @@ extension EditorSession {
             storedBlocks = parsed.blocks
             trailingTrivia = parsed.trailingTrivia
             lineEnding = parsed.lineEnding
+            lineEndingProfile = parsed.lineEndingProfile
+            referenceLinkDefinitions = parsed.referenceLinkDefinitions
             hasSourceEdits = false
             sourceOutlineCache = nil
             hasStructuralChanges = false

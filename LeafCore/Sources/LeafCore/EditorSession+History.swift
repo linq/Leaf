@@ -9,6 +9,8 @@ internal struct EditorHistorySnapshot: Equatable, Sendable {
     var storedBlocks: [StoredBlock]
     var trailingTrivia: String
     var lineEnding: String
+    var lineEndingProfile: LineEndingProfile
+    var referenceLinkDefinitions: [ReferenceLinkDefinition]
     var hasStructuralChanges: Bool
     var selection: DocumentSelection?
     var activeTableCellSelection: TableCellSelection?
@@ -79,7 +81,9 @@ extension EditorSession {
 
         if storedBlocks != before.storedBlocks
             || trailingTrivia != before.trailingTrivia
-            || lineEnding != before.lineEnding {
+            || lineEnding != before.lineEnding
+            || lineEndingProfile != before.lineEndingProfile
+            || referenceLinkDefinitions != before.referenceLinkDefinitions {
             undoStack.append(before)
             if undoStack.count > Self.maxUndoDepth {
                 undoStack.removeFirst(undoStack.count - Self.maxUndoDepth)
@@ -108,6 +112,8 @@ extension EditorSession {
             storedBlocks: storedBlocks,
             trailingTrivia: trailingTrivia,
             lineEnding: lineEnding,
+            lineEndingProfile: lineEndingProfile,
+            referenceLinkDefinitions: referenceLinkDefinitions,
             hasStructuralChanges: hasStructuralChanges,
             selection: selection,
             activeTableCellSelection: activeTableCellSelection,
@@ -121,6 +127,8 @@ extension EditorSession {
         storedBlocks = snapshot.storedBlocks
         trailingTrivia = snapshot.trailingTrivia
         lineEnding = snapshot.lineEnding
+        lineEndingProfile = snapshot.lineEndingProfile
+        referenceLinkDefinitions = snapshot.referenceLinkDefinitions
         hasStructuralChanges = snapshot.hasStructuralChanges
         selection = snapshot.selection
         activeTableCellSelection = snapshot.activeTableCellSelection

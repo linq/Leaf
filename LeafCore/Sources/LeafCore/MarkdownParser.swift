@@ -58,6 +58,8 @@ internal struct ParsedDocument: Equatable, Sendable {
     var blocks: [StoredBlock]
     var trailingTrivia: String
     var lineEnding: String
+    var lineEndingProfile: LineEndingProfile = .lf
+    var referenceLinkDefinitions: [ReferenceLinkDefinition] = []
 }
 
 /// Internal parser protocol encapsulating `swift-markdown` (ADR-0004).
@@ -134,7 +136,8 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
     }
 
     func parse(_ source: String) -> ParsedDocument {
-        let lineEnding = source.contains("\r\n") ? "\r\n" : "\n"
+        let lineEndingProfile = LineEndingPreserver.analyze(source)
+        let lineEnding = lineEndingProfile.defaultLineEnding
         guard !source.isEmpty else {
             return ParsedDocument(
                 blocks: [
@@ -145,15 +148,18 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
                     )
                 ],
                 trailingTrivia: "",
-                lineEnding: lineEnding
+                lineEnding: lineEnding,
+                lineEndingProfile: lineEndingProfile
             )
         }
 
         let document = Markdown.Document(parsing: source, options: [.disableSmartOpts])
         var ctx = ParseContext(source: source)
+        var occupiedLineRanges: [ClosedRange<Int>] = []
 
         for child in document.blockChildren {
             guard let range = child.range else { continue }
+            occupiedLineRanges.append(range.lowerBound.line...range.upperBound.line)
 
             if let quote = child as? BlockQuote, isFlattenableBlockQuote(quote) {
                 flattenBlockQuote(quote, depth: 1, context: &ctx)
@@ -182,18 +188,27 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
             )
         }
 
+        let referenceLinkDefinitions = ReferenceLinkDefinitionExtractor.extract(
+            from: source,
+            occupiedLineRanges: occupiedLineRanges
+        )
+
         if ctx.storedBlocks.isEmpty {
-            // Whitespace-only Document: keep a single editable paragraph while preserving original bytes until edited.
+            // Whitespace-only or definitions-only Document: keep a single editable paragraph
+            // while preserving original bytes until edited (and trailing newline convention after edits).
+            let (bodySlice, trailingBreak) = splitTrailingLineBreak(source)
             return ParsedDocument(
                 blocks: [
                     StoredBlock(
                         block: Block(kind: .paragraph, runs: [InlineRun(text: "")], isDirty: false),
-                        rawMarkdown: source,
+                        rawMarkdown: bodySlice,
                         separatorBefore: ""
                     )
                 ],
-                trailingTrivia: "",
-                lineEnding: lineEnding
+                trailingTrivia: trailingBreak,
+                lineEnding: lineEnding,
+                lineEndingProfile: lineEndingProfile,
+                referenceLinkDefinitions: referenceLinkDefinitions
             )
         }
 
@@ -201,8 +216,20 @@ internal struct SwiftMarkdownParser: MarkdownParsing {
         return ParsedDocument(
             blocks: ctx.storedBlocks,
             trailingTrivia: trailingTrivia,
-            lineEnding: lineEnding
+            lineEnding: lineEnding,
+            lineEndingProfile: lineEndingProfile,
+            referenceLinkDefinitions: referenceLinkDefinitions
         )
+    }
+
+    private func splitTrailingLineBreak(_ source: String) -> (body: String, trailingBreak: String) {
+        if source.hasSuffix("\r\n") {
+            return (String(source.dropLast(2)), "\r\n")
+        }
+        if source.hasSuffix("\n") {
+            return (String(source.dropLast()), "\n")
+        }
+        return (source, "")
     }
 
     private func isFlattenableBlockQuote(_ quote: BlockQuote) -> Bool {

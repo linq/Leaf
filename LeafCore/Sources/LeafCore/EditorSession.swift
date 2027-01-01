@@ -24,6 +24,8 @@ public final class EditorSession {
     internal var storedBlocks: [StoredBlock] = []
     internal var trailingTrivia: String = ""
     internal var lineEnding: String = "\n"
+    internal var lineEndingProfile: LineEndingProfile = .lf
+    internal var referenceLinkDefinitions: [ReferenceLinkDefinition] = []
     internal var sourceBuffer: String = ""
     internal var hasSourceEdits: Bool = false
     internal struct SourceOutlineCache {
@@ -137,6 +139,8 @@ public final class EditorSession {
         self.storedBlocks = parsed.blocks
         self.trailingTrivia = parsed.trailingTrivia
         self.lineEnding = parsed.lineEnding
+        self.lineEndingProfile = parsed.lineEndingProfile
+        self.referenceLinkDefinitions = parsed.referenceLinkDefinitions
         self.sourceBuffer = markdown
         self.hasSourceEdits = false
         self.sourceOutlineCache = nil
@@ -161,7 +165,10 @@ public final class EditorSession {
         return serializer.serialize(
             blocks: storedBlocks,
             trailingTrivia: trailingTrivia,
-            lineEnding: lineEnding
+            lineEnding: lineEnding,
+            lineEndingProfile: lineEndingProfile,
+            referenceLinkDefinitions: referenceLinkDefinitions,
+            parser: parser
         )
     }
 
@@ -174,29 +181,86 @@ public final class EditorSession {
             self.storedBlocks = parsed.blocks
             self.trailingTrivia = parsed.trailingTrivia
             self.lineEnding = parsed.lineEnding
+            self.lineEndingProfile = parsed.lineEndingProfile
+            self.referenceLinkDefinitions = parsed.referenceLinkDefinitions
             self.hasSourceEdits = false
             self.sourceOutlineCache = nil
             self.hasStructuralChanges = false
             syncFlowSegmentIDs(reset: true)
             return
         }
+        let result = serializer.serializeWithFallback(
+            blocks: storedBlocks,
+            trailingTrivia: trailingTrivia,
+            lineEnding: lineEnding,
+            lineEndingProfile: lineEndingProfile,
+            referenceLinkDefinitions: referenceLinkDefinitions,
+            parser: parser
+        )
+        let dirtyIndices = Set(storedBlocks.indices.filter { storedBlocks[$0].block.isDirty })
         for index in storedBlocks.indices {
-            if index > 0, storedBlocks[index].separatorBefore == nil {
-                storedBlocks[index].separatorBefore = serializer.canonicalSeparator(
-                    between: storedBlocks[index - 1].block.kind,
-                    and: storedBlocks[index].block.kind,
-                    lineEnding: lineEnding
-                )
-            }
-            if storedBlocks[index].block.isDirty {
+            switch result.stage {
+            case .incremental:
+                if index > 0, storedBlocks[index].separatorBefore == nil {
+                    storedBlocks[index].separatorBefore = serializer.canonicalSeparator(
+                        between: storedBlocks[index - 1].block.kind,
+                        and: storedBlocks[index].block.kind,
+                        lineEnding: lineEnding
+                    )
+                }
+                if storedBlocks[index].block.isDirty {
+                    storedBlocks[index].rawMarkdown = serializer.serializeDirtyBlock(
+                        at: index,
+                        in: storedBlocks,
+                        lineEnding: lineEnding,
+                        escapingMode: result.escapingMode
+                    )
+                    storedBlocks[index].block.isDirty = false
+                }
+            case .adjacentSeparatorsNormalized:
+                if index > 0,
+                   storedBlocks[index].separatorBefore == nil
+                    || dirtyIndices.contains(index)
+                    || dirtyIndices.contains(index - 1) {
+                    storedBlocks[index].separatorBefore = serializer.canonicalSeparator(
+                        between: storedBlocks[index - 1].block.kind,
+                        and: storedBlocks[index].block.kind,
+                        lineEnding: lineEnding
+                    )
+                }
+                if storedBlocks[index].block.isDirty {
+                    storedBlocks[index].rawMarkdown = serializer.serializeDirtyBlock(
+                        at: index,
+                        in: storedBlocks,
+                        lineEnding: lineEnding,
+                        escapingMode: result.escapingMode
+                    )
+                    storedBlocks[index].block.isDirty = false
+                }
+            case .canonical:
+                if index == 0 {
+                    storedBlocks[index].separatorBefore = ""
+                } else {
+                    storedBlocks[index].separatorBefore = serializer.canonicalSeparator(
+                        between: storedBlocks[index - 1].block.kind,
+                        and: storedBlocks[index].block.kind,
+                        lineEnding: lineEnding
+                    )
+                }
                 storedBlocks[index].rawMarkdown = serializer.serializeDirtyBlock(
                     at: index,
                     in: storedBlocks,
-                    lineEnding: lineEnding
+                    lineEnding: lineEnding,
+                    escapingMode: result.escapingMode
                 )
                 storedBlocks[index].block.isDirty = false
             }
         }
+        if result.stage == .canonical {
+            trailingTrivia = serializer.canonicalTrailingNewline(from: trailingTrivia, lineEnding: lineEnding)
+        }
+        lineEndingProfile = LineEndingPreserver.analyze(result.markdown)
+        lineEnding = lineEndingProfile.defaultLineEnding
         hasStructuralChanges = false
         hasSourceEdits = false
         markHistoryDirtyAfterSave()
