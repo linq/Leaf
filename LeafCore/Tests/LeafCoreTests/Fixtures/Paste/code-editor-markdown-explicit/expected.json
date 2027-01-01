@@ -1,0 +1,24 @@
+{
+  "blocks": [
+    {
+      "kind": "heading",
+      "level": 1,
+      "runs": [{ "text": "Release Notes" }]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "unordered",
+      "depth": 0,
+      "runs": [{ "text": "Fast", "styles": ["bold"] }]
+    },
+    {
+      "kind": "listItem",
+      "listKind": "unordered",
+      "depth": 0,
+      "runs": [
+        { "text": "Keeps " },
+        { "text": "inline_code", "styles": ["code"] }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "id": "code-editor-markdown-fences",
+  "source": "Code Editor",
+  "copyAction": "select",
+  "description": "Code snippet containing embedded Markdown backtick fences (triple and quadruple backticks) copied from a monospace white-space:pre editor wrapper.",
+  "reviewNote": "Must paste as a single codeBlock and serialize with a 5-backtick fence so save/reload preserves the exact code verbatim."
+}

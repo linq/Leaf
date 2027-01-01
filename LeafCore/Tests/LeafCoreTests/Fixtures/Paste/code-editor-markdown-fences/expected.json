@@ -1,0 +1,9 @@
+{
+  "blocks": [
+    {
+      "kind": "codeBlock",
+      "language": "",
+      "code": "const sample = `\n```python\nprint(\"hi\")\n```\n````\nraw\n````\n`;"
+    }
+  ]
+}

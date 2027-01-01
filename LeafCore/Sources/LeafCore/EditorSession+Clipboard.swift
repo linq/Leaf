@@ -291,14 +291,7 @@ extension EditorSession {
            let range = normalizedRange(for: current),
            range.startIndex == range.endIndex,
            storedBlocks[range.startIndex].block.kind.isTextEditableHeavyBlock {
-            let rawText: String
-            if let plainText, !plainText.isEmpty {
-                rawText = plainText
-            } else if let html, !html.isEmpty {
-                rawText = ClipboardHTMLConverter().convert(html).plainText
-            } else {
-                rawText = ""
-            }
+            let rawText = SmartPasteResolver().resolveLiteralBlockText(plainText: plainText, html: html)
             guard !rawText.isEmpty else { return false }
             _ = replaceText(in: current, with: rawText)
             return true
