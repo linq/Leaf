@@ -239,6 +239,19 @@ final class LeafAppDelegate: NSObject, NSApplicationDelegate {
         )
         showOutlineItem.keyEquivalentModifierMask = [.command, .control]
         viewMenu.addItem(.separator())
+        let typewriterItem = viewMenu.addItem(
+            withTitle: "Typewriter Mode",
+            action: #selector(EditorCanvasHost.toggleTypewriterMode(_:)),
+            keyEquivalent: "t"
+        )
+        typewriterItem.keyEquivalentModifierMask = [.command, .control]
+        let paragraphFocusItem = viewMenu.addItem(
+            withTitle: "Paragraph Focus",
+            action: #selector(EditorCanvasHost.toggleParagraphFocus(_:)),
+            keyEquivalent: "F"
+        )
+        paragraphFocusItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(.separator())
         viewMenu.addItem(
             withTitle: "Source Mode",
             action: #selector(EditorCanvasHost.toggleSourceMode(_:)),

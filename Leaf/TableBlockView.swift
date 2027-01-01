@@ -107,6 +107,7 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
     /// landed on the display-only `TableCellHostView`, this view's gesture recognizers saw only the later
     /// clicks and AppKit would just place the caret, so `mouseDown` selects the word or paragraph itself.
     private var hasReceivedPrimaryClick = false
+    private var inputTrigger = CaretInputTriggerTracker()
 
     var coordinate: TableCellCoordinate {
         TableCellCoordinate(row: rowIndex, column: columnIndex)
@@ -363,13 +364,16 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
         updateTypingAttributes()
         if !stillSelectingFlag && window?.firstResponder === self {
             let rect = boundingRect(forUTF16Range: range.location..<range.location)
-            selectionCoordinator?.ensureVisible(rect: rect, in: self)
+            let trigger = inputTrigger.resolvedTrigger(isCollapsed: range.length == 0)
+            selectionCoordinator?.ensureVisible(rect: rect, in: self, trigger: trigger)
         }
     }
 
     // MARK: - Mouse & Link Popover
 
     override func mouseDown(with event: NSEvent) {
+        inputTrigger.beginPointer()
+        defer { inputTrigger.endPointer() }
         let viewPoint = convert(event.locationInWindow, from: nil)
         if event.clickCount == 1 {
             hasReceivedPrimaryClick = true
@@ -388,6 +392,8 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        inputTrigger.beginPointer()
+        defer { inputTrigger.endPointer() }
         if !hasMarkedText(), let coordinator = selectionCoordinator {
             coordinator.handleMouseDraggedForDragSelection(event)
             return
@@ -396,6 +402,8 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
     }
 
     override func mouseUp(with event: NSEvent) {
+        inputTrigger.beginPointer()
+        defer { inputTrigger.endPointer() }
         if !hasMarkedText(), let coordinator = selectionCoordinator {
             let wasSimpleClick = coordinator.handleMouseUpForDragSelection(event)
             if wasSimpleClick && event.clickCount == 1 && selectedRange().length == 0 {
@@ -698,11 +706,19 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
     // MARK: - Keyboard Navigation
 
     override func keyDown(with event: NSEvent) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         if !hasMarkedText() && event.isCommandReturn {
             onCommandEnter?()
             return
         }
         super.keyDown(with: event)
+    }
+
+    override func doCommand(by selector: Selector) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.doCommand(by: selector)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -746,6 +762,8 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
     }
 
     override func moveUp(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
             return
@@ -760,6 +778,8 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
     }
 
     override func moveDown(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
             return
@@ -774,6 +794,8 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
     }
 
     override func moveLeft(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
             return
@@ -788,6 +810,8 @@ final class TableCellTextView: NSTextView, TableCellPaletteProviding {
     }
 
     override func moveRight(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
             return
@@ -1682,7 +1706,11 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         focusCell(at: coord, utf16Offset: endOffset)
     }
 
-    func focusCell(at coordinate: TableCellCoordinate, utf16Offset: Int? = nil) {
+    func focusCell(
+        at coordinate: TableCellCoordinate,
+        utf16Offset: Int? = nil,
+        trigger: CaretRevealTrigger = .programmatic
+    ) {
         guard let target = cellView(at: coordinate) else { return }
         activeCell = coordinate
         isFocused = true
@@ -1692,6 +1720,10 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         let totalLen = (target.string as NSString).length
         let offset = utf16Offset.map { max(0, min($0, totalLen)) } ?? totalLen
         target.setSelectedRange(NSRange(location: offset, length: 0))
+        if trigger == .keyboard {
+            let rect = target.boundingRect(forUTF16Range: offset..<offset)
+            selectionCoordinator?.ensureVisible(rect: rect, in: target, trigger: .keyboard)
+        }
     }
 
     func restoreCellSelection(
@@ -1967,6 +1999,8 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             let coord = view.coordinate
             let (updatedCell, newCaret) = handler(self.blockID, coord, range, replacement)
             self.refreshCell(at: coord, with: updatedCell, caretOffset: newCaret)
+            let rect = view.boundingRect(forUTF16Range: newCaret..<newCaret)
+            self.selectionCoordinator?.ensureVisible(rect: rect, in: view, trigger: .keyboard)
             return newCaret
         }
 
@@ -1975,6 +2009,8 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             let coord = view.coordinate
             let (updatedCell, newCaret) = handler(self.blockID, coord, offset)
             self.refreshCell(at: coord, with: updatedCell, caretOffset: newCaret)
+            let rect = view.boundingRect(forUTF16Range: newCaret..<newCaret)
+            self.selectionCoordinator?.ensureVisible(rect: rect, in: view, trigger: .keyboard)
             return newCaret
         }
 
@@ -2034,7 +2070,10 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
         cellView.onEnter = { [weak self] view in
             guard let self else { return }
             if view.rowIndex + 1 < self.rowViews.count {
-                self.focusCell(at: TableCellCoordinate(row: view.rowIndex + 1, column: view.columnIndex))
+                self.focusCell(
+                    at: TableCellCoordinate(row: view.rowIndex + 1, column: view.columnIndex),
+                    trigger: .keyboard
+                )
             } else {
                 self.onExitBelow?(self.blockID)
             }
@@ -2063,13 +2102,13 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             if coord.column > 0 {
                 let prev = TableCellCoordinate(row: coord.row, column: coord.column - 1)
                 let endOffset = (self.tableData.cell(at: prev)?.plainText as NSString?)?.length ?? 0
-                self.focusCell(at: prev, utf16Offset: endOffset)
+                self.focusCell(at: prev, utf16Offset: endOffset, trigger: .keyboard)
                 return true
             }
             if coord.row > 0 {
                 let prev = TableCellCoordinate(row: coord.row - 1, column: max(0, self.tableData.columnCount - 1))
                 let endOffset = (self.tableData.cell(at: prev)?.plainText as NSString?)?.length ?? 0
-                self.focusCell(at: prev, utf16Offset: endOffset)
+                self.focusCell(at: prev, utf16Offset: endOffset, trigger: .keyboard)
                 return true
             }
             return self.handleNavigationResult(.exitedAbove(nil), updatedTable: nil)
@@ -2080,12 +2119,12 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
             let coord = view.coordinate
             if coord.column + 1 < self.tableData.columnCount {
                 let next = TableCellCoordinate(row: coord.row, column: coord.column + 1)
-                self.focusCell(at: next, utf16Offset: 0)
+                self.focusCell(at: next, utf16Offset: 0, trigger: .keyboard)
                 return true
             }
             if coord.row + 1 < self.tableData.rowCount {
                 let next = TableCellCoordinate(row: coord.row + 1, column: 0)
-                self.focusCell(at: next, utf16Offset: 0)
+                self.focusCell(at: next, utf16Offset: 0, trigger: .keyboard)
                 return true
             }
             return self.handleNavigationResult(.exitedBelow(nil), updatedTable: nil)
@@ -2129,7 +2168,7 @@ final class TableBlockView: NSView, HeavyBlockViewProtocol {
                 needsLayout = true
                 onHeightChanged?(true)
             }
-            focusCell(at: coord, utf16Offset: 0)
+            focusCell(at: coord, utf16Offset: 0, trigger: .keyboard)
             return true
         case .exitedAbove:
             let didExit = onNavigateOut?(blockID, .up) ?? false

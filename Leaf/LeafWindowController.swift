@@ -351,6 +351,14 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         canvasHost.toggleSourceMode(sender)
     }
 
+    @objc func toggleTypewriterMode(_ sender: Any?) {
+        canvasHost.toggleTypewriterMode(sender)
+    }
+
+    @objc func toggleParagraphFocus(_ sender: Any?) {
+        canvasHost.toggleParagraphFocus(sender)
+    }
+
     @objc func undo(_ sender: Any?) {
         canvasHost.undo(sender)
     }
@@ -565,6 +573,9 @@ final class LeafWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     private func handleWindowKeyEquivalent(_ event: NSEvent) -> Bool {
         if canvasHost.handleFindKeyEquivalent(event) {
+            return true
+        }
+        if canvasHost.handleWritingModeKeyEquivalent(event) {
             return true
         }
 

@@ -6,6 +6,34 @@ enum CanvasNavigationDirection {
     case down
 }
 
+enum CaretRevealTrigger {
+    case keyboard
+    case pointer
+    case programmatic
+}
+
+/// Tracks nested keyboard and pointer input scopes on `NSTextView` subclasses so caret-reveal
+/// callbacks reliably distinguish keyboard navigation from pointer clicks/drags.
+struct CaretInputTriggerTracker {
+    private var keyboardDepth = 0
+    private var pointerDepth = 0
+
+    mutating func beginKeyboard() { keyboardDepth += 1 }
+    mutating func endKeyboard() { keyboardDepth = max(0, keyboardDepth - 1) }
+    mutating func beginPointer() { pointerDepth += 1 }
+    mutating func endPointer() { pointerDepth = max(0, pointerDepth - 1) }
+
+    func resolvedTrigger(isCollapsed: Bool) -> CaretRevealTrigger {
+        if pointerDepth > 0 {
+            return .pointer
+        }
+        if keyboardDepth > 0 && isCollapsed {
+            return .keyboard
+        }
+        return .programmatic
+    }
+}
+
 extension NSEvent {
     private var primaryCommandModifiers: NSEvent.ModifierFlags {
         modifierFlags.intersection([.command, .option, .control, .shift])
@@ -18,6 +46,16 @@ extension NSEvent {
     var isCommandOptionT: Bool {
         primaryCommandModifiers == [.command, .option]
             && (keyCode == 17 || charactersIgnoringModifiers?.lowercased() == "t")
+    }
+
+    var isCommandControlT: Bool {
+        primaryCommandModifiers == [.command, .control]
+            && (keyCode == 17 || charactersIgnoringModifiers?.lowercased() == "t")
+    }
+
+    var isCommandShiftF: Bool {
+        primaryCommandModifiers == [.command, .shift]
+            && (keyCode == 3 || charactersIgnoringModifiers?.lowercased() == "f")
     }
 
     var isCommandSlash: Bool {
@@ -150,7 +188,13 @@ protocol CanvasSelectionCoordinating: AnyObject {
     func handleMouseDraggedForDragSelection(_ event: NSEvent)
     @discardableResult
     func handleMouseUpForDragSelection(_ event: NSEvent) -> Bool
-    func ensureVisible(rect: NSRect, in view: NSView)
+    func ensureVisible(rect: NSRect, in view: NSView, trigger: CaretRevealTrigger)
+}
+
+extension CanvasSelectionCoordinating {
+    func ensureVisible(rect: NSRect, in view: NSView) {
+        ensureVisible(rect: rect, in: view, trigger: .programmatic)
+    }
 }
 
 @MainActor
@@ -407,6 +451,7 @@ final class CodeEditorTextView: NSTextView {
     private var markedTextMutationDepth = 0
     var isSettingMarkedText: Bool { markedTextMutationDepth > 0 }
     private var verticalSelectionAnchorOffset: Int?
+    private var inputTrigger = CaretInputTriggerTracker()
 
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
@@ -504,6 +549,8 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        inputTrigger.beginPointer()
+        defer { inputTrigger.endPointer() }
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText() && event.clickCount == 1 && selectionCoordinator?.handleMouseDownForDragSelection(event) == true {
             return
@@ -512,6 +559,8 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        inputTrigger.beginPointer()
+        defer { inputTrigger.endPointer() }
         if !hasMarkedText(), let coordinator = selectionCoordinator {
             coordinator.handleMouseDraggedForDragSelection(event)
             return
@@ -520,6 +569,8 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        inputTrigger.beginPointer()
+        defer { inputTrigger.endPointer() }
         if !hasMarkedText(), let coordinator = selectionCoordinator {
             _ = coordinator.handleMouseUpForDragSelection(event)
             return
@@ -589,16 +640,26 @@ final class CodeEditorTextView: NSTextView {
         if hasMarkedText() {
             onComposingChanged?(false)
         }
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         super.insertText(string, replacementRange: replacementRange)
         onComposingChanged?(hasMarkedText())
     }
 
     override func keyDown(with event: NSEvent) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         if !hasMarkedText() && event.isCommandReturn {
             onCommandEnter?()
             return
         }
         super.keyDown(with: event)
+    }
+
+    override func doCommand(by selector: Selector) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.doCommand(by: selector)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -650,6 +711,8 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func moveUp(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
@@ -665,6 +728,8 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func moveDown(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
@@ -687,7 +752,9 @@ final class CodeEditorTextView: NSTextView {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
         guard !stillSelectingFlag && !isSettingMarkedText && !hasMarkedText() else { return }
         if window?.firstResponder === self {
-            selectionCoordinator?.ensureVisible(rect: caretRect(at: selectedRange().location), in: self)
+            let sel = selectedRange()
+            let trigger = inputTrigger.resolvedTrigger(isCollapsed: sel.length == 0)
+            selectionCoordinator?.ensureVisible(rect: caretRect(at: sel.location), in: self, trigger: trigger)
         }
     }
 
@@ -720,6 +787,8 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func moveLeft(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
@@ -735,6 +804,8 @@ final class CodeEditorTextView: NSTextView {
     }
 
     override func moveRight(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: false)

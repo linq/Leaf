@@ -14,9 +14,24 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         session.usesCanvasCrossSegmentHighlight
     }
 
-    func ensureVisible(rect: NSRect, in view: NSView) {
+    func ensureVisible(rect: NSRect, in view: NSView, trigger: CaretRevealTrigger) {
         guard view.isDescendant(of: documentContainer) else { return }
         let docRect = documentContainer.convert(rect, from: view)
+        if trigger == .pointer {
+            isTypewriterCenteredLocked = false
+            ensureDocumentRectVisible(docRect)
+            return
+        }
+        if trigger == .keyboard && isTypewriterModeActive {
+            let targetBlockID = activeCollapsedCaretBlockID()
+            if revealCaretRectWithTypewriterIfEligible(
+                docRect: docRect,
+                targetBlockID: targetBlockID,
+                animated: true
+            ) {
+                return
+            }
+        }
         ensureDocumentRectVisible(docRect)
     }
 
@@ -35,8 +50,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
             return
         }
         guard abs(targetY - currentY) > 0.5 else { return }
-        scrollView.contentView.scroll(to: NSPoint(x: visibleRect.minX, y: targetY))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        performLayoutOrProgrammaticScroll(toY: targetY)
     }
 
     // MARK: - Global Undo / Redo
@@ -89,6 +103,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         let structureChanged = previousIDs != session.canvasProjection.items.map(\.id)
         reloadFromSession(caretPosition: nil, animated: structureChanged)
         applySessionSelectionToRenderedViews(makeFirstResponder: !isFindBarVisible)
+        revealCollapsedCaretForKeyboardAction(animated: true)
         refreshFindMatchesIfVisible(scrollToActive: false)
         onUndoRedoApplied?()
         return true
@@ -115,6 +130,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         dismissImagePopover(restoreFocus: false)
 
         guard session.extendSelectionVertically(direction) != nil else { return }
+        isTypewriterCenteredLocked = false
         applySessionSelectionToRenderedViews(makeFirstResponder: true)
     }
 
@@ -122,6 +138,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         guard session.mode == .rendered else { return }
         guard session.collapseSelection(toStart: toStart) != nil else { return }
         applySessionSelectionToRenderedViews(makeFirstResponder: true)
+        revealCollapsedCaretForKeyboardAction(animated: true)
     }
 
     func replaceCrossBlockSelection(with text: String) {
@@ -155,6 +172,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         let structureChanged = previousIDs != session.canvasProjection.items.map(\.id)
         reloadFromSession(caretPosition: caret, animated: structureChanged)
         syncSelectionHighlights()
+        revealCollapsedCaretForKeyboardAction(animated: true)
         notifyDocumentDidMutate()
     }
 
@@ -264,6 +282,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
         let structureChanged = previousIDs != session.canvasProjection.items.map(\.id)
         reloadFromSession(caretPosition: nil, animated: structureChanged)
         applySessionSelectionToRenderedViews(makeFirstResponder: true)
+        revealCollapsedCaretForKeyboardAction(animated: true)
         notifyDocumentDidMutate()
         return true
     }
@@ -307,6 +326,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
                 heavyView.setCrossBlockSelection(highlight)
             }
         }
+        syncParagraphFocus(animated: true)
     }
 
     // MARK: - Mouse Drag Selection Across Flow Segments & Heavy Blocks
@@ -341,6 +361,7 @@ extension EditorCanvasHost: CanvasSelectionCoordinating {
     func beginDragSelection(atDocumentPoint docPoint: NSPoint, extending: Bool = false) {
         dismissLinkPopover()
         dismissImagePopover(restoreFocus: false)
+        isTypewriterCenteredLocked = false
 
         guard let targetPos = documentPosition(atDocumentPoint: docPoint) else { return }
 

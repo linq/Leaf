@@ -209,31 +209,71 @@ final class LeafTextLayoutFragment: NSTextLayoutFragment {
         }
     }
 
+    private func resolvedParagraphFocusAlpha(for blockID: BlockID?) -> CGFloat {
+        guard let blockID, let owner = ownerTextView else { return 1.0 }
+        return MainActor.assumeIsolated {
+            owner.effectiveParagraphFocusAlpha(for: blockID)
+        }
+    }
+
     override func draw(at point: CGPoint, in context: CGContext) {
         let appearance = resolvedAppearanceContext()
-        for entry in buildEntries(origin: point) {
-            context.saveGState()
-            draw(entry.decoration, palette: appearance.palette, in: context)
-            context.restoreGState()
-        }
+        let entries = buildEntries(origin: point)
+        let primaryBlockID = resolvedDescriptor()?.blockID
+        let contentAlpha = resolvedParagraphFocusAlpha(for: primaryBlockID)
+        let trailingDescriptor = trailingExtraLineDescriptor()
+        let trailingAlpha = trailingDescriptor.map { resolvedParagraphFocusAlpha(for: $0.blockID) } ?? contentAlpha
+        let layerRect = renderingSurfaceBounds.offsetBy(dx: point.x, dy: point.y)
 
-        let codePills = inlineCodePillRects(origin: point)
-        if !codePills.isEmpty {
-            context.saveGState()
-            let fillColor = appearance.palette.inlineCodeFill.cgColor
-            let strokeColor = appearance.palette.inlineCodeBorder.cgColor
-            context.setFillColor(fillColor)
-            context.setStrokeColor(strokeColor)
-            context.setLineWidth(1.0)
-            for rect in codePills {
-                let path = CGPath(roundedRect: rect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
-                context.addPath(path)
-                context.drawPath(using: .fillStroke)
+        func drawWithAlpha(_ alpha: CGFloat, _ body: () -> Void) {
+            guard alpha < 0.999 else {
+                body()
+                return
             }
+            context.saveGState()
+            context.setAlpha(alpha)
+            context.beginTransparencyLayer(in: layerRect, auxiliaryInfo: nil)
+            body()
+            context.endTransparencyLayer()
             context.restoreGState()
         }
 
-        super.draw(at: point, in: context)
+        let primaryEntries = trailingDescriptor != nil ? Array(entries.dropLast()) : entries
+        let trailingEntry = trailingDescriptor != nil ? entries.last : nil
+
+        drawWithAlpha(contentAlpha) {
+            for entry in primaryEntries {
+                context.saveGState()
+                draw(entry.decoration, palette: appearance.palette, in: context)
+                context.restoreGState()
+            }
+
+            let codePills = inlineCodePillRects(origin: point)
+            if !codePills.isEmpty {
+                context.saveGState()
+                let fillColor = appearance.palette.inlineCodeFill.cgColor
+                let strokeColor = appearance.palette.inlineCodeBorder.cgColor
+                context.setFillColor(fillColor)
+                context.setStrokeColor(strokeColor)
+                context.setLineWidth(1.0)
+                for rect in codePills {
+                    let path = CGPath(roundedRect: rect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
+                    context.addPath(path)
+                    context.drawPath(using: .fillStroke)
+                }
+                context.restoreGState()
+            }
+
+            super.draw(at: point, in: context)
+        }
+
+        if let trailingEntry {
+            drawWithAlpha(trailingAlpha) {
+                context.saveGState()
+                draw(trailingEntry.decoration, palette: appearance.palette, in: context)
+                context.restoreGState()
+            }
+        }
     }
 
     func inlineCodePillRects(origin: CGPoint) -> [CGRect] {
@@ -556,6 +596,12 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     private(set) var crossBlockSelectedRange: Range<Int>?
     private(set) var findMatchRanges: [Range<Int>] = []
     private(set) var activeFindMatchRange: Range<Int>?
+    private(set) var paragraphFocusEnabled: Bool = false
+    private(set) var paragraphFocusActiveBlockIDs: Set<BlockID> = []
+    private var paragraphFocusDisplayAlphas: [BlockID: CGFloat] = [:]
+    private var paragraphFocusStartAlphas: [BlockID: CGFloat] = [:]
+    private var paragraphFocusTargetAlphas: [BlockID: CGFloat] = [:]
+    private let paragraphFocusAnimator = EaseOutAnimationDriver()
     let smoothCaret = SmoothCaretController()
     var reduceMotionProvider: (() -> Bool)?
     private var modelSyncDepth = 0
@@ -563,6 +609,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     private var isSettingMarkedText = false
     private var preMarkedSelection: DocumentSelection?
     private var verticalSelectionAnchorOffset: Int?
+    private var inputTrigger = CaretInputTriggerTracker()
     private var windowKeyObservers: [NotificationToken] = []
     private var cachedRequiredHeightWidth: CGFloat?
     private var cachedRequiredHeight: CGFloat?
@@ -901,6 +948,7 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     /// Breaks TextKit 2 delegate back-references and releases all document text/callbacks
     /// when a FlowTextView is permanently unmounted or its window closes.
     func teardownForRemoval() {
+        paragraphFocusAnimator.stop()
         windowKeyObservers.removeAll()
         smoothCaret.deactivate(resetMetrics: true)
         smoothCaret.caretLayer.removeFromSuperlayer()
@@ -1045,6 +1093,34 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             }
         }
         return result
+    }
+
+    func blockBoundingRect(for blockID: BlockID) -> NSRect? {
+        guard let block = currentSegment.blocks.first(where: { $0.id == blockID }) else {
+            return nil
+        }
+        let startPos = DocumentPosition(blockID: blockID, utf16Offset: 0)
+        let endPos = DocumentPosition(blockID: blockID, utf16Offset: (block.plainText as NSString).length)
+        guard let startOffset = currentSegment.segmentUTF16Offset(for: startPos),
+              let endOffset = currentSegment.segmentUTF16Offset(for: endPos) else {
+            return nil
+        }
+        guard let layoutManager = textLayoutManager else { return nil }
+        let docRange = layoutManager.documentRange
+        layoutManager.ensureLayout(for: docRange)
+        let origin = textContainerOrigin
+
+        if let startLoc = layoutManager.location(docRange.location, offsetBy: startOffset),
+           let fragment = layoutManager.textLayoutFragment(for: startLoc) {
+            if startOffset == endOffset {
+                return fragment.layoutFragmentFrame.offsetBy(dx: origin.x, dy: origin.y)
+            }
+            if let endLoc = layoutManager.location(docRange.location, offsetBy: endOffset),
+               layoutManager.textLayoutFragment(for: endLoc) === fragment {
+                return fragment.layoutFragmentFrame.offsetBy(dx: origin.x, dy: origin.y)
+            }
+        }
+        return boundingRect(for: DocumentSelection(anchor: startPos, focus: endPos))
     }
 
     func boundingRect(for selection: DocumentSelection) -> NSRect {
@@ -1299,6 +1375,99 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         needsDisplay = true
     }
 
+    // MARK: - Paragraph Focus Dimming
+
+    func effectiveParagraphFocusAlpha(for blockID: BlockID) -> CGFloat {
+        if let display = paragraphFocusDisplayAlphas[blockID] {
+            return display
+        }
+        guard paragraphFocusEnabled else { return 1.0 }
+        return paragraphFocusActiveBlockIDs.contains(blockID) ? 1.0 : EditorCanvasHost.paragraphFocusDimmedAlpha
+    }
+
+    func setParagraphFocus(
+        enabled: Bool,
+        activeBlockIDs: Set<BlockID>,
+        animated: Bool,
+        duration: TimeInterval = LeafMotion.standardDuration
+    ) {
+        let previousEnabled = paragraphFocusEnabled
+        paragraphFocusEnabled = enabled
+        paragraphFocusActiveBlockIDs = activeBlockIDs
+
+        var startAlphas: [BlockID: CGFloat] = [:]
+        var targetAlphas: [BlockID: CGFloat] = [:]
+        var hasChange = (previousEnabled != enabled)
+
+        for block in currentSegment.blocks {
+            let current = paragraphFocusDisplayAlphas[block.id] ?? (previousEnabled ? (paragraphFocusTargetAlphas[block.id] ?? 1.0) : 1.0)
+            let target: CGFloat = (!enabled || activeBlockIDs.contains(block.id)) ? 1.0 : EditorCanvasHost.paragraphFocusDimmedAlpha
+            startAlphas[block.id] = current
+            targetAlphas[block.id] = target
+            if abs(current - target) > 0.005 {
+                hasChange = true
+            }
+        }
+
+        guard hasChange else {
+            if !enabled {
+                paragraphFocusAnimator.stop()
+                paragraphFocusDisplayAlphas.removeAll()
+                paragraphFocusTargetAlphas.removeAll()
+            }
+            return
+        }
+
+        if animated && duration > 0 {
+            paragraphFocusStartAlphas = startAlphas
+            paragraphFocusTargetAlphas = targetAlphas
+            paragraphFocusDisplayAlphas = startAlphas
+            paragraphFocusAnimator.start(
+                duration: duration,
+                onFrame: { [weak self] eased in
+                    guard let self else { return }
+                    for (blockID, target) in self.paragraphFocusTargetAlphas {
+                        let start = self.paragraphFocusStartAlphas[blockID] ?? 1.0
+                        self.paragraphFocusDisplayAlphas[blockID] = start + (target - start) * eased
+                    }
+                    self.invalidateParagraphFocusRendering()
+                },
+                onComplete: { [weak self] in
+                    guard let self else { return }
+                    if self.paragraphFocusEnabled {
+                        self.paragraphFocusDisplayAlphas = self.paragraphFocusTargetAlphas
+                    } else {
+                        self.paragraphFocusDisplayAlphas.removeAll()
+                    }
+                    self.invalidateParagraphFocusRendering()
+                }
+            )
+            invalidateParagraphFocusRendering()
+        } else {
+            paragraphFocusAnimator.stop()
+            paragraphFocusTargetAlphas = targetAlphas
+            if enabled {
+                paragraphFocusDisplayAlphas = targetAlphas
+            } else {
+                paragraphFocusDisplayAlphas.removeAll()
+            }
+            invalidateParagraphFocusRendering()
+        }
+    }
+
+    private func invalidateParagraphFocusRendering() {
+        if let layoutManager = textLayoutManager {
+            layoutManager.invalidateRenderingAttributes(for: layoutManager.documentRange)
+        }
+        needsDisplay = true
+        for subview in subviews {
+            subview.needsDisplay = true
+            subview.layer?.setNeedsDisplay()
+            subview.layer?.sublayers?.forEach { $0.setNeedsDisplay() }
+        }
+        layer?.setNeedsDisplay()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if let range = crossBlockSelectedRange {
             drawCrossBlockSelectionHighlight(for: range)
@@ -1415,6 +1584,14 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     func apply(segment: FlowSegment, caretPosition: DocumentPosition?, deferLayout: Bool = false) {
         currentSegment = segment
+        if paragraphFocusEnabled {
+            var updatedAlphas: [BlockID: CGFloat] = [:]
+            for block in segment.blocks {
+                let target: CGFloat = paragraphFocusActiveBlockIDs.contains(block.id) ? 1.0 : EditorCanvasHost.paragraphFocusDimmedAlpha
+                updatedAlphas[block.id] = paragraphFocusDisplayAlphas[block.id] ?? target
+            }
+            paragraphFocusDisplayAlphas = updatedAlphas
+        }
         cachedRequiredHeightWidth = nil
         cachedRequiredHeight = nil
 
@@ -1539,7 +1716,15 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     override func keyDown(with event: NSEvent) {
         prepareForInput()
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         super.keyDown(with: event)
+    }
+
+    override func doCommand(by selector: Selector) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.doCommand(by: selector)
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -1601,12 +1786,15 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         scrollCaretIntoVisibleCanvas(at: offset)
     }
 
-    private func scrollCaretIntoVisibleCanvas(at utf16Offset: Int? = nil) {
+    private func scrollCaretIntoVisibleCanvas(
+        at utf16Offset: Int? = nil,
+        trigger: CaretRevealTrigger = .programmatic
+    ) {
         guard let coordinator = selectionCoordinator else { return }
         let offset = utf16Offset ?? selectedRange().location
         let useUpstream = utf16Offset == nil && selectionAffinity == .upstream
         guard let rect = caretRect(forSegmentUTF16Offset: offset, useUpstreamAffinity: useUpstream) else { return }
-        coordinator.ensureVisible(rect: rect, in: self)
+        coordinator.ensureVisible(rect: rect, in: self, trigger: trigger)
     }
 
     func restoreSelection(_ selection: DocumentSelection, makeFirstResponder: Bool) {
@@ -1656,6 +1844,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func moveUp(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
@@ -1671,6 +1861,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func moveDown(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
@@ -1686,6 +1878,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func moveLeft(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: true)
@@ -1701,6 +1895,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func moveRight(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
         verticalSelectionAnchorOffset = nil
         if !hasMarkedText(), selectionCoordinator?.hasCanvasCrossSegmentSelection == true {
             selectionCoordinator?.collapseCrossBlockSelection(toStart: false)
@@ -1713,6 +1909,54 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
             }
         }
         super.moveRight(sender)
+    }
+
+    override func moveWordLeft(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.moveWordLeft(sender)
+    }
+
+    override func moveWordRight(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.moveWordRight(sender)
+    }
+
+    override func moveToBeginningOfLine(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.moveToBeginningOfLine(sender)
+    }
+
+    override func moveToEndOfLine(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.moveToEndOfLine(sender)
+    }
+
+    override func moveToBeginningOfParagraph(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.moveToBeginningOfParagraph(sender)
+    }
+
+    override func moveToEndOfParagraph(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.moveToEndOfParagraph(sender)
+    }
+
+    override func moveToBeginningOfDocument(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.moveToBeginningOfDocument(sender)
+    }
+
+    override func moveToEndOfDocument(_ sender: Any?) {
+        inputTrigger.beginKeyboard()
+        defer { inputTrigger.endKeyboard() }
+        super.moveToEndOfDocument(sender)
     }
 
     override func moveUpAndModifySelection(_ sender: Any?) {
@@ -1854,6 +2098,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
 
     override func mouseDown(with event: NSEvent) {
         prepareForInput()
+        inputTrigger.beginPointer()
+        defer { inputTrigger.endPointer() }
         verticalSelectionAnchorOffset = nil
         let viewPoint = convert(event.locationInWindow, from: nil)
         if handleTaskCheckboxClick(atViewPoint: viewPoint) {
@@ -1869,6 +2115,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        inputTrigger.beginPointer()
+        defer { inputTrigger.endPointer() }
         if !hasMarkedText(), let coordinator = selectionCoordinator {
             coordinator.handleMouseDraggedForDragSelection(event)
             return
@@ -1877,6 +2125,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        inputTrigger.beginPointer()
+        defer { inputTrigger.endPointer() }
         if !hasMarkedText(), let coordinator = selectionCoordinator {
             let wasSimpleClick = coordinator.handleMouseUpForDragSelection(event)
             if wasSimpleClick && event.clickCount == 1 && selectedRange().length == 0 {
@@ -2047,7 +2297,8 @@ final class FlowTextView: NSTextView, NSTextLayoutManagerDelegate {
         }
         syncSmoothCaret(animated: !stillSelectingFlag)
         if !stillSelectingFlag && primaryRange.length == 0 && window?.firstResponder === self {
-            scrollCaretIntoVisibleCanvas()
+            let trigger = inputTrigger.resolvedTrigger(isCollapsed: true)
+            scrollCaretIntoVisibleCanvas(trigger: trigger)
         }
     }
 

@@ -3,6 +3,15 @@ import LeafCore
 import QuartzCore
 import SwiftUI
 
+internal final class LeafCanvasScrollView: NSScrollView {
+    var onUserManualScroll: (() -> Void)?
+
+    override func scrollWheel(with event: NSEvent) {
+        onUserManualScroll?()
+        super.scrollWheel(with: event)
+    }
+}
+
 internal final class FlippedCanvasDocumentView: NSView {
     override var isFlipped: Bool { true }
     var onMouseDown: ((NSEvent) -> Bool)?
@@ -75,7 +84,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         weak var imageView: ImageBlockView?
     }
 
-    let scrollView = NSScrollView()
+    let scrollView = LeafCanvasScrollView()
     internal var _sourceEditorView: SourceModeEditorView?
     internal var _externalChangeBanner: ExternalChangeBannerView?
     internal var _findReplaceBar: FindReplaceBarView?
@@ -107,6 +116,22 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     internal(set) var findOptions = FindOptions(isCaseSensitive: false)
     internal(set) var lastFindScrollUsedAnimation: Bool = false
     internal(set) var lastFindScrollDuration: TimeInterval = 0
+    internal(set) var isTypewriterCenteredLocked: Bool = false
+    internal(set) var isTypewriterUserScrolledAway: Bool = false
+    internal(set) var lastTypewriterScrollUsedAnimation: Bool = false
+    internal(set) var lastTypewriterScrollDuration: TimeInterval = 0
+    internal(set) var lastTypewriterScrollTargetY: CGFloat?
+    internal let typewriterScrollAnimator = EaseOutAnimationDriver()
+    internal var typewriterAnimationStartY: CGFloat = 0
+    internal var typewriterAnimationTargetY: CGFloat?
+    internal var isProgrammaticCanvasScrolling: Bool = false
+    internal var isAdjustingScrollForLayout: Bool = false
+    internal var lastObservedScrollY: CGFloat = 0
+    static let paragraphFocusDimmedAlpha: CGFloat = 0.3
+    internal(set) var paragraphFocusActiveBlockIDs: Set<BlockID> = []
+    internal(set) var lastParagraphFocusTransitionUsedAnimation: Bool = false
+    internal(set) var lastParagraphFocusTransitionDuration: TimeInterval = 0
+    internal var lastSyncedParagraphFocusActive: Bool = false
     private(set) var lastLayoutUsedAnimation: Bool = false
     private(set) var lastAnimationDuration: TimeInterval = 0
     private(set) var lastModeTransitionUsedAnimation: Bool = false
@@ -174,7 +199,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     private let horizontalMargin: CGFloat = 56
     private var maxReadingWidth: CGFloat { CGFloat(appearanceStore.preferences.maxReadingWidth) }
     private let topPadding: CGFloat = 24
-    private let bottomPadding: CGFloat = 48
+    internal let bottomPadding: CGFloat = 48
     private let segmentGap: CGFloat = 12
     static let transitionDuration: TimeInterval = LeafMotion.standardDuration
 
@@ -214,6 +239,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     func teardown() {
+        stopTypewriterAnimation()
         dismissLinkPopover()
         dismissImagePopover(restoreFocus: false)
         cachedMeasuredHeights.removeAll()
@@ -282,18 +308,22 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             imagePopover.appearance = palette.forcedAppearance
         }
 
+        if !isTypewriterModeActive {
+            cancelTypewriterScrollAndClearLock()
+        }
+
         if relayout {
             layoutCanvasItems(animated: false, newlyInserted: [])
             let maxY = max(0, documentContainer.frame.height - scrollView.contentSize.height)
             let clampedY = max(0, min(savedRenderedScroll.y, maxY))
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
+            performLayoutOrProgrammaticScroll(toY: clampedY)
             if session.mode == .source, let savedSourceScroll {
                 _sourceEditorView?.restoreScrollOrigin(savedSourceScroll)
             }
         }
 
         CATransaction.commit()
+        syncParagraphFocus(animated: relayout, forceSync: true)
     }
 
     private func observeAppearanceAndAccessibilityChanges() {
@@ -325,13 +355,21 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     }
 
     override func layout() {
+        let previousAdjusting = isAdjustingScrollForLayout
+        isAdjustingScrollForLayout = true
         super.layout()
         let (viewportWidth, contentWidth) = currentContentWidth()
         let minHeight = scrollView.contentSize.height > 0 ? scrollView.contentSize.height : bounds.height
-        if abs(viewportWidth - lastLaidOutViewportWidth) > 0.5
+        let viewportChanged = abs(viewportWidth - lastLaidOutViewportWidth) > 0.5
             || abs(contentWidth - lastLaidOutContentWidth) > 0.5
-            || abs(minHeight - lastLaidOutMinHeight) > 0.5 {
+            || abs(minHeight - lastLaidOutMinHeight) > 0.5
+        if viewportChanged {
             layoutCanvasItems(animated: false, newlyInserted: [])
+        }
+        lastObservedScrollY = scrollView.contentView.bounds.minY
+        isAdjustingScrollForLayout = previousAdjusting
+        if viewportChanged {
+            recenterTypewriterCaretIfLockedAfterViewportChange()
         }
     }
 
@@ -361,6 +399,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             }
         }
 
+        if handleWritingModeKeyEquivalent(event) {
+            return true
+        }
         if event.isCommandSlash, isResponderInEditingCanvas {
             if isAnyTextViewComposing() || session.isComposing {
                 return true
@@ -438,6 +479,14 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             menuItem.state = session.mode == .source ? .on : .off
             return !session.isComposing && !isAnyTextViewComposing()
         }
+        if menuItem.action == #selector(toggleTypewriterMode(_:)) {
+            menuItem.state = appearanceStore.typewriterModeEnabled ? .on : .off
+            return true
+        }
+        if menuItem.action == #selector(toggleParagraphFocus(_:)) {
+            menuItem.state = appearanceStore.paragraphFocusEnabled ? .on : .off
+            return true
+        }
         if menuItem.action == #selector(insertTable(_:)) || menuItem.action == #selector(editLink(_:)) {
             return session.mode == .rendered && !session.isComposing && !isAnyTextViewComposing()
         }
@@ -476,7 +525,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
         switch targetMode {
         case .source:
+            cancelTypewriterScrollAndClearLock()
             session.setMode(.source)
+            layoutCanvasItems(animated: false, newlyInserted: [])
             sourceEditorView.loadSourceText(session.sourceText, preservingScrollAndSelection: false)
             incomingView = sourceEditorView
             outgoingView = scrollView
@@ -539,6 +590,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             }
         }
         notifyOutlineDidChange()
+        syncParagraphFocus(animated: false, forceSync: true)
         refreshFindMatchesIfVisible(scrollToActive: false)
     }
 
@@ -624,8 +676,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             // Restore vertical scroll origin after layout/selection sync so silent reload never jumps.
             let maxY = max(0, documentContainer.frame.height - scrollView.contentSize.height)
             let clampedY = max(0, min(savedScrollOrigin.y, maxY))
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
+            performLayoutOrProgrammaticScroll(toY: clampedY)
             notifyOutlineDidChange()
             refreshFindMatchesIfVisible(scrollToActive: false)
 
@@ -992,6 +1043,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
         syncSelectionHighlightsForMountedView(view, item: item)
         syncFindHighlightsForMountedView(view, item: item)
+        syncParagraphFocusForMountedView(view, item: item)
         return view
     }
 
@@ -1182,6 +1234,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             self?.handleMouseUpForDragSelection(event) ?? true
         }
         scrollView.documentView = documentContainer
+        scrollView.onUserManualScroll = { [weak self] in
+            self?.handleUserManualScroll()
+        }
         scrollView.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(
             self,
@@ -1189,10 +1244,20 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             name: NSView.boundsDidChangeNotification,
             object: scrollView.contentView
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleLiveScrollWillStartNotification(_:)),
+            name: NSScrollView.willStartLiveScrollNotification,
+            object: scrollView
+        )
     }
 
     @objc private func handleScrollBoundsDidChangeNotification(_ notification: Notification) {
         handleCanvasScrollDidChange()
+    }
+
+    @objc private func handleLiveScrollWillStartNotification(_ notification: Notification) {
+        handleUserManualScroll()
     }
 
     internal func ensureSourceEditorView() -> SourceModeEditorView {
@@ -1291,6 +1356,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             guard let self else { return selection.focus }
             let caret = self.session.replaceText(in: selection, with: replacement)
             self.reloadFromSession(caretPosition: caret, animated: false)
+            self.revealCollapsedCaretForKeyboardAction(animated: true)
             self.notifyDocumentDidMutate()
             return caret
         }
@@ -1300,6 +1366,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             let caret = self.session.insertParagraphBreak(at: position)
             let splitOccurred = self.session.canvasProjection.items.count != oldCount
             self.reloadFromSession(caretPosition: caret, animated: splitOccurred)
+            self.revealCollapsedCaretForKeyboardAction(animated: true)
             self.notifyDocumentDidMutate()
             return caret
         }
@@ -1309,6 +1376,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             let caret = self.session.replaceSelectionWithParagraphBreak(selection)
             let splitOccurred = self.session.canvasProjection.items.count != oldCount
             self.reloadFromSession(caretPosition: caret, animated: splitOccurred)
+            self.revealCollapsedCaretForKeyboardAction(animated: true)
             self.notifyDocumentDidMutate()
             return caret
         }
@@ -1320,6 +1388,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             if self.session.blocks != hadBlocks || self.session.selection?.focus != position {
                 let merged = self.session.canvasProjection.items.count != oldCount
                 self.reloadFromSession(caretPosition: caret, animated: merged)
+                self.revealCollapsedCaretForKeyboardAction(animated: true)
                 if self.session.blocks != hadBlocks {
                     self.notifyDocumentDidMutate()
                 }
@@ -1344,7 +1413,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             self?.performBlockAction { $0.outdentBlock(at: blockID) } ?? false
         }
         view.onToggleTaskItem = { [weak self] blockID in
-            self?.performBlockAction { $0.toggleTaskItem(at: blockID) } ?? false
+            self?.performBlockAction(revealCaret: false) { $0.toggleTaskItem(at: blockID) } ?? false
         }
         view.onTypingStyleQuery = { [weak self] in
             self?.session.currentTypingStyle ?? .plain
@@ -1900,6 +1969,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         updateActiveOutlineHeading(blockID)
 
         isProgrammaticOutlineScrolling = true
+        isTypewriterCenteredLocked = false
         applySessionSelectionToRenderedViews(makeFirstResponder: true)
         if scrollView.contentView.bounds.origin != startingOrigin {
             scrollView.contentView.scroll(to: startingOrigin)
@@ -1916,7 +1986,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         ) { [weak self] in
             guard let self, self.programmaticScrollToken == token else { return }
             self.isProgrammaticOutlineScrolling = false
+            self.lastObservedScrollY = self.scrollView.contentView.bounds.minY
         }
+        lastObservedScrollY = targetY
         return true
     }
 
@@ -1998,10 +2070,16 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
     private func handleCanvasScrollDidChange() {
         guard session.mode == .rendered else { return }
+        let currentY = scrollView.contentView.bounds.minY
+        let scrollChanged = abs(currentY - lastObservedScrollY) > 0.5
+        if scrollChanged && !isProgrammaticCanvasScrolling && !isProgrammaticOutlineScrolling && !isAdjustingScrollForLayout {
+            handleUserManualScroll()
+        }
+        lastObservedScrollY = currentY
+
         updateViewportVirtualization()
         updateImageViewportVisibility()
         guard !isProgrammaticOutlineScrolling else { return }
-        let currentY = scrollView.contentView.bounds.minY
         if let pinned = pinnedActiveOutlineHeadingID, let targetY = lastProgrammaticScrollTargetY {
             if abs(currentY - targetY) <= 2.0 {
                 updateActiveOutlineHeading(pinned)
@@ -2055,6 +2133,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
         let caret = session.deleteHeavyBlock(at: blockID)
         reloadFromSession(caretPosition: caret, animated: true)
+        revealCollapsedCaretForKeyboardAction(animated: true)
         notifyDocumentDidMutate()
     }
 
@@ -2310,6 +2389,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
     internal func exitHeavyBlockBelow(_ blockID: BlockID) {
         let caret = session.exitHeavyBlockBelow(at: blockID)
         reloadFromSession(caretPosition: caret, animated: true)
+        revealCollapsedCaretForKeyboardAction(animated: true)
         notifyDocumentDidMutate()
     }
 
@@ -2319,9 +2399,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let insertedParagraph = session.blocks.count != oldCount
         if insertedParagraph {
             reloadFromSession(caretPosition: caret, animated: true)
+            revealCollapsedCaretForKeyboardAction(animated: true)
             notifyDocumentDidMutate()
         } else {
             focusPositionIfNeeded(caret, forceResponderTransfer: true)
+            revealCollapsedCaretForKeyboardAction(animated: true)
         }
     }
 
@@ -2335,6 +2417,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
             return false
         }
         focusCanvasItem(at: targetIndex, fromAbove: direction == .down)
+        revealCollapsedCaretForKeyboardAction(animated: true)
         return true
     }
 
@@ -2358,6 +2441,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                         session.setSelection(.collapsed(at: DocumentPosition(blockID: lastBlock.id, utf16Offset: endOffset)))
                     }
                 }
+                syncSelectionHighlights()
                 syncActiveOutlineHeadingFromSelection()
             }
         case .heavyBlock(let block):
@@ -2386,6 +2470,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     ensureDocumentRectVisible(view.frame)
                 }
             }
+            syncSelectionHighlights()
             syncActiveOutlineHeadingFromSelection()
         }
     }
@@ -2589,10 +2674,11 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 let exactHeight = measureMountedViewHeight(view, forWidth: contentWidth)
                 cachedMeasuredHeights[item.id] = (contentWidth, exactHeight)
                 view.frame = NSRect(x: frame.minX, y: frame.minY, width: frame.width, height: exactHeight)
-                view.alphaValue = 1.0
+                view.alphaValue = targetViewAlpha(for: item)
                 (view as? FlowTextView)?.refreshViewportLayout()
                 syncSelectionHighlightsForMountedView(view, item: item)
                 syncFindHighlightsForMountedView(view, item: item)
+                syncParagraphFocusForMountedView(view, item: item)
 
                 if abs(exactHeight - frame.height) > 0.5 {
                     didChangeHeights = true
@@ -2646,14 +2732,17 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         itemFrames = newFrames
         let contentBottom = canvasItems.isEmpty ? topPadding : y
         let minHeight = scrollView.contentSize.height > 0 ? scrollView.contentSize.height : bounds.height
-        let documentHeight = max(minHeight, contentBottom + bottomPadding)
+        let documentHeight = max(minHeight, contentBottom + effectiveBottomPadding(viewportHeight: minHeight))
+        let previousAdjusting = isAdjustingScrollForLayout
+        isAdjustingScrollForLayout = true
         documentContainer.frame = NSRect(x: 0, y: 0, width: viewportWidth, height: documentHeight)
+        lastObservedScrollY = scrollView.contentView.bounds.minY
+        isAdjustingScrollForLayout = previousAdjusting
 
         if adjustingScrollAboveViewport && abs(aboveViewportDeltaY) > 0.5 {
             let maxY = max(0, documentHeight - scrollView.contentSize.height)
             let adjustedY = max(0, min(visibleTop + aboveViewportDeltaY, maxY))
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: adjustedY))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
+            performLayoutOrProgrammaticScroll(toY: adjustedY)
         }
         rebuildCachedHeadingOffsets()
     }
@@ -2670,14 +2759,14 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         var y = initialTopY(for: measured.map(\.item))
         var newFrames: [UUID: NSRect] = [:]
         newFrames.reserveCapacity(measured.count)
-        var targetFrames: [(NSView, NSRect)] = []
+        var targetFrames: [(CanvasItem, NSView, NSRect)] = []
         targetFrames.reserveCapacity(mountedViews.count)
 
         for (idx, entry) in measured.enumerated() {
             let rect = NSRect(x: originX, y: y, width: contentWidth, height: entry.height)
             newFrames[entry.item.id] = rect
             if let view = mountedViews[entry.item.id] {
-                targetFrames.append((view, rect))
+                targetFrames.append((entry.item, view, rect))
             }
             y += entry.height
             if idx + 1 < measured.count {
@@ -2688,13 +2777,17 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
 
         let contentBottom = measured.isEmpty ? topPadding : y
         let minHeight = scrollView.contentSize.height > 0 ? scrollView.contentSize.height : bounds.height
-        let documentHeight = max(minHeight, contentBottom + bottomPadding)
+        let documentHeight = max(minHeight, contentBottom + effectiveBottomPadding(viewportHeight: minHeight))
 
         lastLaidOutViewportWidth = viewportWidth
         lastLaidOutContentWidth = contentWidth
         lastLaidOutMinHeight = minHeight
 
+        let previousAdjusting = isAdjustingScrollForLayout
+        isAdjustingScrollForLayout = true
         documentContainer.frame = NSRect(x: 0, y: 0, width: viewportWidth, height: documentHeight)
+        lastObservedScrollY = scrollView.contentView.bounds.minY
+        isAdjustingScrollForLayout = previousAdjusting
 
         let useAnimation = animated && !shouldReduceMotion()
         lastLayoutUsedAnimation = useAnimation
@@ -2703,7 +2796,8 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         let insertedSet = Set(newlyInserted.map(ObjectIdentifier.init))
         // Preserve full target height on newly inserted views and growing FlowTextViews from frame 0
         // so TextKit 2 never clips bottom lines during split, merge, or block-morph animations.
-        for (view, targetRect) in targetFrames {
+        for (item, view, targetRect) in targetFrames {
+            let targetAlpha = targetViewAlpha(for: item)
             if insertedSet.contains(ObjectIdentifier(view)) {
                 view.frame = NSRect(
                     x: targetRect.minX,
@@ -2711,7 +2805,7 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                     width: targetRect.width,
                     height: targetRect.height
                 )
-                view.alphaValue = useAnimation ? 0.0 : 1.0
+                view.alphaValue = useAnimation ? 0.0 : targetAlpha
                 (view as? FlowTextView)?.refreshViewportLayout()
             } else if useAnimation, let flowView = view as? FlowTextView, targetRect.height > flowView.frame.height {
                 flowView.frame = NSRect(
@@ -2729,9 +2823,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 ctx.duration = Self.transitionDuration
                 ctx.allowsImplicitAnimation = true
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                for (view, rect) in targetFrames {
+                for (item, view, rect) in targetFrames {
                     view.animator().frame = rect
-                    view.animator().alphaValue = 1.0
+                    view.animator().alphaValue = targetViewAlpha(for: item)
                 }
             }, completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
@@ -2745,9 +2839,9 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
                 }
             })
         } else {
-            for (view, rect) in targetFrames {
+            for (item, view, rect) in targetFrames {
                 view.frame = rect
-                view.alphaValue = 1.0
+                view.alphaValue = targetViewAlpha(for: item)
                 (view as? FlowTextView)?.refreshViewportLayout()
             }
             updateViewportVirtualization()
@@ -3067,12 +3161,18 @@ final class EditorCanvasHost: NSView, NSPopoverDelegate, NSMenuItemValidation {
         }
     }
 
-    private func performBlockAction(_ action: (EditorSession) -> Bool) -> Bool {
+    private func performBlockAction(
+        revealCaret: Bool = true,
+        _ action: (EditorSession) -> Bool
+    ) -> Bool {
         let hadBlocks = session.blocks
         let caret = session.selection?.focus
         let handled = action(session)
         if session.blocks != hadBlocks {
             reloadFromSession(caretPosition: caret, animated: false)
+            if revealCaret {
+                revealCollapsedCaretForKeyboardAction(animated: true)
+            }
             notifyDocumentDidMutate()
         }
         return handled

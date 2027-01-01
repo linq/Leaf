@@ -518,6 +518,28 @@ extension EditorCanvasHost {
         guard let targetRectInDoc = documentRect(for: match) else { return }
 
         let visibleRect = scrollView.contentView.bounds
+
+        if isTypewriterModeActive {
+            let targetBlockID: BlockID?
+            switch match.location {
+            case .block(let blockID), .tableCell(let blockID, _):
+                targetBlockID = blockID
+            case .sourceBuffer:
+                targetBlockID = nil
+            }
+            if let targetBlockID,
+               revealCaretRectWithTypewriterIfEligible(
+                docRect: targetRectInDoc,
+                targetBlockID: targetBlockID,
+                animated: animated,
+                allowNonCollapsedSelection: true
+               ) {
+                lastFindScrollUsedAnimation = lastTypewriterScrollUsedAnimation
+                lastFindScrollDuration = lastTypewriterScrollDuration
+                return
+            }
+        }
+
         let clearance = findBarScrollClearance
         let safeTop = visibleRect.minY + clearance
         let safeBottom = visibleRect.maxY - 24
@@ -530,12 +552,18 @@ extension EditorCanvasHost {
         let preferredOffset = max(clearance + 16, scrollView.contentSize.height * 0.35)
         let targetY = max(0, min(targetRectInDoc.minY - preferredOffset, maxY))
 
+        isProgrammaticCanvasScrolling = true
         Self.scrollClipView(
             of: scrollView,
             toY: targetY,
             animated: useAnimation,
             duration: Self.transitionDuration
-        )
+        ) { [weak self] in
+            guard let self else { return }
+            self.lastObservedScrollY = self.scrollView.contentView.bounds.minY
+        }
+        lastObservedScrollY = targetY
+        isProgrammaticCanvasScrolling = false
     }
 
     internal func syncFindHighlightsForMountedView(_ view: NSView, item: CanvasItem) {

@@ -21,6 +21,58 @@ enum LeafMotion {
     }
 }
 
+/// Shared 60Hz cubic ease-out animation driver for interruptible AppKit/CoreGraphics transitions
+/// (e.g. Typewriter scroll centering and Paragraph Focus fragment fading).
+@MainActor
+final class EaseOutAnimationDriver {
+    private var timer: Timer?
+    private var startTime: CFTimeInterval = 0
+    private var duration: TimeInterval = 0
+    private var onFrame: ((CGFloat) -> Void)?
+    private var onComplete: (() -> Void)?
+
+    var isRunning: Bool { timer != nil }
+
+    func start(
+        duration: TimeInterval,
+        onFrame: @escaping (CGFloat) -> Void,
+        onComplete: (() -> Void)? = nil
+    ) {
+        self.startTime = CACurrentMediaTime()
+        self.duration = duration
+        self.onFrame = onFrame
+        self.onComplete = onComplete
+
+        guard timer == nil else { return }
+        let newTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.tick()
+            }
+        }
+        RunLoop.main.add(newTimer, forMode: .common)
+        timer = newTimer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        onFrame = nil
+        onComplete = nil
+    }
+
+    private func tick() {
+        let elapsed = CACurrentMediaTime() - startTime
+        let progress = duration > 0 ? min(1.0, max(0.0, elapsed / duration)) : 1.0
+        let eased = CGFloat(1.0 - pow(1.0 - progress, 3.0))
+        onFrame?(eased)
+        if progress >= 1.0 {
+            let completion = onComplete
+            stop()
+            completion?()
+        }
+    }
+}
+
 // MARK: - Typography Resolution
 
 enum LeafTypography {

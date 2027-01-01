@@ -14,6 +14,8 @@ struct EditorPreferencesTests {
         #expect(defaults.lineHeightMultiple == 1.45)
         #expect(defaults.maxReadingWidth == 800.0)
         #expect(defaults.smoothCaretEnabled == true)
+        #expect(defaults.typewriterModeEnabled == false)
+        #expect(defaults.paragraphFocusEnabled == false)
 
         #expect(ThemePreset.allCases == [.light, .midnight, .system])
         #expect(ThemePreset.light.displayName == "浅色")
@@ -95,6 +97,39 @@ struct EditorPreferencesTests {
         #expect(decodedLegacy.lineHeightMultiple == 1.6)
         #expect(decodedLegacy.maxReadingWidth == 720.0)
         #expect(decodedLegacy.smoothCaretEnabled == false)
+        #expect(decodedLegacy.typewriterModeEnabled == false)
+        #expect(decodedLegacy.paragraphFocusEnabled == false)
+    }
+
+    @Test("writing mode preferences round-trip independently and remain backward compatible with legacy JSON")
+    func writingModePreferencesRoundTripAndLegacyCompatibility() throws {
+        let typewriterOnly = EditorPreferences(typewriterModeEnabled: true)
+        #expect(typewriterOnly.typewriterModeEnabled == true)
+        #expect(typewriterOnly.paragraphFocusEnabled == false)
+
+        let focusOnly = EditorPreferences(paragraphFocusEnabled: true)
+        #expect(focusOnly.typewriterModeEnabled == false)
+        #expect(focusOnly.paragraphFocusEnabled == true)
+
+        let both = EditorPreferences(typewriterModeEnabled: true, paragraphFocusEnabled: true)
+        let encoded = try JSONEncoder().encode(both)
+        let decoded = try JSONDecoder().decode(EditorPreferences.self, from: encoded)
+        #expect(decoded == both)
+        #expect(decoded.typewriterModeEnabled == true)
+        #expect(decoded.paragraphFocusEnabled == true)
+
+        // Legacy payload missing both writing-mode keys decodes cleanly to false.
+        let minimalLegacyJSON = """
+        {
+          "themePreset": "light",
+          "fontSize": 17
+        }
+        """
+        let decodedMinimal = try JSONDecoder().decode(EditorPreferences.self, from: Data(minimalLegacyJSON.utf8))
+        #expect(decodedMinimal.themePreset == .light)
+        #expect(decodedMinimal.fontSize == 17.0)
+        #expect(decodedMinimal.typewriterModeEnabled == false)
+        #expect(decodedMinimal.paragraphFocusEnabled == false)
     }
 
     @Test("typography metrics scale headings, code, and tables proportionally from body font size")

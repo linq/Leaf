@@ -69,6 +69,8 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
         didSet { maxReadingWidth = Self.clampMaxReadingWidth(maxReadingWidth) }
     }
     public var smoothCaretEnabled: Bool
+    public var typewriterModeEnabled: Bool
+    public var paragraphFocusEnabled: Bool
 
     public init(
         themePreset: ThemePreset = .system,
@@ -76,7 +78,9 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
         fontSize: Double = 16.0,
         lineHeightMultiple: Double = 1.45,
         maxReadingWidth: Double = 800.0,
-        smoothCaretEnabled: Bool = true
+        smoothCaretEnabled: Bool = true,
+        typewriterModeEnabled: Bool = false,
+        paragraphFocusEnabled: Bool = false
     ) {
         self.themePreset = themePreset
         self.bodyFontFamily = bodyFontFamily
@@ -84,6 +88,8 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
         self.lineHeightMultiple = Self.clampLineHeight(lineHeightMultiple)
         self.maxReadingWidth = Self.clampMaxReadingWidth(maxReadingWidth)
         self.smoothCaretEnabled = smoothCaretEnabled
+        self.typewriterModeEnabled = typewriterModeEnabled
+        self.paragraphFocusEnabled = paragraphFocusEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -95,6 +101,8 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
         let lineHeightMultiple = try container.decodeIfPresent(Double.self, forKey: .lineHeightMultiple) ?? 1.45
         let maxReadingWidth = try container.decodeIfPresent(Double.self, forKey: .maxReadingWidth) ?? 800.0
         let smoothCaretEnabled = try container.decodeIfPresent(Bool.self, forKey: .smoothCaretEnabled) ?? true
+        let typewriterModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .typewriterModeEnabled) ?? false
+        let paragraphFocusEnabled = try container.decodeIfPresent(Bool.self, forKey: .paragraphFocusEnabled) ?? false
 
         self.init(
             themePreset: themePreset,
@@ -102,7 +110,9 @@ public struct EditorPreferences: Equatable, Hashable, Codable, Sendable {
             fontSize: fontSize,
             lineHeightMultiple: lineHeightMultiple,
             maxReadingWidth: maxReadingWidth,
-            smoothCaretEnabled: smoothCaretEnabled
+            smoothCaretEnabled: smoothCaretEnabled,
+            typewriterModeEnabled: typewriterModeEnabled,
+            paragraphFocusEnabled: paragraphFocusEnabled
         )
     }
 

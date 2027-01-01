@@ -93,6 +93,16 @@ final class AppearanceSettingsStore {
         set { preferences.smoothCaretEnabled = newValue }
     }
 
+    var typewriterModeEnabled: Bool {
+        get { preferences.typewriterModeEnabled }
+        set { preferences.typewriterModeEnabled = newValue }
+    }
+
+    var paragraphFocusEnabled: Bool {
+        get { preferences.paragraphFocusEnabled }
+        set { preferences.paragraphFocusEnabled = newValue }
+    }
+
     func observeChanges(_ handler: @escaping @MainActor () -> Void) -> NotificationToken {
         NotificationToken(
             name: .leafAppearanceSettingsDidChange,
