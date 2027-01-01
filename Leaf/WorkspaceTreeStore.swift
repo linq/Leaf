@@ -62,11 +62,20 @@ enum WorkspaceDirectoryScanner {
     static func scan(rootURL: URL) -> [WorkspaceNode] {
         let canonicalRoot = canonicalURL(rootURL)
         var visitedDirectories: Set<String> = [canonicalRoot.path]
-        return scanDirectory(canonicalRoot, visitedDirectories: &visitedDirectories)
+        return scanDirectory(
+            canonicalRoot,
+            relativeSegments: [],
+            parentContext: nil,
+            inheritedIgnoredRuleOrder: nil,
+            visitedDirectories: &visitedDirectories
+        )
     }
 
     private static func scanDirectory(
         _ directoryURL: URL,
+        relativeSegments: [String],
+        parentContext: WorkspaceScanIgnoreContext?,
+        inheritedIgnoredRuleOrder: Int?,
         visitedDirectories: inout Set<String>
     ) -> [WorkspaceNode] {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
@@ -78,6 +87,18 @@ enum WorkspaceDirectoryScanner {
             return []
         }
 
+        let context: WorkspaceScanIgnoreContext
+        if let parentContext {
+            context = parentContext.entering(
+                directoryURL: directoryURL,
+                relativeSegments: relativeSegments,
+                entries: entries,
+                inheritedIgnoredRuleOrder: inheritedIgnoredRuleOrder
+            )
+        } else {
+            context = WorkspaceScanIgnoreContext.root(at: directoryURL, entries: entries)
+        }
+
         var folders: [WorkspaceNode] = []
         var documents: [WorkspaceNode] = []
 
@@ -85,12 +106,31 @@ enum WorkspaceDirectoryScanner {
             let values = try? entryURL.resourceValues(forKeys: Set(keys))
             let isDirectory = values?.isDirectory ?? false
             let isSymlink = values?.isSymbolicLink ?? false
+            let entryName = entryURL.lastPathComponent
+            let entrySegments = relativeSegments + [entryName]
 
             if isDirectory {
                 guard !isSymlink else { continue }
+                let decision = context.evaluateDirectory(name: entryName, relativeSegments: entrySegments)
+                let childInheritedIgnoreOrder: Int?
+                switch decision {
+                case .prune:
+                    continue
+                case .included:
+                    childInheritedIgnoreOrder = nil
+                case .descendWithInheritedIgnore(let ruleOrder):
+                    childInheritedIgnoreOrder = ruleOrder
+                }
+
                 let canonical = canonicalURL(entryURL)
                 guard visitedDirectories.insert(canonical.path).inserted else { continue }
-                let children = scanDirectory(canonical, visitedDirectories: &visitedDirectories)
+                let children = scanDirectory(
+                    canonical,
+                    relativeSegments: entrySegments,
+                    parentContext: context,
+                    inheritedIgnoredRuleOrder: childInheritedIgnoreOrder,
+                    visitedDirectories: &visitedDirectories
+                )
                 guard !children.isEmpty else { continue }
                 folders.append(
                     WorkspaceNode(
@@ -100,6 +140,9 @@ enum WorkspaceDirectoryScanner {
                     )
                 )
             } else if isMarkdownDocument(entryURL) {
+                if context.isFileIgnored(relativeSegments: entrySegments) {
+                    continue
+                }
                 let canonical = canonicalURL(entryURL)
                 documents.append(
                     WorkspaceNode(
@@ -146,11 +189,41 @@ enum MarkdownFileDrop {
 final class WorkspaceDirectoryWatcher: @unchecked Sendable {
     private final class CallbackBox: @unchecked Sendable {
         let rootPath: String
+        let realRootPath: String
         let handler: @Sendable () -> Void
+        private let ignoreEvaluator: WorkspacePathIgnoreEvaluator
 
         init(rootPath: String, handler: @escaping @Sendable () -> Void) {
             self.rootPath = rootPath
+            self.realRootPath = Self.resolveRealPath(rootPath)
             self.handler = handler
+            self.ignoreEvaluator = WorkspacePathIgnoreEvaluator(
+                rootURL: URL(fileURLWithPath: self.realRootPath, isDirectory: true)
+            )
+        }
+
+        private static func resolveRealPath(_ path: String) -> String {
+            if let resolved = realpath(path, nil) {
+                defer { free(resolved) }
+                return String(cString: resolved)
+            }
+            return path
+        }
+
+        private func relativePath(for rawPath: String) -> String? {
+            for candidateRoot in [realRootPath, rootPath] {
+                if rawPath == candidateRoot {
+                    return ""
+                }
+                if candidateRoot == "/", rawPath.hasPrefix("/") {
+                    return String(rawPath.dropFirst())
+                }
+                let prefix = candidateRoot.hasSuffix("/") ? candidateRoot : candidateRoot + "/"
+                if rawPath.hasPrefix(prefix) {
+                    return String(rawPath.dropFirst(prefix.count))
+                }
+            }
+            return nil
         }
 
         func shouldTriggerRefresh(for paths: [String], flags: UnsafePointer<FSEventStreamEventFlags>) -> Bool {
@@ -162,42 +235,110 @@ final class WorkspaceDirectoryWatcher: @unchecked Sendable {
             )
             let dirFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
             let fileFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
+            let dirStructuralChangeFlags = FSEventStreamEventFlags(
+                kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemRemoved
+            )
+
+            var shouldRefresh = false
+            var invalidatedCache = false
 
             for (idx, rawPath) in paths.enumerated() {
                 let eventFlag = flags[idx]
                 if (eventFlag & rescanFlags) != 0 {
+                    ignoreEvaluator.invalidateCache()
                     return true
                 }
                 if (eventFlag & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)) != 0 {
                     continue
                 }
 
-                // Ignore events inside hidden subdirectories (e.g. `.git/`, `.DS_Store`).
-                let relativePath: String
-                if rawPath.hasPrefix(rootPath) {
-                    relativePath = String(rawPath.dropFirst(rootPath.count))
-                } else {
-                    relativePath = rawPath
+                guard let relativePath = relativePath(for: rawPath), !relativePath.isEmpty else {
+                    // Events outside the watched root or metadata updates on the root directory
+                    // itself do not require a rescan unless `rescanFlags` above was set.
+                    continue
                 }
-                let components = relativePath.split(separator: "/")
+
+                let components = relativePath.split(separator: "/").map(String.init)
+                guard !components.isEmpty else { continue }
+
+                // `.gitignore` and `.git/info/exclude` changes invalidate cached ignore rules
+                // and trigger an immediate Workspace refresh.
+                if ignoreEvaluator.isRelevantIgnoreRuleFile(relativeComponents: components) {
+                    ignoreEvaluator.invalidateCache()
+                    invalidatedCache = true
+                    shouldRefresh = true
+                    continue
+                }
+
+                // Project marker additions/removals inside non-pruned directories invalidate
+                // build-directory gating even when the marker itself matches `.gitignore`.
+                if ignoreEvaluator.isRelevantProjectMarker(relativeComponents: components) {
+                    ignoreEvaluator.invalidateCache()
+                    invalidatedCache = true
+                    shouldRefresh = true
+                    continue
+                }
+
+                // If a previous event in this batch already triggered a refresh and invalidated
+                // the cache, remaining events cannot change the outcome.
+                if shouldRefresh && invalidatedCache {
+                    continue
+                }
+
+                // Ignore events inside hidden subdirectories (e.g. `.git/`, `.DS_Store`).
                 if components.contains(where: { $0.hasPrefix(".") }) {
                     continue
                 }
 
-                if (eventFlag & dirFlag) != 0 {
-                    return true
-                }
-                if (eventFlag & fileFlag) != 0 {
-                    let ext = URL(fileURLWithPath: rawPath).pathExtension.lowercased()
-                    if WorkspaceDirectoryScanner.markdownExtensions.contains(ext) {
-                        return true
+                let hasDirFlag = (eventFlag & dirFlag) != 0
+                let hasFileFlag = (eventFlag & fileFlag) != 0
+                let resolvedIsDirectory: Bool? = {
+                    if hasDirFlag != hasFileFlag {
+                        return hasDirFlag
+                    }
+                    var isDirObj: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: rawPath, isDirectory: &isDirObj) {
+                        return isDirObj.boolValue
+                    }
+                    return nil
+                }()
+
+                let isDirStructuralEvent = (eventFlag & dirStructuralChangeFlags) != 0
+
+                if let isDir = resolvedIsDirectory {
+                    if isDir {
+                        let decision = ignoreEvaluator.evaluateDirectory(relativeComponents: components)
+                        if decision == .included || (decision != .prune && isDirStructuralEvent) {
+                            shouldRefresh = true
+                        }
+                    } else if !ignoreEvaluator.isFileIgnored(relativeComponents: components),
+                              WorkspaceDirectoryScanner.isMarkdownDocument(URL(fileURLWithPath: rawPath)) {
+                        shouldRefresh = true
                     }
                     continue
                 }
-                // Conservative fallback when item type flags are absent.
-                return true
+
+                // Deleted item with ambiguous flags: evaluate both directory and file possibilities.
+                let dirDecision = ignoreEvaluator.evaluateDirectory(relativeComponents: components)
+                let fileIgnored = ignoreEvaluator.isFileIgnored(relativeComponents: components)
+                let dirTriggers = dirDecision == .included || (dirDecision != .prune && isDirStructuralEvent)
+                if !dirTriggers && fileIgnored {
+                    continue
+                }
+                if hasDirFlag && dirTriggers {
+                    shouldRefresh = true
+                    continue
+                }
+                if !fileIgnored && WorkspaceDirectoryScanner.isMarkdownDocument(URL(fileURLWithPath: rawPath)) {
+                    shouldRefresh = true
+                    continue
+                }
+                if !hasDirFlag && !hasFileFlag {
+                    // Conservative fallback when item type flags are completely absent.
+                    shouldRefresh = true
+                }
             }
-            return false
+            return shouldRefresh
         }
     }
 
@@ -430,9 +571,12 @@ final class WorkspaceTreeStore {
         guard WorkspaceDirectoryScanner.contains(documentURL: canonicalDoc, in: canonicalRoot) else {
             return
         }
+        let validFolders = collectFolderURLs(in: nodes)
         var current = canonicalDoc.deletingLastPathComponent()
         while current.path.count > canonicalRoot.path.count {
-            expandedFolderURLs.insert(current)
+            if validFolders.contains(current) {
+                expandedFolderURLs.insert(current)
+            }
             let parent = current.deletingLastPathComponent()
             if parent == current { break }
             current = parent

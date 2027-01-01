@@ -24,6 +24,7 @@
 		A10000140000000000000001 /* ExternalDocumentWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000140000000000000001 /* ExternalDocumentWatcher.swift */; };
 		A10000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift */; };
 		A10000160000000000000001 /* WorkspaceTreeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000160000000000000001 /* WorkspaceTreeStore.swift */; };
+		A10000240000000000000001 /* WorkspaceIgnoreMatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000240000000000000001 /* WorkspaceIgnoreMatcher.swift */; };
 		A10000170000000000000001 /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000170000000000000001 /* SidebarView.swift */; };
 		A10000180000000000000001 /* FindReplaceBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000180000000000000001 /* FindReplaceBarView.swift */; };
 		A10000190000000000000001 /* EditorCanvasHost+FindReplace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000190000000000000001 /* EditorCanvasHost+FindReplace.swift */; };
@@ -39,6 +40,7 @@
 		A100001F0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A200001F0000000000000001 /* Assets.xcassets */; };
 		A10000070000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000020000000000000001 /* LeafCore */; };
 		A10000080000000000000001 /* LeafIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000080000000000000001 /* LeafIntegrationTests.swift */; };
+		A10000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift */; };
 		A10000090000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000030000000000000001 /* LeafCore */; };
 /* End PBXBuildFile section */
 
@@ -70,6 +72,7 @@
 		A20000140000000000000001 /* ExternalDocumentWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalDocumentWatcher.swift; sourceTree = "<group>"; };
 		A20000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EditorCanvasHost+SelectionAndUndo.swift"; sourceTree = "<group>"; };
 		A20000160000000000000001 /* WorkspaceTreeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceTreeStore.swift; sourceTree = "<group>"; };
+		A20000240000000000000001 /* WorkspaceIgnoreMatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceIgnoreMatcher.swift; sourceTree = "<group>"; };
 		A20000170000000000000001 /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
 		A20000180000000000000001 /* FindReplaceBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindReplaceBarView.swift; sourceTree = "<group>"; };
 		A20000190000000000000001 /* EditorCanvasHost+FindReplace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EditorCanvasHost+FindReplace.swift"; sourceTree = "<group>"; };
@@ -85,6 +88,7 @@
 		A200001F0000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A20000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000080000000000000001 /* LeafIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafIntegrationTests.swift; sourceTree = "<group>"; };
+		A20000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceIgnoreAndWatcherTests.swift; sourceTree = "<group>"; };
 		A20000100000000000000001 /* Leaf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Leaf.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000110000000000000001 /* LeafTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LeafTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -137,6 +141,7 @@
 				A20000140000000000000001 /* ExternalDocumentWatcher.swift */,
 				A20000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift */,
 				A20000160000000000000001 /* WorkspaceTreeStore.swift */,
+				A20000240000000000000001 /* WorkspaceIgnoreMatcher.swift */,
 				A20000170000000000000001 /* SidebarView.swift */,
 				A20000180000000000000001 /* FindReplaceBarView.swift */,
 				A20000190000000000000001 /* EditorCanvasHost+FindReplace.swift */,
@@ -160,6 +165,7 @@
 			isa = PBXGroup;
 			children = (
 				A20000080000000000000001 /* LeafIntegrationTests.swift */,
+				A20000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift */,
 			);
 			path = LeafTests;
 			sourceTree = "<group>";
@@ -298,6 +304,7 @@
 				A10000140000000000000001 /* ExternalDocumentWatcher.swift in Sources */,
 				A10000150000000000000001 /* EditorCanvasHost+SelectionAndUndo.swift in Sources */,
 				A10000160000000000000001 /* WorkspaceTreeStore.swift in Sources */,
+				A10000240000000000000001 /* WorkspaceIgnoreMatcher.swift in Sources */,
 				A10000170000000000000001 /* SidebarView.swift in Sources */,
 				A10000180000000000000001 /* FindReplaceBarView.swift in Sources */,
 				A10000190000000000000001 /* EditorCanvasHost+FindReplace.swift in Sources */,
@@ -318,6 +325,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000080000000000000001 /* LeafIntegrationTests.swift in Sources */,
+				A10000250000000000000001 /* WorkspaceIgnoreAndWatcherTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
