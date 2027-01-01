@@ -50,6 +50,9 @@
 		A100002A0000000000000001 /* FrontMatterPanelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002A0000000000000001 /* FrontMatterPanelTests.swift */; };
 		A100002D0000000000000001 /* UnusedAssetCleanupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002D0000000000000001 /* UnusedAssetCleanupTests.swift */; };
 		A10000090000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000030000000000000001 /* LeafCore */; };
+		A10000300000000000000001 /* PreviewProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000300000000000000001 /* PreviewProvider.swift */; };
+		A10000310000000000000001 /* LeafCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000040000000000000001 /* LeafCore */; };
+		A10000320000000000000001 /* LeafQuickLook.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A20000330000000000000001 /* LeafQuickLook.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -60,7 +63,28 @@
 			remoteGlobalIDString = A50000010000000000000001;
 			remoteInfo = Leaf;
 		};
+		A80000030000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A50000030000000000000001;
+			remoteInfo = LeafQuickLook;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A40000100000000000000001 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				A10000320000000000000001 /* LeafQuickLook.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A20000010000000000000001 /* LeafApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeafApp.swift; sourceTree = "<group>"; };
@@ -105,8 +129,12 @@
 		A20000260000000000000001 /* WritingModesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WritingModesTests.swift; sourceTree = "<group>"; };
 		A200002A0000000000000001 /* FrontMatterPanelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrontMatterPanelTests.swift; sourceTree = "<group>"; };
 		A200002D0000000000000001 /* UnusedAssetCleanupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnusedAssetCleanupTests.swift; sourceTree = "<group>"; };
+		A20000300000000000000001 /* PreviewProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewProvider.swift; sourceTree = "<group>"; };
+		A20000310000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A20000320000000000000001 /* LeafQuickLook.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LeafQuickLook.entitlements; sourceTree = "<group>"; };
 		A20000100000000000000001 /* Leaf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Leaf.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000110000000000000001 /* LeafTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LeafTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000330000000000000001 /* LeafQuickLook.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LeafQuickLook.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -126,6 +154,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A40000080000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000310000000000000001 /* LeafCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -133,6 +169,7 @@
 			isa = PBXGroup;
 			children = (
 				A30000020000000000000001 /* Leaf */,
+				A30000050000000000000001 /* LeafQuickLook */,
 				A30000030000000000000001 /* LeafTests */,
 				A30000040000000000000001 /* Products */,
 			);
@@ -194,11 +231,22 @@
 			path = LeafTests;
 			sourceTree = "<group>";
 		};
+		A30000050000000000000001 /* LeafQuickLook */ = {
+			isa = PBXGroup;
+			children = (
+				A20000300000000000000001 /* PreviewProvider.swift */,
+				A20000310000000000000001 /* Info.plist */,
+				A20000320000000000000001 /* LeafQuickLook.entitlements */,
+			);
+			path = LeafQuickLook;
+			sourceTree = "<group>";
+		};
 		A30000040000000000000001 /* Products */ = {
 			isa = PBXGroup;
 			children = (
 				A20000100000000000000001 /* Leaf.app */,
 				A20000110000000000000001 /* LeafTests.xctest */,
+				A20000330000000000000001 /* LeafQuickLook.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -213,10 +261,12 @@
 				A40000030000000000000001 /* Sources */,
 				A40000010000000000000001 /* Frameworks */,
 				A40000050000000000000001 /* Resources */,
+				A40000100000000000000001 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A80000040000000000000001 /* PBXTargetDependency */,
 			);
 			name = Leaf;
 			packageProductDependencies = (
@@ -225,6 +275,26 @@
 			productName = Leaf;
 			productReference = A20000100000000000000001 /* Leaf.app */;
 			productType = "com.apple.product-type.application";
+		};
+		A50000030000000000000001 /* LeafQuickLook */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A60000040000000000000001 /* Build configuration list for PBXNativeTarget "LeafQuickLook" */;
+			buildPhases = (
+				A40000070000000000000001 /* Sources */,
+				A40000080000000000000001 /* Frameworks */,
+				A40000090000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LeafQuickLook;
+			packageProductDependencies = (
+				A90000040000000000000001 /* LeafCore */,
+			);
+			productName = LeafQuickLook;
+			productReference = A20000330000000000000001 /* LeafQuickLook.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 		A50000020000000000000001 /* LeafTests */ = {
 			isa = PBXNativeTarget;
@@ -264,6 +334,9 @@
 						CreatedOnToolsVersion = 26.0;
 						TestTargetID = A50000010000000000000001;
 					};
+					A50000030000000000000001 = {
+						CreatedOnToolsVersion = 26.0;
+					};
 				};
 			};
 			buildConfigurationList = A60000010000000000000001 /* Build configuration list for PBXProject "Leaf" */;
@@ -283,6 +356,7 @@
 			projectRoot = "";
 			targets = (
 				A50000010000000000000001 /* Leaf */,
+				A50000030000000000000001 /* LeafQuickLook */,
 				A50000020000000000000001 /* LeafTests */,
 			);
 		};
@@ -299,6 +373,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		A40000060000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A40000090000000000000001 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -361,6 +442,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A40000070000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000300000000000000001 /* PreviewProvider.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -368,6 +457,11 @@
 			isa = PBXTargetDependency;
 			target = A50000010000000000000001 /* Leaf */;
 			targetProxy = A80000010000000000000001 /* PBXContainerItemProxy */;
+		};
+		A80000040000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A50000030000000000000001 /* LeafQuickLook */;
+			targetProxy = A80000030000000000000001 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -381,12 +475,14 @@
 				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
 				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_OPTIMIZATION_LEVEL = 0;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.1.6;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = macosx;
@@ -405,10 +501,12 @@
 				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
 				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.1.6;
 				SDKROOT = macosx;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_VERSION = 6.0;
@@ -422,13 +520,11 @@
 				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 1;
 				INFOPLIST_FILE = Leaf/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = app.leaf.Leaf;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -442,15 +538,51 @@
 				CODE_SIGN_IDENTITY = "-";
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = NO;
-				CURRENT_PROJECT_VERSION = 1;
 				INFOPLIST_FILE = Leaf/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = app.leaf.Leaf;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Release;
+		};
+		A70000070000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = LeafQuickLook/LeafQuickLook.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = LeafQuickLook/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.leaf.Leaf.QuickLook;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Debug;
+		};
+		A70000080000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = LeafQuickLook/LeafQuickLook.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = LeafQuickLook/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.leaf.Leaf.QuickLook;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 			};
 			name = Release;
@@ -519,6 +651,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		A60000040000000000000001 /* Build configuration list for PBXNativeTarget "LeafQuickLook" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A70000070000000000000001 /* Debug */,
+				A70000080000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -535,6 +676,11 @@
 			productName = LeafCore;
 		};
 		A90000030000000000000001 /* LeafCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A90000010000000000000001 /* XCLocalSwiftPackageReference "LeafCore" */;
+			productName = LeafCore;
+		};
+		A90000040000000000000001 /* LeafCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = A90000010000000000000001 /* XCLocalSwiftPackageReference "LeafCore" */;
 			productName = LeafCore;
