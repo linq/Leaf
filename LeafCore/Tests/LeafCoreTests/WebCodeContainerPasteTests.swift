@@ -63,6 +63,13 @@ struct WebCodeContainerPasteTests {
           <div class="toolbar"><span>Plain Text</span><span role="button">复制</span></div>
           <pre><code>just text</code></pre>
         </div>
+        <div class="code-block">
+          <div class="toolbar"><span>Code</span><button>Copy</button></div>
+          <pre><code class="language-plaintext">no lang here</code></pre>
+        </div>
+        <div class="code-block">
+          <pre data-mode-id="text"><code>mode id text</code></pre>
+        </div>
         """
 
         let result = ClipboardFixtureReplay.replay(
@@ -75,7 +82,9 @@ struct WebCodeContainerPasteTests {
             .codeBlock(language: "rust", code: "fn main() {}"),
             .codeBlock(language: "go", code: "fmt.Println(\"ok\")"),
             .codeBlock(language: "", code: "plain_snippet()"),
-            .codeBlock(language: "", code: "just text")
+            .codeBlock(language: "", code: "just text"),
+            .codeBlock(language: "", code: "no lang here"),
+            .codeBlock(language: "", code: "mode id text")
         ]
 
         ClipboardFixtureReplay.assertMatches(

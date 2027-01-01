@@ -138,12 +138,26 @@ extension ClipboardHTMLConverter {
         "anchor", "sr-only", "visually-hidden", "screen-reader"
     ]
 
+    internal static let mathContainerTagNames: Set<String> = [
+        "math", "mjx-container", "mjx-assistive-mml", "annotation", "annotation-xml", "semantics"
+    ]
+
+    internal static let mathContainerClassKeywords: [String] = [
+        "katex", "mathjax", "mjx",
+        "mwe-math-element", "mwe-math-mathml-inline", "mwe-math-mathml-display", "mwe-math-mathml-a11y",
+        "math-inline", "math-display", "math-block", "math-tex", "ds-markdown-math"
+    ]
+
     internal static func isMathContainerElement(_ el: HTMLElement) -> Bool {
-        if el.name == "math" || el.name == "mjx-container" || el.name == "annotation" {
+        isMathContainerElement(name: el.name, attributes: el.attributes)
+    }
+
+    internal static func isMathContainerElement(name: String, attributes: [String: String]) -> Bool {
+        if mathContainerTagNames.contains(name) {
             return true
         }
-        if let classAttr = el.attributes["class"]?.lowercased() {
-            if classAttr.contains("katex") || classAttr.contains("mathjax") || classAttr.contains("mjx") {
+        if let classAttr = attributes["class"]?.lowercased() {
+            for kw in mathContainerClassKeywords where classAttr.contains(kw) {
                 return true
             }
         }
@@ -155,6 +169,13 @@ extension ClipboardHTMLConverter {
         attributes: [String: String],
         insideMathSubtree: Bool
     ) -> Bool {
+        // Never drop math containers or MathML/TeX subtrees hidden via `display: none`,
+        // `visibility: hidden`, `hidden`, or `aria-hidden="true"` before `extractFormula`
+        // can extract `<annotation encoding="application/x-tex">` or MathML.
+        if insideMathSubtree || isMathContainerElement(name: name, attributes: attributes) {
+            return false
+        }
+
         // 1. HTML `hidden` boolean attribute
         if attributes["hidden"] != nil {
             return true
@@ -171,15 +192,9 @@ extension ClipboardHTMLConverter {
             }
         }
 
-        // 3. `aria-hidden="true"` controls / decorative chrome (never dropping KaTeX/MathJax math layers)
+        // 3. `aria-hidden="true"` controls / decorative chrome
         if attributes["aria-hidden"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true" {
-            if insideMathSubtree {
-                return false
-            }
             let lowerClass = attributes["class"]?.lowercased() ?? ""
-            if lowerClass.contains("katex") || lowerClass.contains("mathjax") || lowerClass.contains("mjx") {
-                return false
-            }
             if name == "a" || name == "i" || name == "button" || name == "input" {
                 return true
             }
@@ -243,7 +258,9 @@ extension ClipboardHTMLConverter {
     }
 
     internal static func hasCodeContainerCue(_ el: HTMLElement) -> Bool {
-        if el.attributes["data-lang"] != nil || el.attributes["data-language"] != nil {
+        if el.attributes["data-lang"] != nil
+            || el.attributes["data-language"] != nil
+            || el.attributes["data-mode-id"] != nil {
             return true
         }
         if let classAttr = el.attributes["class"]?.lowercased() {
@@ -332,6 +349,328 @@ extension ClipboardHTMLConverter {
         }
         return false
     }
+
+    // MARK: - Unified Explicit Code Language, Toolbar Inspection & `<pre>` Extraction
+
+    /// Canonical explicit code language parser shared by standalone code detection and
+    /// mixed web code container conversion. Supports `data-lang`, `data-language`,
+    /// `data-mode-id`, `language-*`, and `lang-*`, rejects unsafe fence characters,
+    /// and filters non-specific declarations (`none`, `plaintext`, `text`, etc.) to `nil`.
+    internal static func detectExplicitCodeLanguage(from attributes: [String: String]) -> String? {
+        var candidate: String?
+        for key in ["data-lang", "data-language", "data-mode-id"] {
+            if let value = attributes[key] {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    candidate = trimmed
+                    break
+                }
+            }
+        }
+        if candidate == nil, let classAttr = attributes["class"] {
+            for token in classAttr.split(whereSeparator: { $0.isWhitespace }) {
+                let lower = token.lowercased()
+                if lower.hasPrefix("language-") {
+                    let lang = String(token.dropFirst("language-".count))
+                    if !lang.isEmpty {
+                        candidate = lang
+                        break
+                    }
+                } else if lower.hasPrefix("lang-") {
+                    let lang = String(token.dropFirst("lang-".count))
+                    if !lang.isEmpty {
+                        candidate = lang
+                        break
+                    }
+                }
+            }
+        }
+        guard let detected = candidate,
+              !detected.isEmpty,
+              !detected.contains("`"),
+              !detected.contains("\n"),
+              !detected.contains("\r"),
+              !nonSpecificCodeLanguages.contains(detected.lowercased()) else {
+            return nil
+        }
+        return detected
+    }
+
+    internal struct CodeSiblingInspection {
+        var detectedLanguages: [String] = []
+        var sawUnconfirmedContent: Bool = false
+        var sawAnySiblingContent: Bool = false
+        var hasStructuralCue: Bool
+    }
+
+    /// Inspects all sibling subtrees in `nodes` outside `targetElement` and confirms whether
+    /// every non-empty sibling is exclusively a recognized language label or toolbar chrome.
+    internal static func inspectCodeSiblings(
+        in nodes: [HTMLNode],
+        skipping targetElement: HTMLElement,
+        initialStructuralCue: Bool,
+        requireStructuralCueForLabels: Bool
+    ) -> CodeSiblingInspection {
+        var result = CodeSiblingInspection(hasStructuralCue: initialStructuralCue)
+
+        func walk(
+            _ currentNodes: [HTMLNode],
+            insideConfirmedToolbar: Bool,
+            insideInteractiveControl: Bool
+        ) {
+            for node in currentNodes {
+                switch node {
+                case .text(let raw):
+                    let trimmed = raw
+                        .replacingOccurrences(of: "\u{00A0}", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    result.sawAnySiblingContent = true
+
+                    if insideInteractiveControl {
+                        // Text inside a confirmed interactive control (e.g. role="button", copy-btn)
+                        // is control chrome as long as it is short and not a prose sentence.
+                        if trimmed.count <= 32 && !trimmed.contains("\n") {
+                            continue
+                        }
+                        result.sawUnconfirmedContent = true
+                        return
+                    }
+
+                    let normalized = normalizeToolbarText(trimmed)
+                    if normalized.isEmpty {
+                        if insideConfirmedToolbar {
+                            continue
+                        }
+                        result.sawUnconfirmedContent = true
+                        return
+                    }
+
+                    if let lang = recognizedLanguage(fromToolbarText: trimmed) {
+                        if !requireStructuralCueForLabels || insideConfirmedToolbar || result.hasStructuralCue {
+                            result.detectedLanguages.append(lang)
+                            continue
+                        }
+                        result.sawUnconfirmedContent = true
+                        return
+                    }
+
+                    if toolbarControlLabels.contains(normalized) {
+                        if !requireStructuralCueForLabels || insideConfirmedToolbar || result.hasStructuralCue {
+                            continue
+                        }
+                        result.sawUnconfirmedContent = true
+                        return
+                    }
+
+                    if genericCodeHeaderLabels.contains(normalized) {
+                        if insideConfirmedToolbar {
+                            continue
+                        }
+                        result.sawUnconfirmedContent = true
+                        return
+                    }
+
+                    result.sawUnconfirmedContent = true
+                    return
+
+                case .element(let el):
+                    if el === targetElement {
+                        continue
+                    }
+                    if containsReference(el, target: targetElement) {
+                        let nextToolbar = insideConfirmedToolbar || hasToolbarCue(el)
+                        if nextToolbar { result.hasStructuralCue = true }
+                        walk(
+                            el.children,
+                            insideConfirmedToolbar: nextToolbar,
+                            insideInteractiveControl: insideInteractiveControl
+                        )
+                        if result.sawUnconfirmedContent { return }
+                        continue
+                    }
+
+                    let nextControl = insideInteractiveControl || isInteractiveControlElement(el)
+                    let nextToolbar = insideConfirmedToolbar || hasToolbarCue(el)
+                    if nextControl || nextToolbar {
+                        result.hasStructuralCue = true
+                    }
+                    walk(
+                        el.children,
+                        insideConfirmedToolbar: nextToolbar,
+                        insideInteractiveControl: nextControl
+                    )
+                    if result.sawUnconfirmedContent { return }
+                }
+            }
+        }
+
+        walk(nodes, insideConfirmedToolbar: false, insideInteractiveControl: false)
+        return result
+    }
+
+    /// Extracts `(language, code)` from a `<pre>` element, handling both standard `<pre><code>`
+    /// and AI chat `<pre>` wrappers that embed a toolbar sibling alongside a `<code>` body
+    /// (e.g. ChatGPT's `<pre><div><div><span>python</span><button>Copy</button></div><div><code>...</code></div></div></pre>`).
+    internal static func extractCodeBlockFromPre(
+        _ preElement: HTMLElement
+    ) -> (language: String, code: String) {
+        if let wrapped = extractToolbarAndCodeInsidePre(preElement) {
+            return wrapped
+        }
+        return extractStandardCodeBlock(from: preElement)
+    }
+
+    private static func extractStandardCodeBlock(
+        from preElement: HTMLElement
+    ) -> (language: String, code: String) {
+        let codeElement = findSingleCodeDescendant(in: preElement.children)
+        let explicitLanguage =
+            codeElement.flatMap { detectExplicitCodeLanguage(from: $0.attributes) }
+            ?? detectExplicitCodeLanguage(from: preElement.attributes)
+            ?? ""
+
+        let raw = extractCodeTextPreservingLineDivs(from: preElement.children)
+        return (explicitLanguage, raw)
+    }
+
+    private static func extractToolbarAndCodeInsidePre(
+        _ preElement: HTMLElement
+    ) -> (language: String, code: String)? {
+        guard let codeElement = findSingleCodeDescendant(in: preElement.children) else {
+            return nil
+        }
+
+        // Only consider toolbar stripping inside `<pre>` when `<pre>` contains block-level
+        // wrapper elements (like `<div>` or `<header>`) alongside `<code>`.
+        let hasBlockWrapper = preElement.children.contains { node in
+            if case .element(let el) = node {
+                return el.name == "div" || el.name == "header" || el.name == "section"
+            }
+            return false
+        }
+        guard hasBlockWrapper else { return nil }
+
+        let inspection = inspectCodeSiblings(
+            in: preElement.children,
+            skipping: codeElement,
+            initialStructuralCue: preElement.hadDroppedControlChild,
+            requireStructuralCueForLabels: false
+        )
+        guard !inspection.sawUnconfirmedContent,
+              inspection.sawAnySiblingContent || inspection.hasStructuralCue else {
+            return nil
+        }
+
+        let explicitLanguage =
+            detectExplicitCodeLanguage(from: codeElement.attributes)
+            ?? detectExplicitCodeLanguage(from: preElement.attributes)
+            ?? ""
+
+        let uniqueToolbarLanguages = Set(inspection.detectedLanguages)
+        let resolvedLanguage: String
+        if !explicitLanguage.isEmpty {
+            resolvedLanguage = explicitLanguage
+        } else if let toolbarLang = inspection.detectedLanguages.first, uniqueToolbarLanguages.count == 1 {
+            resolvedLanguage = toolbarLang
+        } else {
+            resolvedLanguage = ""
+        }
+
+        let raw = extractCodeTextPreservingLineDivs(from: codeElement.children)
+        return (resolvedLanguage, raw)
+    }
+
+    internal static func findSingleCodeDescendant(in nodes: [HTMLNode]) -> HTMLElement? {
+        var found: HTMLElement?
+        var count = 0
+        func walk(_ list: [HTMLNode]) {
+            for node in list {
+                guard case .element(let el) = node else { continue }
+                if el.name == "code" {
+                    count += 1
+                    if found == nil { found = el }
+                } else {
+                    walk(el.children)
+                }
+            }
+        }
+        walk(nodes)
+        return count == 1 ? found : nil
+    }
+
+    internal static func containsReference(_ element: HTMLElement, target: HTMLElement) -> Bool {
+        if element === target { return true }
+        for child in element.children {
+            if case .element(let el) = child, containsReference(el, target: target) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func extractCodeTextPreservingLineDivs(from nodes: [HTMLNode]) -> String {
+        let nonWhitespaceNodes = nodes.filter { node in
+            if case .text(let s) = node {
+                return !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return true
+        }
+        // Unwrap a single transparent wrapper (`<code>` or `<div>`) so inner line-divs are seen.
+        if nonWhitespaceNodes.count == 1,
+           case .element(let single) = nonWhitespaceNodes[0],
+           (single.name == "code" || single.name == "div") {
+            let hasInnerLineDivs = single.children.contains { child in
+                if case .element(let el) = child { return el.name == "div" || el.name == "p" }
+                return false
+            }
+            if hasInnerLineDivs {
+                return extractCodeTextPreservingLineDivs(from: single.children)
+            }
+        }
+
+        let blockLineElements = nodes.filter { node in
+            if case .element(let el) = node, (el.name == "div" || el.name == "p") {
+                return true
+            }
+            return false
+        }
+        if blockLineElements.count >= 2 {
+            return ClipboardCodeEditorDetector.extractLinesFromContainerChildren(nodes)
+        }
+
+        var raw = ""
+        collectRawCodeInlineText(from: nodes, into: &raw)
+        return normalizeExtractedCode(raw)
+    }
+
+    private static func collectRawCodeInlineText(from nodes: [HTMLNode], into output: inout String) {
+        for node in nodes {
+            switch node {
+            case .text(let str):
+                output += str.replacingOccurrences(of: "\u{00A0}", with: " ")
+            case .element(let el):
+                if el.name == "br" {
+                    output += "\n"
+                } else {
+                    collectRawCodeInlineText(from: el.children, into: &output)
+                }
+            }
+        }
+    }
+
+    private static func normalizeExtractedCode(_ raw: String) -> String {
+        var result = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if result.hasPrefix("\n") {
+            result.removeFirst()
+        }
+        if result.hasSuffix("\n") {
+            result.removeLast()
+        }
+        return result
+    }
 }
 
 extension ClipboardHTMLConverter.BlockBuilder {
@@ -389,128 +728,32 @@ extension ClipboardHTMLConverter.BlockBuilder {
         let preElement = preElements[0]
 
         // Extract code body and any explicit language from `<pre>` / `<code>`.
-        let extractedPre = extractCodeBlockFromPre(preElement)
+        let extractedPre = ClipboardHTMLConverter.extractCodeBlockFromPre(preElement)
         if !extractedPre.language.isEmpty {
             hasStructuralCue = true
         }
 
         // 2. Inspect every sibling subtree outside `<pre>` and confirm it is exclusively
         //    recognized language label / toolbar controls.
-        var detectedToolbarLanguages: [String] = []
-        var sawUnconfirmedContent = false
-        var sawAnySiblingContent = false
-
-        func inspectSiblings(
-            _ nodes: [ClipboardHTMLConverter.HTMLNode],
-            insideConfirmedToolbar: Bool,
-            insideInteractiveControl: Bool
-        ) {
-            for node in nodes {
-                switch node {
-                case .text(let raw):
-                    let trimmed = raw
-                        .replacingOccurrences(of: "\u{00A0}", with: " ")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { continue }
-                    sawAnySiblingContent = true
-
-                    if insideInteractiveControl {
-                        // Text inside a confirmed interactive control (e.g. role="button", copy-btn)
-                        // is control chrome as long as it is short and not a prose sentence.
-                        if trimmed.count <= 32 && !trimmed.contains("\n") {
-                            continue
-                        }
-                        sawUnconfirmedContent = true
-                        return
-                    }
-
-                    let normalized = ClipboardHTMLConverter.normalizeToolbarText(trimmed)
-                    if normalized.isEmpty {
-                        // Pure decorative symbol / separator inside toolbar
-                        if insideConfirmedToolbar {
-                            continue
-                        }
-                        sawUnconfirmedContent = true
-                        return
-                    }
-
-                    if let lang = ClipboardHTMLConverter.recognizedLanguage(fromToolbarText: trimmed) {
-                        if insideConfirmedToolbar || hasStructuralCue {
-                            detectedToolbarLanguages.append(lang)
-                            continue
-                        }
-                        sawUnconfirmedContent = true
-                        return
-                    }
-
-                    if ClipboardHTMLConverter.toolbarControlLabels.contains(normalized) {
-                        if insideConfirmedToolbar || hasStructuralCue {
-                            continue
-                        }
-                        sawUnconfirmedContent = true
-                        return
-                    }
-
-                    if ClipboardHTMLConverter.genericCodeHeaderLabels.contains(normalized) {
-                        if insideConfirmedToolbar {
-                            continue
-                        }
-                        sawUnconfirmedContent = true
-                        return
-                    }
-
-                    sawUnconfirmedContent = true
-                    return
-
-                case .element(let el):
-                    if el === preElement {
-                        continue
-                    }
-                    if containsReference(el, target: preElement) {
-                        // Ancestor wrapper around `<pre>` (may hold sibling toolbar beside `<pre>`)
-                        let childToolbar = insideConfirmedToolbar || ClipboardHTMLConverter.hasToolbarCue(el)
-                        inspectSiblings(
-                            el.children,
-                            insideConfirmedToolbar: childToolbar,
-                            insideInteractiveControl: insideInteractiveControl
-                        )
-                        if sawUnconfirmedContent { return }
-                        continue
-                    }
-
-                    let isControl = insideInteractiveControl || ClipboardHTMLConverter.isInteractiveControlElement(el)
-                    let isToolbar = insideConfirmedToolbar || ClipboardHTMLConverter.hasToolbarCue(el)
-                    if isControl || isToolbar {
-                        hasStructuralCue = true
-                    }
-                    inspectSiblings(
-                        el.children,
-                        insideConfirmedToolbar: isToolbar,
-                        insideInteractiveControl: isControl
-                    )
-                    if sawUnconfirmedContent { return }
-                }
-            }
-        }
-
-        inspectSiblings(
-            container.children,
-            insideConfirmedToolbar: false,
-            insideInteractiveControl: false
+        let inspection = ClipboardHTMLConverter.inspectCodeSiblings(
+            in: container.children,
+            skipping: preElement,
+            initialStructuralCue: hasStructuralCue,
+            requireStructuralCueForLabels: true
         )
 
-        guard !sawUnconfirmedContent else {
+        guard !inspection.sawUnconfirmedContent else {
             return nil
         }
 
         // Must have either a confirmed toolbar/code-container cue or no sibling content at all.
-        if sawAnySiblingContent && !hasStructuralCue {
+        if inspection.sawAnySiblingContent && !inspection.hasStructuralCue {
             return nil
         }
 
         // If toolbar contains multiple distinct conflicting language labels (and no explicit
         // language on `<pre>`/`<code>`), treat as ambiguous rather than guessing.
-        let uniqueToolbarLanguages = Set(detectedToolbarLanguages)
+        let uniqueToolbarLanguages = Set(inspection.detectedLanguages)
         if uniqueToolbarLanguages.count > 1 && extractedPre.language.isEmpty {
             return nil
         }
@@ -518,244 +761,19 @@ extension ClipboardHTMLConverter.BlockBuilder {
         // Language precedence:
         // 1. Explicit language on `<code>` / `<pre>`
         // 2. Recognized toolbar language label inside this container
-        // 3. Explicit language attribute on the container itself (`data-lang` / `data-language` / `language-*`)
+        // 3. Explicit language attribute on the container itself (`data-lang` / `data-language` / `data-mode-id` / `language-*`)
         // 4. Empty string (`""`, no language)
         let resolvedLanguage: String
         if !extractedPre.language.isEmpty {
             resolvedLanguage = extractedPre.language
-        } else if let toolbarLang = detectedToolbarLanguages.first, uniqueToolbarLanguages.count == 1 {
+        } else if let toolbarLang = inspection.detectedLanguages.first, uniqueToolbarLanguages.count == 1 {
             resolvedLanguage = toolbarLang
-        } else if let containerLang = detectExplicitCodeLanguage(from: container.attributes) {
+        } else if let containerLang = ClipboardHTMLConverter.detectExplicitCodeLanguage(from: container.attributes) {
             resolvedLanguage = containerLang
         } else {
             resolvedLanguage = ""
         }
 
         return (resolvedLanguage, extractedPre.code)
-    }
-
-    /// Extracts `(language, code)` from a `<pre>` element, handling both standard `<pre><code>`
-    /// and AI chat `<pre>` wrappers that embed a toolbar sibling alongside a `<code>` body
-    /// (e.g. ChatGPT's `<pre><div><div class="toolbar">python</div><div><code>...</code></div></div></pre>`).
-    internal func extractCodeBlockFromPre(
-        _ preElement: ClipboardHTMLConverter.HTMLElement
-    ) -> (language: String, code: String) {
-        // Check whether `<pre>` itself wraps a toolbar + single `<code>` block inside nested divs.
-        if let wrapped = extractToolbarAndCodeInsidePre(preElement) {
-            return wrapped
-        }
-        return extractStandardCodeBlock(from: preElement)
-    }
-
-    private func extractStandardCodeBlock(
-        from preElement: ClipboardHTMLConverter.HTMLElement
-    ) -> (language: String, code: String) {
-        let codeElement = findSingleCodeDescendant(in: preElement.children)
-        let explicitLanguage =
-            codeElement.flatMap { detectExplicitCodeLanguage(from: $0.attributes) }
-            ?? detectExplicitCodeLanguage(from: preElement.attributes)
-            ?? ""
-
-        var raw = ""
-        collectRawCodeTextPreservingLineDivs(from: preElement.children, into: &raw)
-        raw = normalizeExtractedCode(raw)
-        return (explicitLanguage, raw)
-    }
-
-    private func extractToolbarAndCodeInsidePre(
-        _ preElement: ClipboardHTMLConverter.HTMLElement
-    ) -> (language: String, code: String)? {
-        guard let codeElement = findSingleCodeDescendant(in: preElement.children) else {
-            return nil
-        }
-
-        // Only consider toolbar stripping inside `<pre>` when `<pre>` contains block-level
-        // wrapper elements (like `<div>` or `<header>`) alongside `<code>`.
-        let hasBlockWrapper = preElement.children.contains { node in
-            if case .element(let el) = node {
-                return el.name == "div" || el.name == "header" || el.name == "section"
-            }
-            return false
-        }
-        guard hasBlockWrapper else { return nil }
-
-        var detectedToolbarLanguages: [String] = []
-        var sawUnconfirmedContent = false
-        var sawAnySiblingContent = false
-        var hasToolbarCue = preElement.hadDroppedControlChild
-
-        func inspectPreSiblings(
-            _ nodes: [ClipboardHTMLConverter.HTMLNode],
-            insideToolbar: Bool,
-            insideControl: Bool
-        ) {
-            for node in nodes {
-                switch node {
-                case .text(let raw):
-                    let trimmed = raw
-                        .replacingOccurrences(of: "\u{00A0}", with: " ")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { continue }
-                    sawAnySiblingContent = true
-
-                    if insideControl {
-                        if trimmed.count <= 32 && !trimmed.contains("\n") { continue }
-                        sawUnconfirmedContent = true
-                        return
-                    }
-                    let normalized = ClipboardHTMLConverter.normalizeToolbarText(trimmed)
-                    if normalized.isEmpty && insideToolbar { continue }
-                    if let lang = ClipboardHTMLConverter.recognizedLanguage(fromToolbarText: trimmed) {
-                        detectedToolbarLanguages.append(lang)
-                        continue
-                    }
-                    if ClipboardHTMLConverter.toolbarControlLabels.contains(normalized) {
-                        continue
-                    }
-                    if ClipboardHTMLConverter.genericCodeHeaderLabels.contains(normalized) && insideToolbar {
-                        continue
-                    }
-                    sawUnconfirmedContent = true
-                    return
-
-                case .element(let el):
-                    if el === codeElement {
-                        continue
-                    }
-                    if containsReference(el, target: codeElement) {
-                        let nextToolbar = insideToolbar || ClipboardHTMLConverter.hasToolbarCue(el)
-                        if nextToolbar { hasToolbarCue = true }
-                        inspectPreSiblings(
-                            el.children,
-                            insideToolbar: nextToolbar,
-                            insideControl: insideControl
-                        )
-                        if sawUnconfirmedContent { return }
-                        continue
-                    }
-                    let nextControl = insideControl || ClipboardHTMLConverter.isInteractiveControlElement(el)
-                    let nextToolbar = insideToolbar || ClipboardHTMLConverter.hasToolbarCue(el)
-                    if nextControl || nextToolbar { hasToolbarCue = true }
-                    inspectPreSiblings(
-                        el.children,
-                        insideToolbar: nextToolbar,
-                        insideControl: nextControl
-                    )
-                    if sawUnconfirmedContent { return }
-                }
-            }
-        }
-
-        inspectPreSiblings(preElement.children, insideToolbar: false, insideControl: false)
-        guard !sawUnconfirmedContent, sawAnySiblingContent || hasToolbarCue else {
-            return nil
-        }
-
-        let explicitLanguage =
-            detectExplicitCodeLanguage(from: codeElement.attributes)
-            ?? detectExplicitCodeLanguage(from: preElement.attributes)
-            ?? ""
-
-        let uniqueToolbarLanguages = Set(detectedToolbarLanguages)
-        let resolvedLanguage: String
-        if !explicitLanguage.isEmpty {
-            resolvedLanguage = explicitLanguage
-        } else if let toolbarLang = detectedToolbarLanguages.first, uniqueToolbarLanguages.count == 1 {
-            resolvedLanguage = toolbarLang
-        } else {
-            resolvedLanguage = ""
-        }
-
-        var raw = ""
-        collectRawCodeTextPreservingLineDivs(from: codeElement.children, into: &raw)
-        raw = normalizeExtractedCode(raw)
-        return (resolvedLanguage, raw)
-    }
-
-    internal func detectExplicitCodeLanguage(from attributes: [String: String]) -> String? {
-        guard let detected = detectCodeLanguage(from: attributes) else { return nil }
-        if ClipboardHTMLConverter.nonSpecificCodeLanguages.contains(detected.lowercased()) {
-            return nil
-        }
-        return detected
-    }
-
-    private func findSingleCodeDescendant(
-        in nodes: [ClipboardHTMLConverter.HTMLNode]
-    ) -> ClipboardHTMLConverter.HTMLElement? {
-        var found: ClipboardHTMLConverter.HTMLElement?
-        var count = 0
-        func walk(_ list: [ClipboardHTMLConverter.HTMLNode]) {
-            for node in list {
-                guard case .element(let el) = node else { continue }
-                if el.name == "code" {
-                    count += 1
-                    if found == nil { found = el }
-                } else {
-                    walk(el.children)
-                }
-            }
-        }
-        walk(nodes)
-        return count == 1 ? found : nil
-    }
-
-    private func containsReference(
-        _ element: ClipboardHTMLConverter.HTMLElement,
-        target: ClipboardHTMLConverter.HTMLElement
-    ) -> Bool {
-        if element === target { return true }
-        for child in element.children {
-            if case .element(let el) = child, containsReference(el, target: target) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private func collectRawCodeTextPreservingLineDivs(
-        from nodes: [ClipboardHTMLConverter.HTMLNode],
-        into output: inout String
-    ) {
-        let blockLineElements = nodes.filter { node in
-            if case .element(let el) = node, (el.name == "div" || el.name == "p") {
-                return true
-            }
-            return false
-        }
-        let hasMultipleLineDivs = blockLineElements.count >= 2
-
-        var emittedBlockLine = false
-        for node in nodes {
-            switch node {
-            case .text(let str):
-                output += str.replacingOccurrences(of: "\u{00A0}", with: " ")
-            case .element(let el):
-                if el.name == "br" {
-                    output += "\n"
-                } else if hasMultipleLineDivs && (el.name == "div" || el.name == "p") {
-                    if emittedBlockLine && !output.hasSuffix("\n") {
-                        output += "\n"
-                    }
-                    collectRawCodeTextPreservingLineDivs(from: el.children, into: &output)
-                    emittedBlockLine = true
-                } else {
-                    collectRawCodeTextPreservingLineDivs(from: el.children, into: &output)
-                }
-            }
-        }
-    }
-
-    private func normalizeExtractedCode(_ raw: String) -> String {
-        var result = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        if result.hasPrefix("\n") {
-            result.removeFirst()
-        }
-        if result.hasSuffix("\n") {
-            result.removeLast()
-        }
-        return result
     }
 }

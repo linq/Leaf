@@ -47,7 +47,12 @@ internal struct ClipboardFormulaRecovery: Sendable {
         }
 
         // Check if HTML already contains all formulas (by normalized expression count).
-        if allFormulasAlreadyPresent(spans: spans, survivingIndices: survivingIndices, in: htmlBlocks) {
+        if allFormulasAlreadyPresent(
+            spans: spans,
+            survivingIndices: survivingIndices,
+            in: htmlBlocks,
+            plainBlocks: plainBlocks
+        ) {
             return htmlBlocks
         }
 
@@ -97,8 +102,21 @@ internal struct ClipboardFormulaRecovery: Sendable {
             let plainPlaceholders = extractPlaceholders(from: plainBlock.block.plainText)
             let plainProseNormalized = normalizeProse(stripPlaceholders(from: plainBlock.block.plainText))
 
-            // Standalone formula-only block in plainText (e.g. `$$E = mc^2$$`) omitted from HTML.
+            // Standalone formula-only block in plainText (e.g. `$$E = mc^2$$`).
             if !plainPlaceholders.isEmpty && plainProseNormalized.isEmpty {
+                if blockAlreadyContainsFormulas(
+                    htmlBlock,
+                    plainBlock: plainBlock,
+                    placeholderIndices: plainPlaceholders,
+                    spans: spans,
+                    formulaOnlyBlock: true
+                ) {
+                    result.append(htmlBlock)
+                    matchedProseBlocks += 1
+                    hIdx += 1
+                    pIdx += 1
+                    continue
+                }
                 let htmlProseNormalized = normalizeProse(htmlBlock.block.plainText)
                 if !htmlProseNormalized.isEmpty {
                     let restored = restorePlaceholders(in: plainBlock, spans: spans)
@@ -113,11 +131,13 @@ internal struct ClipboardFormulaRecovery: Sendable {
             let htmlProseNormalized = normalizeProse(htmlBlock.block.plainText)
 
             if plainPlaceholders.isEmpty {
-                guard htmlProseNormalized == plainProseNormalized else {
+                let htmlComparable = normalizeProse(blockTextForProseComparison(htmlBlock))
+                let plainComparable = normalizeProse(blockTextForProseComparison(plainBlock))
+                guard htmlComparable == plainComparable else {
                     return nil
                 }
                 result.append(htmlBlock)
-                if !htmlProseNormalized.isEmpty {
+                if !htmlComparable.isEmpty {
                     matchedProseBlocks += 1
                 }
                 hIdx += 1
@@ -126,7 +146,13 @@ internal struct ClipboardFormulaRecovery: Sendable {
             }
 
             // `plainBlock` has formulas. Check whether `htmlBlock` already has them.
-            if blockAlreadyContainsFormulas(htmlBlock, placeholderIndices: plainPlaceholders, spans: spans) {
+            if blockAlreadyContainsFormulas(
+                htmlBlock,
+                plainBlock: plainBlock,
+                placeholderIndices: plainPlaceholders,
+                spans: spans,
+                formulaOnlyBlock: false
+            ) {
                 result.append(htmlBlock)
                 matchedProseBlocks += 1
                 hIdx += 1
@@ -193,9 +219,13 @@ internal struct ClipboardFormulaRecovery: Sendable {
         plainBlocks: [StoredBlock],
         spans: [FormulaSpan]
     ) -> [StoredBlock]? {
-        // Never allow whole-document fallback if HTML contains rich structures (tables, images,
-        // code blocks) that don't correspond structurally, unless plainText is pure prose+formulas
-        // matching all HTML text.
+        // Never allow whole-document fallback to overwrite rich HTML structures (tables,
+        // code blocks, images, headings, lists, blockquotes, thematic breaks, or links
+        // that plainText would drop).
+        guard !containsProtectedRichStructure(in: htmlBlocks, comparedTo: plainBlocks) else {
+            return nil
+        }
+
         let htmlAllProse = normalizeProse(
             htmlBlocks.map { blockTextForProseComparison($0) }.joined(separator: " ")
         )
@@ -208,6 +238,33 @@ internal struct ClipboardFormulaRecovery: Sendable {
         }
 
         return plainBlocks.map { restorePlaceholders(in: $0, spans: spans) }
+    }
+
+    private func containsProtectedRichStructure(
+        in htmlBlocks: [StoredBlock],
+        comparedTo plainBlocks: [StoredBlock]
+    ) -> Bool {
+        for stored in htmlBlocks {
+            guard stored.block.kind == .paragraph else {
+                return true
+            }
+        }
+
+        let plainLinkDestinations: Set<String> = Set(
+            plainBlocks.flatMap { stored in
+                stored.block.runs.compactMap { run in
+                    run.linkDestination.flatMap { ClipboardHTMLConverter.sanitizeURL($0) }
+                }
+            }
+        )
+        for stored in htmlBlocks {
+            for run in stored.block.runs {
+                if let dest = run.linkDestination, !plainLinkDestinations.contains(dest) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func blockTextForProseComparison(_ stored: StoredBlock) -> String {
@@ -412,8 +469,50 @@ internal struct ClipboardFormulaRecovery: Sendable {
             }
             atLineStart = false
 
-            // Skip backslash-escaped characters (e.g., `\$`, `\\`, `` \` ``).
+            // Handle explicit paired LaTeX delimiters (`\(...\)` and `\[...\]`) while
+            // skipping backslash-escaped characters (`\\`, `\$`, `` \` ``, `\\(`, `\\[`).
             if ch == "\\" && i + 1 < count {
+                let next = chars[i + 1]
+                if next == "[" {
+                    if let closeIdx = findClosingLatexDelimiter(
+                        chars: chars,
+                        from: i + 2,
+                        closingChar: "]",
+                        allowNewlines: true
+                    ) {
+                        let rawBody = String(chars[(i + 2)..<closeIdx])
+                        let trimmedBody = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedBody.isEmpty {
+                            let endOffset = closeIdx + 2
+                            let source = String(chars[i..<endOffset])
+                            spans.append(FormulaSpan(range: i..<endOffset, source: source, inner: trimmedBody, isDisplay: true))
+                            i = endOffset
+                            continue
+                        }
+                    }
+                    i += 2
+                    continue
+                }
+                if next == "(" {
+                    if let closeIdx = findClosingLatexDelimiter(
+                        chars: chars,
+                        from: i + 2,
+                        closingChar: ")",
+                        allowNewlines: false
+                    ) {
+                        let rawBody = String(chars[(i + 2)..<closeIdx])
+                        let trimmedBody = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedBody.isEmpty {
+                            let endOffset = closeIdx + 2
+                            let source = String(chars[i..<endOffset])
+                            spans.append(FormulaSpan(range: i..<endOffset, source: source, inner: trimmedBody, isDisplay: false))
+                            i = endOffset
+                            continue
+                        }
+                    }
+                    i += 2
+                    continue
+                }
                 i += 2
                 continue
             }
@@ -552,6 +651,44 @@ internal struct ClipboardFormulaRecovery: Sendable {
             } else {
                 i += 1
             }
+        }
+        return nil
+    }
+
+    private func findClosingLatexDelimiter(
+        chars: [Character],
+        from start: Int,
+        closingChar: Character,
+        allowNewlines: Bool
+    ) -> Int? {
+        let count = chars.count
+        var i = start
+        while i < count {
+            let ch = chars[i]
+            if ch == "\n" {
+                if !allowNewlines {
+                    return nil
+                }
+                // Do not cross blank lines inside a single display formula.
+                if i + 1 < count && chars[i + 1] == "\n" {
+                    return nil
+                }
+                i += 1
+                continue
+            }
+            if !allowNewlines && ch == "`" {
+                // Do not span inline math across a code span.
+                return nil
+            }
+            if ch == "\\" && i + 1 < count {
+                if chars[i + 1] == closingChar {
+                    return i
+                }
+                // Skip escaped pairs (notably `\\` so `\\)` / `\\]` does not close the delimiter).
+                i += 2
+                continue
+            }
+            i += 1
         }
         return nil
     }
@@ -771,50 +908,169 @@ internal struct ClipboardFormulaRecovery: Sendable {
     private func allFormulasAlreadyPresent(
         spans: [FormulaSpan],
         survivingIndices: [Int],
-        in htmlBlocks: [StoredBlock]
+        in htmlBlocks: [StoredBlock],
+        plainBlocks: [StoredBlock]
     ) -> Bool {
-        let htmlCompact = normalizeMathText(htmlBlocks.map { blockTextForProseComparison($0) }.joined(separator: " "))
-        var neededCounts: [String: Int] = [:]
-        for idx in survivingIndices {
-            let key = normalizeMathText(spans[idx].inner)
-            neededCounts[key, default: 0] += 1
-        }
-        for (key, needed) in neededCounts {
-            guard !key.isEmpty else { continue }
-            if countOccurrences(of: key, in: htmlCompact) < needed {
-                return false
-            }
-        }
-        return true
+        let neededCounts = neededFormulaCounts(for: survivingIndices, spans: spans)
+        let htmlText = htmlBlocks.map { blockTextForProseComparison($0) }.joined(separator: "\n")
+        let plainProseText = plainBlocks.map { stripPlaceholders(from: blockTextForProseComparison($0)) }.joined(separator: "\n")
+        return formulasAlreadyPresent(
+            neededCounts: neededCounts,
+            inHTMLText: htmlText,
+            excludingProseText: plainProseText,
+            formulaOnlyBlock: false
+        )
     }
 
     private func blockAlreadyContainsFormulas(
         _ htmlBlock: StoredBlock,
+        plainBlock: StoredBlock,
         placeholderIndices: [Int],
-        spans: [FormulaSpan]
+        spans: [FormulaSpan],
+        formulaOnlyBlock: Bool
     ) -> Bool {
-        let htmlCompact = normalizeMathText(htmlBlock.block.plainText)
-        var neededCounts: [String: Int] = [:]
-        for idx in placeholderIndices {
+        let neededCounts = neededFormulaCounts(for: placeholderIndices, spans: spans)
+        let plainProseText = stripPlaceholders(from: plainBlock.block.plainText)
+        return formulasAlreadyPresent(
+            neededCounts: neededCounts,
+            inHTMLText: htmlBlock.block.plainText,
+            excludingProseText: plainProseText,
+            formulaOnlyBlock: formulaOnlyBlock
+        )
+    }
+
+    private func neededFormulaCounts(
+        for indices: [Int],
+        spans: [FormulaSpan]
+    ) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for idx in indices where idx >= 0 && idx < spans.count {
             let key = normalizeMathText(spans[idx].inner)
-            neededCounts[key, default: 0] += 1
+            if !key.isEmpty {
+                counts[key, default: 0] += 1
+            }
         }
+        return counts
+    }
+
+    private func formulasAlreadyPresent(
+        neededCounts: [String: Int],
+        inHTMLText htmlText: String,
+        excludingProseText proseText: String,
+        formulaOnlyBlock: Bool
+    ) -> Bool {
+        guard !neededCounts.isEmpty else { return true }
+
+        // 1. Check explicit delimited formulas already present in HTML text.
+        let explicitSpans = extractFormulaSpans(in: htmlText)
+        var explicitCounts: [String: Int] = [:]
+        for span in explicitSpans {
+            let key = normalizeMathText(span.inner)
+            if !key.isEmpty {
+                explicitCounts[key, default: 0] += 1
+            }
+        }
+
+        let allSatisfiedByExplicit = neededCounts.allSatisfy { key, needed in
+            explicitCounts[key, default: 0] >= needed
+        }
+        if allSatisfiedByExplicit {
+            if formulaOnlyBlock {
+                let residualProse = normalizeProse(stripFormulaSpans(in: htmlText, spans: explicitSpans))
+                return residualProse.isEmpty
+            }
+            return true
+        }
+
+        // 2. Undelimited rendered-math fallback (e.g. MathML without `$` delimiters):
+        //    enforce token boundaries and subtract prose occurrences so letters inside prose
+        //    words (e.g. 'n' in "count" or 'x' in "next") never suppress formula recovery.
+        if formulaOnlyBlock {
+            let totalNeededLength = neededCounts.reduce(0) { $0 + $1.key.count * $1.value }
+            let htmlCompact = normalizeMathText(htmlText)
+            guard htmlCompact.count == totalNeededLength else {
+                return false
+            }
+            return neededCounts.allSatisfy { key, needed in
+                countBoundedMathOccurrences(of: key, in: htmlText) >= needed
+            }
+        }
+
         for (key, needed) in neededCounts {
-            guard !key.isEmpty else { continue }
-            if countOccurrences(of: key, in: htmlCompact) < needed {
+            let explicit = explicitCounts[key, default: 0]
+            if explicit >= needed { continue }
+
+            let htmlBounded = countBoundedMathOccurrences(of: key, in: htmlText)
+            let proseBounded = countBoundedMathOccurrences(of: key, in: proseText)
+            let effective = max(explicit, htmlBounded - proseBounded)
+            if effective < needed {
                 return false
             }
         }
         return true
     }
 
-    private func countOccurrences(of needle: String, in haystack: String) -> Int {
-        guard !needle.isEmpty else { return 0 }
+    private func stripFormulaSpans(in text: String, spans: [FormulaSpan]) -> String {
+        guard !spans.isEmpty else { return text }
+        let chars = Array(text)
+        var out = ""
+        out.reserveCapacity(chars.count)
+        var cursor = 0
+        for span in spans {
+            if span.range.lowerBound > cursor {
+                out.append(contentsOf: chars[cursor..<span.range.lowerBound])
+            }
+            cursor = max(cursor, span.range.upperBound)
+        }
+        if cursor < chars.count {
+            out.append(contentsOf: chars[cursor..<chars.count])
+        }
+        return out
+    }
+
+    private func countBoundedMathOccurrences(of normalizedKey: String, in rawText: String) -> Int {
+        let needle = Array(normalizedKey)
+        let chars = Array(rawText)
+        guard !needle.isEmpty, !chars.isEmpty else { return 0 }
+
+        let needsLeftBoundary = isASCIIAlphanumeric(needle[0])
+        let needsRightBoundary = isASCIIAlphanumeric(needle[needle.count - 1])
+
         var count = 0
-        var searchStart = haystack.startIndex
-        while let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
-            count += 1
-            searchStart = range.upperBound
+        var i = 0
+        while i < chars.count {
+            if isIgnorableProseWhitespace(chars[i]) || chars[i] == "$" {
+                i += 1
+                continue
+            }
+            if needsLeftBoundary && i > 0 && isASCIIAlphanumeric(chars[i - 1]) {
+                i += 1
+                continue
+            }
+
+            var k = 0
+            var j = i
+            while k < needle.count && j < chars.count {
+                if isIgnorableProseWhitespace(chars[j]) || chars[j] == "$" {
+                    j += 1
+                    continue
+                }
+                if chars[j] == needle[k] {
+                    k += 1
+                    j += 1
+                } else {
+                    break
+                }
+            }
+
+            if k == needle.count {
+                if !needsRightBoundary || j == chars.count || !isASCIIAlphanumeric(chars[j]) {
+                    count += 1
+                    i = j
+                    continue
+                }
+            }
+            i += 1
         }
         return count
     }

@@ -66,9 +66,15 @@ internal struct ClipboardHTMLConverter: Sendable {
         "blockquote", "ul", "ol", "li", "hr", "pre", "table"
     ])
 
+    internal func parseDOM(_ html: String) -> [HTMLNode] {
+        buildTree(tokenize(html))
+    }
+
     func convert(_ html: String) -> ConversionResult {
-        let tokens = tokenize(html)
-        let rootNodes = buildTree(tokens)
+        convert(rootNodes: parseDOM(html))
+    }
+
+    internal func convert(rootNodes: [HTMLNode]) -> ConversionResult {
         let semantic = containsSemanticFormatting(in: rootNodes)
 
         var builder = BlockBuilder()
@@ -486,7 +492,7 @@ internal struct ClipboardHTMLConverter: Sendable {
 
             case "pre":
                 flushPendingInline(quoteDepth: quoteDepth)
-                let (language, code) = extractCodeBlockFromPre(el)
+                let (language, code) = ClipboardHTMLConverter.extractCodeBlockFromPre(el)
                 appendBlock(kind: .codeBlock(language: language), runs: [InlineRun(text: code)])
 
             case "table":
@@ -676,65 +682,6 @@ internal struct ClipboardHTMLConverter: Sendable {
                 }
             }
             return nil
-        }
-
-        internal func extractCodeBlock(from preElement: HTMLElement) -> (language: String, code: String) {
-            var language = detectCodeLanguage(from: preElement.attributes) ?? ""
-            if language.isEmpty {
-                for child in preElement.children {
-                    if case .element(let el) = child, el.name == "code",
-                       let detected = detectCodeLanguage(from: el.attributes) {
-                        language = detected
-                        break
-                    }
-                }
-            }
-
-            var raw = ""
-            collectRawCodeText(from: preElement.children, into: &raw)
-            raw = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            if raw.hasPrefix("\n") {
-                raw.removeFirst()
-            }
-            if raw.hasSuffix("\n") {
-                raw.removeLast()
-            }
-            return (language, raw)
-        }
-
-        internal func detectCodeLanguage(from attributes: [String: String]) -> String? {
-            if let dataLang = attributes["data-lang"] ?? attributes["data-language"] {
-                let trimmed = dataLang.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
-            }
-            if let classAttr = attributes["class"] {
-                for token in classAttr.split(whereSeparator: { $0.isWhitespace }) {
-                    let lower = token.lowercased()
-                    if lower.hasPrefix("language-") {
-                        let lang = String(token.dropFirst("language-".count))
-                        if !lang.isEmpty { return lang }
-                    } else if lower.hasPrefix("lang-") {
-                        let lang = String(token.dropFirst("lang-".count))
-                        if !lang.isEmpty { return lang }
-                    }
-                }
-            }
-            return nil
-        }
-
-        internal func collectRawCodeText(from nodes: [HTMLNode], into output: inout String) {
-            for node in nodes {
-                switch node {
-                case .text(let str):
-                    output += str.replacingOccurrences(of: "\u{00A0}", with: " ")
-                case .element(let el):
-                    if el.name == "br" {
-                        output += "\n"
-                    } else {
-                        collectRawCodeText(from: el.children, into: &output)
-                    }
-                }
-            }
         }
 
         internal func extractTableData(from tableElement: HTMLElement) -> TableData? {

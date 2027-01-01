@@ -16,7 +16,9 @@ internal struct SmartPasteResolver: Sendable {
         let hasHTML = html.map { !$0.isEmpty } ?? false
 
         if let html, hasHTML {
-            if let snippet = ClipboardCodeEditorDetector().detectStandaloneCode(plainText: plainText, html: html) {
+            let converter = ClipboardHTMLConverter()
+            let rootNodes = converter.parseDOM(html)
+            if let snippet = ClipboardCodeEditorDetector().detectStandaloneCode(plainText: plainText, rootNodes: rootNodes) {
                 return [
                     StoredBlock(
                         block: Block(
@@ -31,7 +33,7 @@ internal struct SmartPasteResolver: Sendable {
                 ]
             }
 
-            let converted = ClipboardHTMLConverter().convert(html)
+            let converted = converter.convert(rootNodes: rootNodes)
             if converted.hasSemanticFormatting && !converted.blocks.isEmpty {
                 if let plainText, hasPlain {
                     return ClipboardFormulaRecovery().recoverMissingFormulas(
@@ -66,10 +68,12 @@ internal struct SmartPasteResolver: Sendable {
                 .replacingOccurrences(of: "\r", with: "\n")
         }
         if let html, !html.isEmpty {
-            if let snippet = ClipboardCodeEditorDetector().detectStandaloneCode(plainText: nil, html: html) {
+            let converter = ClipboardHTMLConverter()
+            let rootNodes = converter.parseDOM(html)
+            if let snippet = ClipboardCodeEditorDetector().detectStandaloneCode(plainText: nil, rootNodes: rootNodes) {
                 return snippet.code
             }
-            return ClipboardHTMLConverter().convert(html).plainText
+            return converter.convert(rootNodes: rootNodes).plainText
         }
         return ""
     }
